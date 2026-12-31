@@ -249,6 +249,46 @@ def test_confluence_honors_max_pages(
     assert len(requested_urls) == 1
 
 
+def test_confluence_default_pagination_is_bounded(monkeypatch):
+    connector = ConfluenceConnector()
+
+    def run_sync(max_pages: int | None) -> tuple[list[object], list[str]]:
+        requested_urls = []
+        pages = [
+            {
+                "results": [_page(f"page-{page}", _NEW_MODIFIED)],
+                "size": 25,
+                "_links": {"next": f"/wiki/rest/api/content?start={(page + 1) * 25}&limit=25"},
+            }
+            for page in range(102)
+        ]
+        pages[-1]["_links"] = {}
+
+        def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+            requested_urls.append(url)
+            return pages[len(requested_urls) - 1]
+
+        monkeypatch.setattr(connector, "_api_get", api_get)
+        config = _config()
+        if max_pages is not None:
+            config.settings["max_pages"] = max_pages
+
+        documents = list(connector.fetch(config, None))
+        return documents, requested_urls
+
+    documents, requested_urls = run_sync(None)
+
+    assert len(documents) == 100
+    assert len(requested_urls) == 100
+    assert "start=2475" in requested_urls[-1]
+
+    documents, requested_urls = run_sync(101)
+
+    assert len(documents) == 101
+    assert len(requested_urls) == 101
+    assert "start=2500" in requested_urls[-1]
+
+
 @pytest.mark.parametrize(
     "next_link",
     [

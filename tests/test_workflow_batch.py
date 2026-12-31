@@ -169,6 +169,30 @@ def test_another_persons_batch_reads_as_empty(world, uploads):  # noqa: F811
         _batch_freeze(world, "b-2")
 
 
+def test_an_input_batch_rejects_duplicate_object_records(world, uploads, routes, monkeypatch):  # noqa: F811
+    from dataclasses import replace
+
+    client, store, world, _ = routes
+    monkeypatch.setattr(
+        sel,
+        "store_reader",
+        lambda owner, _project, _params: replace(
+            world.reader(), batch=lambda batch_id: sel._batch_objects(owner, batch_id)
+        ),
+    )
+    uploads.rows = (*uploads.rows, ("alice", "b-1", "verified", "cam_a/v1.mp4"))
+
+    response = _post(
+        client,
+        "trigger",
+        {"parameters": {"videos": {"input_batch": "b-1"}}},
+    )
+
+    assert _code(response) == (400, "selection.duplicate_ref")
+    assert store.jobs == {}
+    assert world.heads == []
+
+
 def test_an_input_batch_that_cannot_be_read_is_a_named_refusal(world, uploads, monkeypatch):  # noqa: F811
     def down(**_kw):
         raise RuntimeError("database down")

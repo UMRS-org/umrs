@@ -53,11 +53,13 @@ class _Cursor:
     def execute(self, sql: str, params: tuple[Any, ...]) -> None:
         self._conn.executed.append((sql, params))
         if sql.startswith("SELECT"):
-            buckets, keys = params
+            buckets, keys, etags = params
+            requested = set(zip(buckets, keys, etags, strict=True))
             self._found = [
                 tuple(row.as_dict()[c] for c in provenance._COLUMNS)
                 for row in self._conn.sources
-                if row.bucket in buckets and row.key in keys
+                if (row.bucket, row.key, row.etag) in requested
+                or (row.bucket, row.key, "") in requested
             ]
 
     def fetchall(self) -> list[tuple[Any, ...]]:

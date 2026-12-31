@@ -10,6 +10,7 @@ import sys
 import threading
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -966,6 +967,30 @@ def test_workflow_upload_reads_only_an_allowed_archive(tmp_path, monkeypatch):
     assert kwargs["content_type"].startswith("multipart/form-data; boundary=")
 
 
+def test_workflow_upload_rejects_archive_that_grows_after_stat(tmp_path, monkeypatch):
+    allowed, archive = _workflow_archive(tmp_path)
+    monkeypatch.setenv("UMRS_MCP_UPLOAD_ROOTS", str(allowed))
+    monkeypatch.setenv("UMRS_MCP_MAX_UPLOAD_BYTES", str(archive.stat().st_size))
+    transport = FakeTransport()
+    original_open = Path.open
+
+    def grow_before_read(path, mode="r", *args, **kwargs):
+        if path == archive and mode == "rb":
+            with original_open(path, "ab") as destination:
+                destination.write(b" oversized")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", grow_before_read)
+
+    refused = _server(transport).call_tool(
+        "workflow_upload", {"workflow_name": "wf", "archive_path": str(archive)}
+    )
+
+    assert refused.is_error is True
+    assert "MCP upload limit" in refused.text
+    assert transport.calls == []
+
+
 def test_workflow_wait_returns_connection_failure_without_polling():
     transport = FakeTransport(0, {"error": "connection_failed"})
     server = _server(transport)
@@ -989,6 +1014,62 @@ def test_invalid_workflow_policy_fails_mutation_closed(tmp_path, monkeypatch):
     assert denied.is_error is True
     assert "no request reached UMRS" in denied.text
     assert allowed.is_error is False
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "read_only",
+        "defaults",
+        "defaults_container",
+        "project",
+        "agent",
+        "projects_container",
+        "agents_container",
+    ],
+)
+@pytest.mark.parametrize(
+    "value", ["false", "true", 0, 1, None, [], ["false"], {}, {"enabled": True}]
+)
+def test_non_boolean_read_only_policy_fails_closed(
+    tmp_path, monkeypatch, location, value
+):
+    allowed, archive = _workflow_archive(tmp_path)
+    monkeypatch.setenv("UMRS_MCP_UPLOAD_ROOTS", str(allowed))
+    monkeypatch.setenv("UMRS_MCP_AGENT_ID", "agent-1")
+    arguments = _read_only_mutation_arguments(archive)
+    arguments["workflow_run"]["project_id"] = "project-1"
+    policy_data = {
+        "read_only": False,
+        "defaults": {"run": True},
+        "projects": {"project-1": {"run": True}},
+        "agents": {"agent-1": {"run": True}},
+    }
+    if location == "read_only":
+        policy_data["read_only"] = value
+    elif location == "defaults_container":
+        policy_data["defaults"] = [["run", value]]
+    elif location == "defaults":
+        policy_data["defaults"]["run"] = value
+    elif location == "projects_container":
+        policy_data["projects"] = [["project-1", {"run": value}]]
+    elif location == "agents_container":
+        policy_data["agents"] = [["agent-1", {"run": value}]]
+    elif location == "project":
+        policy_data["projects"]["project-1"]["run"] = value
+    else:
+        policy_data["agents"]["agent-1"]["run"] = value
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps(policy_data), encoding="utf-8")
+    monkeypatch.setenv("UMRS_WORKFLOW_POLICY_FILE", str(policy))
+    transport = FakeTransport()
+    server = _server(transport)
+
+    _assert_mutations_denied(server, transport, arguments)
+
+    allowed_result = server.call_tool("workflow_list", {})
+    assert allowed_result.is_error is False
     assert len(transport.calls) == 1
 
 

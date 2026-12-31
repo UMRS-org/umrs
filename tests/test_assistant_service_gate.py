@@ -22,7 +22,10 @@ DOTTED_INTERNAL = "http://llm.internal.example:4000/v1"
 PUBLIC = "https://api.public.example/v1"
 SITE_TEXT = "SITE-KNOWLEDGE-0042"
 CHAT = "/v1/chat/completions"
-ASK = {"messages": [{"role": "user", "content": "what is in the notes?"}]}
+ASK = {
+    "model": "site-model",
+    "messages": [{"role": "user", "content": "what is in the notes?"}],
+}
 
 
 class Wire:

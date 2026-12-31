@@ -52,6 +52,7 @@ from ..orchestrator.endpoint_registry import (
     get_registry,
 )
 from ..orchestrator.registry_route import uses_site_key
+from ..shared.storage.project_storage import resolve_bucket_store
 from ..shared.storage.s3_config import get_s3_config
 from .download_safety import DownloadCancelledError
 from .models import Job, JobAttempt, JobType
@@ -235,7 +236,9 @@ def _build_context(job: Job, attempt: JobAttempt) -> BatchTaskContext:
 def _iter_s3_prompts(ctx: BatchTaskContext, config: Any) -> list[str]:
     if ctx.prompts:
         return list(ctx.prompts)
-    client = config.get_client()
+    bucket, _sep, _key = ctx.prompts_ref.removeprefix("s3://").partition("/")
+    store = resolve_bucket_store(bucket, ctx.project_id or None, default=config)
+    client = store.get_client()
     return _read_prompts_from_s3(ctx.prompts_ref, client)
 
 
@@ -325,7 +328,8 @@ async def _upload_results(ctx: BatchTaskContext, rows: list[dict[str, Any]]) -> 
     """Write results.jsonl under the attempt-scoped S3 key; return the key."""
     from .attempt_credentials import scope_prefix_for
 
-    config = get_s3_config()
+    default = get_s3_config()
+    config = resolve_bucket_store(default.bucket, ctx.project_id or None, default=default)
     client = config.get_client()
     key = f"{scope_prefix_for(ctx.job_id, ctx.attempt_no)}results.jsonl"
     payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + (
@@ -446,8 +450,15 @@ class BatchInferBackend:
                     self._refresh_progress(ctx, rows, total, idx + 1)
             s3_key = await _upload_results(ctx, rows)
         except (DownloadCancelledError, asyncio.CancelledError):
-            s3_key = await _upload_partial_results(ctx, rows)
-            _record_partial_results(ctx, rows, s3_key)
+            try:
+                s3_key = await _upload_partial_results(ctx, rows)
+            except Exception:
+                logger.exception(
+                    "Could not upload partial results for cancelled attempt %s",
+                    ctx.attempt_id,
+                )
+            else:
+                _record_partial_results(ctx, rows, s3_key)
             raise
         except Exception:
             s3_key = await _upload_partial_results(ctx, rows)

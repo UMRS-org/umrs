@@ -818,20 +818,117 @@ def test_an_import_queues_one_job_per_file(client, worker, jobs, audit):
     assert resp.status_code == 202, resp.text
     assert resp.json() == {"status": "queued", "job_id": "job-parent", "files": 2}
     (graph,) = jobs.graphs
-    assert (graph["user_id"], graph["project_id"]) == ("alice", "proj-a")
-    assert [child["spec"] for child in graph["children"]] == [
-        {
-            "source_id": source["id"],
-            "path": path,
-            "bucket": "alice-data",
-            "key": f"intake/webdav/nc-lab/cam/{name}",
-            "batch_id": "b-1",
-        }
-        for path, name in (("cam/a.mp4", "a.mp4"), ("/cam/b.mp4", "b.mp4"))
-    ]
+    _assert_import_graph(
+        graph,
+        [
+            {
+                "source_id": source["id"],
+                "path": path,
+                "bucket": "alice-data",
+                "key": f"intake/webdav/nc-lab/cam/{name}",
+                "batch_id": "b-1",
+            }
+            for path, name in (("cam/a.mp4", "a.mp4"), ("/cam/b.mp4", "b.mp4"))
+        ],
+    )
+    assert graph["parent_spec"]["files"] == 2
     (event,) = _events(audit, "data.import_queued")
     assert (event["details"]["job_id"], event["details"]["files"]) == ("job-parent", 2)
     assert SECRET not in json.dumps(graph, default=str)
+    assert worker.asked == []
+
+
+def _assert_import_graph(graph, specs):
+    assert (graph["user_id"], graph["project_id"]) == ("alice", "proj-a")
+    assert [child["spec"] for child in graph["children"]] == specs
+
+
+def _recursive_listing(listings):
+    def tree(_source, _user, _project, path):
+        answer = listings[path]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return tree
+
+
+def _assert_recursive_refusal(client, source_id, jobs, audit, status, reason):
+    refused = _import(client, source_id, paths=["/a"], recursive=True)
+    assert (refused.status_code, refused.headers[ERROR_HEADER]) == (status, f"sources.{reason}")
+    assert jobs.graphs == []
+    assert _events(audit, "data.import_refused")[-1]["details"]["reason"] == reason
+
+
+def test_recursive_import_preserves_remote_directories(client, worker, jobs, audit):
+    from umrs.sources.worker_client import WorkerRefused, WorkerUnavailable
+
+    source = _made(client)
+    listings = {
+        "/a": [
+            {"path": "/a/b", "is_dir": True, "name": "b"},
+            {"path": "/a/empty", "is_dir": True},
+            {"path": "/a/root.txt", "is_dir": False, "size": 12},
+        ],
+        "/a/b": [
+            {"path": "/a/b/c.txt", "is_dir": False, "remote_version": "etag-1"},
+            {"path": "/a/b/deep", "is_dir": True},
+        ],
+        "/a/b/deep": [{"path": "/a/b/deep/d.txt", "is_dir": False}],
+        "/a/empty": [],
+    }
+
+    worker.tree = _recursive_listing(listings)
+    resp = _import(client, source["id"], paths=["/a"], prefix="incoming", recursive=True)
+    assert resp.status_code == 202, resp.text
+    (graph,) = jobs.graphs
+    assert (resp.json()["files"], graph["parent_spec"]["files"]) == (3, 3)
+    _assert_import_graph(
+        graph,
+        [
+            {
+                "source_id": source["id"],
+                "path": path,
+                "bucket": "alice-data",
+                "key": key,
+            }
+            for path, key in (
+                ("/a/root.txt", "incoming/a/root.txt"),
+                ("/a/b/c.txt", "incoming/a/b/c.txt"),
+                ("/a/b/deep/d.txt", "incoming/a/b/deep/d.txt"),
+            )
+        ],
+    )
+    assert _events(audit, "data.import_queued")[0]["details"]["files"] == 3
+
+    jobs.graphs.clear()
+    worker.tree = _recursive_listing(
+        {"/a": [{"path": "/a/empty", "is_dir": True}], "/a/empty": []}
+    )
+    _assert_recursive_refusal(client, source["id"], jobs, audit, 400, "bad_request")
+
+    failures = [
+        (WorkerRefused("remote_refused", "nested listing failed"), 502, "remote_failed"),
+        (WorkerUnavailable("nested worker unavailable"), 503, "server_lane_unavailable"),
+        ([{"path": "/a/b/nested/file.txt", "is_dir": False}], 400, "bad_request"),
+    ]
+    for answer, expected_status, reason in failures:
+        listings = {
+            "/a": [
+                {"path": "/a/first.txt", "is_dir": False},
+                {"path": "/a/b", "is_dir": True},
+            ],
+            "/a/b": answer,
+        }
+        worker.tree = _recursive_listing(listings)
+        _assert_recursive_refusal(
+            client, source["id"], jobs, audit, expected_status, reason
+        )
+
+    worker.tree = lambda *_args: [
+        {"path": f"/a/file-{number}.txt", "is_dir": False} for number in range(1001)
+    ]
+    _assert_recursive_refusal(client, source["id"], jobs, audit, 400, "bad_request")
 
 
 @pytest.mark.parametrize(

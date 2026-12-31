@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from umrs.jobs.batch_infer import (
@@ -220,6 +220,45 @@ def test_file_backed_prompt_rows_obey_inline_cap():
 
     with pytest.raises(ValueError, match="prompts_ref capped at 500 file rows"):
         load("\n".join([*lines, "one prompt too many"]))
+
+
+def test_batch_storage_resolver_uses_project_for_prompts_and_results():
+    from umrs.jobs.batch_infer import _iter_s3_prompts, _upload_results
+
+    ctx = _ctx(prompts=[], prompts_ref="s3://prompt-bucket/prompts.jsonl")
+    default_config = MagicMock(bucket="default-results")
+    default_client = default_config.get_client.return_value
+    input_config = MagicMock(bucket="bound-input")
+    input_client = input_config.get_client.return_value
+    output_config = MagicMock(bucket="bound-results")
+    output_client = output_config.get_client.return_value
+    body = MagicMock()
+    body.read.return_value = b'{"prompt":"hello"}\n'
+    input_client.get_object.return_value = {"Body": body}
+
+    with (
+        patch("umrs.jobs.batch_infer.get_s3_config", return_value=default_config),
+        patch(
+            "umrs.jobs.batch_infer.resolve_bucket_store",
+            side_effect=[input_config, output_config],
+        ) as resolve,
+    ):
+        prompts = _iter_s3_prompts(ctx, default_config)
+        key = asyncio.run(_upload_results(ctx, [{"ok": True, "output": "answer"}]))
+
+    assert prompts == ["hello"]
+    assert resolve.call_args_list == [
+        call("prompt-bucket", "proj-9", default=default_config),
+        call("default-results", "proj-9", default=default_config),
+    ]
+    input_client.get_object.assert_called_once_with(
+        Bucket="prompt-bucket", Key="prompts.jsonl"
+    )
+    output_client.put_object.assert_called_once()
+    assert output_client.put_object.call_args.kwargs["Bucket"] == "bound-results"
+    assert key == "jobs/job-b1/attempt_1/results.jsonl"
+    default_client.get_object.assert_not_called()
+    default_client.put_object.assert_not_called()
 
 
 @pytest.mark.parametrize(

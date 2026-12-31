@@ -237,6 +237,177 @@ class TestExecuteLoop:
         assert "cancelled" in ctx.progress["cancel_reason"]
 
 
+def test_cancelled_eval_releases_only_its_own_cancellation_marker():
+    backend = ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())
+    ctx = _ctx()
+    ctx.bench = [
+        {"prompt": "capital", "expected": "Paris"},
+        {"prompt": "unused", "expected": "unused"},
+    ]
+    other_attempt_id = "att-still-active"
+    backend._cancelled.add(other_attempt_id)
+
+    async def cancel_after_first_row(_, _ctx, _prompt):
+        backend._cancelled.add(ctx.attempt_id)
+        return {"ok": True, "output": "Paris", "usage": {}}
+
+    result_key = "jobs/job-e1/attempt_1/eval_results.jsonl"
+    upload = AsyncMock(return_value=result_key)
+    with (
+        patch("umrs.jobs.model_eval._run_one_row", new=cancel_after_first_row),
+        patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+    ):
+        asyncio.run(backend._execute(ctx))
+
+    assert ctx.attempt_id not in backend._cancelled
+    assert other_attempt_id in backend._cancelled
+    assert ctx.progress["status"] == "cancelled"
+    assert ctx.progress["rows_done"] == 1
+    assert ctx.progress["s3_key"] == result_key
+    upload.assert_awaited_once()
+    assert len(upload.await_args.args[1]) == 1
+
+
+def test_successful_eval_releases_only_its_own_cancellation_marker():
+    backend = ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())
+    ctx = _ctx()
+    ctx.bench = [{"prompt": "capital", "expected": "Paris"}]
+    other_attempt_id = "att-still-active"
+    backend._cancelled.add(other_attempt_id)
+
+    async def complete_row(_, _ctx, _prompt):
+        backend._cancelled.add(ctx.attempt_id)
+        return {"ok": True, "output": "Paris", "usage": {}}
+
+    result_key = "jobs/job-e1/attempt_1/eval_results.jsonl"
+    upload = AsyncMock(return_value=result_key)
+    with (
+        patch("umrs.jobs.model_eval._run_one_row", new=complete_row),
+        patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+    ):
+        asyncio.run(backend._execute(ctx))
+
+    assert ctx.attempt_id not in backend._cancelled
+    assert other_attempt_id in backend._cancelled
+    assert ctx.progress["status"] == "completed"
+    assert ctx.progress["rows_done"] == 1
+    assert ctx.progress["pass_count"] == 1
+    assert ctx.progress["s3_key"] == result_key
+    upload.assert_awaited_once()
+
+
+def test_failed_eval_releases_only_its_own_cancellation_marker():
+    backend = ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())
+    ctx = _ctx()
+    ctx.bench = [{"prompt": "capital", "expected": "Paris"}]
+    other_attempt_id = "att-still-active"
+    backend._cancelled.add(other_attempt_id)
+
+    async def fail_row(_, _ctx, _prompt):
+        backend._cancelled.add(ctx.attempt_id)
+        raise RuntimeError("eval row exploded")
+
+    upload = AsyncMock()
+    with (
+        patch("umrs.jobs.model_eval._run_one_row", new=fail_row),
+        patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+    ):
+        asyncio.run(backend._execute(ctx))
+
+    assert ctx.attempt_id not in backend._cancelled
+    assert other_attempt_id in backend._cancelled
+    assert ctx.progress["status"] == "failed"
+    assert ctx.progress["error"] == "eval row exploded"
+    upload.assert_not_awaited()
+
+
+def test_model_eval_rows_are_serial_and_ordered():
+    ctx = _ctx()
+    ctx.bench = [
+        {"prompt": "capital", "expected": "Paris", "metric": "exact_trim"},
+        {"prompt": "model", "expected": "qwen", "metric": "contains"},
+        {"prompt": "greeting", "expected": "hello", "metric": "exact_trim"},
+    ]
+    outputs = {"capital": " Paris ", "model": "llama", "greeting": "hello"}
+    active = 0
+    max_active = 0
+    request_order = []
+    completion_order = []
+
+    async def run_one_row(_, _ctx, prompt):
+        nonlocal active, max_active
+        request_order.append(prompt)
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0)
+            return {"ok": True, "output": outputs[prompt], "usage": {}}
+        finally:
+            active -= 1
+            completion_order.append(prompt)
+
+    upload = AsyncMock(return_value="jobs/job-e1/attempt_1/eval_results.jsonl")
+    with (
+        patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+        patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+    ):
+        asyncio.run(ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())._execute(ctx))
+
+    input_prompts = ["capital", "model", "greeting"]
+    assert max_active == 1
+    assert active == 0
+    assert request_order == input_prompts
+    assert completion_order == input_prompts
+    assert upload.await_args.args[1] == [
+        {
+            "ok": True,
+            "error": "",
+            "prompt": "capital",
+            "expected": "Paris",
+            "output": " Paris ",
+            "metric": "exact_trim",
+            "score": 1.0,
+        },
+        {
+            "ok": True,
+            "error": "",
+            "prompt": "model",
+            "expected": "qwen",
+            "output": "llama",
+            "metric": "contains",
+            "score": 0.0,
+        },
+        {
+            "ok": True,
+            "error": "",
+            "prompt": "greeting",
+            "expected": "hello",
+            "output": "hello",
+            "metric": "exact_trim",
+            "score": 1.0,
+        },
+    ]
+    assert ctx.progress["status"] == "completed"
+    assert {
+        key: ctx.progress[key]
+        for key in (
+            "rows_total",
+            "rows_done",
+            "rows_ok",
+            "rows_failed",
+            "pass_count",
+            "fail_count",
+        )
+    } == {
+        "rows_total": 3,
+        "rows_done": 3,
+        "rows_ok": 3,
+        "rows_failed": 0,
+        "pass_count": 2,
+        "fail_count": 1,
+    }
+
+
 def test_failed_eval_uploads_rows_completed_before_error():
     ctx = _ctx()
     ctx.bench = [

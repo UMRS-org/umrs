@@ -104,6 +104,27 @@ def test_federated_search_without_global_max_results_returns_all() -> None:
     assert [result.score for result in results] == [6, 5, 4, 3, 2, 1]
 
 
+def test_federated_search_defaults_to_bounded_total_results() -> None:
+    searcher = FederatedSearcher()
+    sources = [
+        _FakeSource(f"source-{index}", list(range(index * 10 + 10, index * 10, -1)))
+        for index in range(11)
+    ]
+    for source in sources:
+        searcher.register(source)
+
+    results = searcher.search("query", {}, limit=10)
+
+    assert len(results) == 100
+    scores = [result.score for result in results]
+    assert scores == list(range(110, 10, -1))
+    assert [source.limits for source in sources] == [[10]] * 11
+
+    unbounded_results = searcher.search("query", {}, limit=10, total_max_results=None)
+
+    assert len(unbounded_results) == 110
+
+
 def test_federated_search_global_max_results_isolates_source_failure() -> None:
     searcher = FederatedSearcher()
     searcher.register(_FakeSource("broken", [3, 2, 1], error=RuntimeError("offline")))

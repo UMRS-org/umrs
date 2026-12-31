@@ -24,6 +24,9 @@ from . import (
 )
 
 _DRIVE_API = "https://www.googleapis.com/drive/v3"
+_MAX_FILE_SIZE = 10_000_000  # 10 MB media response limit
+# A sync without max_files still gets a finite number of Drive API pages.
+_DEFAULT_MAX_API_PAGES = 100
 _RFC3339_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt](?P<time>\d{2}:\d{2}:\d{2})"
     r"(?P<fraction>\.\d+)?(?P<zone>[Zz]|[+-]\d{2}:\d{2})$"
@@ -132,7 +135,9 @@ class GoogleDriveConnector(Connector):
       - ``folder_id``: Restrict sync to a specific folder
       - ``mime_types``: List of MIME types to include
       - ``include_shared``: Include shared drives (default: false)
-      - ``max_files``: Maximum documents emitted per sync (default: unbounded)
+      - ``max_files``: Maximum documents emitted per sync (default: unbounded).
+        Without it, at most 100 API pages are fetched per sync; API pages are
+        distinct from emitted documents.
     """
 
     @property
@@ -193,8 +198,10 @@ class GoogleDriveConnector(Connector):
         # A page token is valid only for this listing, never across sync runs.
         page_token = None
         seen_page_tokens = set()
+        fetched_pages = 0
+        page_budget = None if max_files is not None else _DEFAULT_MAX_API_PAGES
 
-        while True:
+        while page_budget is None or fetched_pages < page_budget:
             params = _list_request_params(
                 query, checkpoint_time, page_token, include_shared
             )
@@ -202,6 +209,7 @@ class GoogleDriveConnector(Connector):
                 params["orderBy"] = "modifiedTime asc"
 
             data = self._api_get(f"{_DRIVE_API}/files", token, params)
+            fetched_pages += 1
             files = data.get("files", [])
             yield from files
 
@@ -237,8 +245,11 @@ class GoogleDriveConnector(Connector):
 
         if export_mime:
             content = self._export_file(file_id, export_mime, token)
-        elif mime_type.startswith("text/") and size < 10_000_000:
+        elif mime_type.startswith("text/") and size <= _MAX_FILE_SIZE:
             content = self._download_file(file_id, token)
+
+        if content is None:
+            return None
 
         return Document(
             source_type=ConnectorType.GOOGLE_DRIVE,
@@ -266,13 +277,13 @@ class GoogleDriveConnector(Connector):
         }
         return mapping.get(mime_type, "")
 
-    def _export_file(self, file_id: str, mime_type: str, token: str) -> str:
+    def _export_file(self, file_id: str, mime_type: str, token: str) -> str | None:
         """Export a Google Workspace file to the specified MIME type."""
         params = {"mimeType": mime_type}
         url = f"{_DRIVE_API}/files/{file_id}/export"
         return self._api_get_text(url, token, params)
 
-    def _download_file(self, file_id: str, token: str) -> str:
+    def _download_file(self, file_id: str, token: str) -> str | None:
         """Download a regular file's content."""
         url = f"{_DRIVE_API}/files/{file_id}"
         return self._api_get_text(url, token, {"alt": "media"})
@@ -315,7 +326,7 @@ class GoogleDriveConnector(Connector):
         url: str,
         token: str,
         params: dict[str, str],
-    ) -> str:
+    ) -> str | None:
         """Authenticated GET returning plain text."""
         if params:
             url = f"{url}?{urllib.parse.urlencode(params)}"
@@ -324,7 +335,10 @@ class GoogleDriveConnector(Connector):
             headers={"Authorization": f"Bearer {token}"},
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
-            return resp.read().decode(errors="replace")
+            content = resp.read(_MAX_FILE_SIZE + 1)
+            if len(content) > _MAX_FILE_SIZE:
+                return None
+            return content.decode(errors="replace")
 
 
 register_connector(GoogleDriveConnector())

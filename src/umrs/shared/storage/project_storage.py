@@ -255,7 +255,12 @@ def parse_s3_url(text: str) -> S3Locator:
 
 
 def _pg_query(parts: Any) -> dict[str, str]:
-    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    query: dict[str, str] = {}
+    for key, value in pairs:
+        if key in query:
+            raise StorageBindingError("query_key_ambiguous", key)
+        query[key] = value
     unknown = sorted(set(query) - _PG_QUERY_KEYS)
     if unknown:
         raise StorageBindingError("query_key_unsupported", ",".join(unknown))

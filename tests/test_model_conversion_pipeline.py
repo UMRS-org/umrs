@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from umrs.model_registry.conversion import (
+    MAX_RESULT_MANIFEST_BYTES,
     ConversionConfig,
     ConversionExecutionError,
     ConversionPipeline,
@@ -717,6 +718,70 @@ def test_offline_conversion_command_reuses_source_digest_validation():
         )
 
 
+def test_merge_qlora_command_includes_adapter_and_scale(tmp_path):
+    config = ConversionConfig(
+        conversion_type=ConversionType.MERGE_QLORA,
+        output_name="merged-qlora",
+        lora_adapter_path="adapters/qlora",
+        lora_scale=0.75,
+    )
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+
+    command = ConversionPipeline.generate_offline_command(
+        config,
+        source_path=source,
+        output_dir=output_dir,
+        source_sha256=SOURCE_SHA256,
+        converter_executable="model-converter",
+    )
+
+    assert ConversionPipeline.generate_container_command(config) == [
+        "python",
+        "-m",
+        "model_converter",
+        "merge_qlora",
+        "--adapter_path",
+        "adapters/qlora",
+        "--lora_scale",
+        "0.75",
+    ]
+
+    assert command == [
+        "model-converter",
+        "merge_qlora",
+        "--adapter_path",
+        "adapters/qlora",
+        "--lora_scale",
+        "0.75",
+        "--input",
+        str(source),
+        "--output_path",
+        str(output_dir),
+        "--source-sha256",
+        SOURCE_SHA256,
+        "--result-manifest",
+        str(output_dir / "result_manifest.json"),
+    ]
+
+    invalid_configs = [
+        replace(config, lora_adapter_path=adapter_path) for adapter_path in (None, "")
+    ]
+    invalid_configs.extend(
+        replace(config, lora_scale=scale)
+        for scale in (0, -1, float("nan"), float("inf"), float("-inf"))
+    )
+    for invalid_config in invalid_configs:
+        with pytest.raises(ValueError):
+            ConversionPipeline.generate_offline_command(
+                invalid_config,
+                source_path=source,
+                output_dir=output_dir,
+                source_sha256=SOURCE_SHA256,
+                converter_executable="model-converter",
+            )
+
+
 def _assert_offline_execution_error(execute, stage, **overrides):
     with pytest.raises(ConversionExecutionError, match=stage) as caught:
         execute(**overrides)
@@ -921,6 +986,24 @@ def test_offline_conversion_rejects_missing_or_invalid_manifests(tmp_path, manif
 
     execute = _offline_executor(_config(), tmp_path / "source", output_dir)
     _assert_offline_execution_error(execute, "manifest", runner=fake_runner)
+
+
+def test_offline_rejects_oversized_result_manifest(tmp_path):
+    output_dir = tmp_path / "output"
+
+    def fake_runner(argv, *, timeout):
+        manifest = _write_valid_offline_result(
+            _config(), SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+        )
+        manifest_path = Path(argv[argv.index("--result-manifest") + 1])
+        encoded = json.dumps(manifest).encode("utf-8")
+        manifest_path.write_bytes(encoded + b" " * (MAX_RESULT_MANIFEST_BYTES + 1 - len(encoded)))
+        return SimpleNamespace(returncode=0)
+
+    execute = _offline_executor(_config(), tmp_path / "source", output_dir)
+    error = _assert_offline_execution_error(execute, "manifest", runner=fake_runner)
+    assert "exceeds" in str(error)
+    assert str(MAX_RESULT_MANIFEST_BYTES) in str(error)
 
 
 @pytest.mark.parametrize(

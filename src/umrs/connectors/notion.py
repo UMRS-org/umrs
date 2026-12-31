@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 _NOTION_API = "https://api.notion.com/v1"
 _NOTION_VERSION = "2022-06-28"
+_DEFAULT_MAX_PAGES = 100
 
 
 def _parse_last_edited(value: Any) -> datetime | None:
@@ -89,6 +90,7 @@ class NotionConnector(Connector):
       - ``database_id``: Restrict sync to a specific database
       - ``filter``: JSON filter object for database queries
       - ``max_pages``: Maximum number of API requests per paginated operation
+        (default: 100)
     """
 
     @property
@@ -112,7 +114,7 @@ class NotionConnector(Connector):
     ) -> Iterator[Document]:
         token = config.credentials["api_token"]
         database_id = config.settings.get("database_id")
-        max_pages = config.settings.get("max_pages")
+        max_pages = config.settings.get("max_pages", _DEFAULT_MAX_PAGES)
 
         if database_id:
             pages = self._fetch_database(

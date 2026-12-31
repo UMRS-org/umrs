@@ -53,8 +53,13 @@ class _Cursor:
 
     def execute(self, sql: str, params: tuple = ()) -> None:
         self._db.queries.append(" ".join(sql.split()))
-        buckets, keys = params
-        self._rows = [r for r in self._db.rows if r[0] in buckets and r[1] in keys]
+        buckets, keys, etags = params
+        requested = set(zip(buckets, keys, etags, strict=True))
+        self._rows = [
+            r
+            for r in self._db.rows
+            if (r[0], r[1], r[2]) in requested or (r[0], r[1], "") in requested
+        ]
 
     def fetchall(self) -> list[tuple]:
         return self._rows

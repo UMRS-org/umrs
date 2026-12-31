@@ -25,6 +25,9 @@ from . import (
 
 logger = logging.getLogger(__name__)
 
+# A sync without max_pages still gets a finite number of Confluence API pages.
+_DEFAULT_MAX_API_PAGES = 100
+
 
 def _parse_last_modified(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
@@ -43,6 +46,15 @@ def _start_offset(checkpoint: SyncCheckpoint | None) -> int:
         return int(cursor)
     except (ValueError, TypeError):
         return 0
+
+
+def _checkpoint_time(checkpoint: SyncCheckpoint | None) -> datetime | None:
+    if checkpoint is None:
+        return None
+    last_sync = checkpoint.last_sync
+    if last_sync is not None and last_sync.tzinfo is None:
+        last_sync = last_sync.replace(tzinfo=timezone.utc)
+    return last_sync
 
 
 def _request_url(
@@ -177,6 +189,7 @@ class ConfluenceConnector(Connector):
 
     Optional settings:
       - ``max_pages``: Maximum number of API pages to fetch per sync
+        (default: 100). This budget counts API pages, not emitted documents.
 
     Required credentials:
       - ``email``: Atlassian account email
@@ -211,12 +224,10 @@ class ConfluenceConnector(Connector):
         email = config.credentials["email"]
         api_token = config.credentials["api_token"]
 
-        last_sync = checkpoint.last_sync if checkpoint else None
-        if last_sync is not None and last_sync.tzinfo is None:
-            last_sync = last_sync.replace(tzinfo=timezone.utc)
+        last_sync = _checkpoint_time(checkpoint)
         start = _start_offset(checkpoint)
         limit = 25
-        max_pages = config.settings.get("max_pages")
+        max_pages = config.settings.get("max_pages", _DEFAULT_MAX_API_PAGES)
 
         url = _request_url(base_url, space_key, last_sync, start, limit)
         requested_urls: set[str] = set()

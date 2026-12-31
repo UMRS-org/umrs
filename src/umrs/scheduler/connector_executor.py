@@ -88,9 +88,12 @@ class TickSummary:
 class ConnectorSyncExecutor:
     """Runs due connector_sync schedule entries against the registry."""
 
-    def __init__(self, schedule_store, sync_runner) -> None:
+    def __init__(self, schedule_store, sync_runner, max_schedules: int = 100) -> None:
+        if max_schedules <= 0:
+            raise ValueError("max_schedules must be positive")
         self._store = schedule_store
         self._runner = sync_runner
+        self._max_schedules = max_schedules
 
     def tick(
         self,
@@ -99,26 +102,41 @@ class ConnectorSyncExecutor:
         ingest: Callable | None = None,
         now: Any = None,
     ) -> TickSummary:
-        """Execute all due connector_sync schedules once."""
+        """Execute due connector_sync schedules up to the per-tick bound."""
         from ..connectors import get_connector_registry
 
         reg = registry or get_connector_registry()
         due = self._store.get_due(now)
         summary = TickSummary(due=len(due))
+        connector_attempts = 0
         for sched in due:
-            try:
-                result = self._execute_one(sched, reg, ingest)
-            except Exception as exc:
-                logger.exception(
-                    "Unexpected error executing connector schedule %s",
-                    sched.schedule_id,
-                )
+            is_connector = sched.job_type == "connector_sync"
+            if is_connector and connector_attempts >= self._max_schedules:
                 result = ExecutorResult(
                     schedule_id=sched.schedule_id,
                     schedule_name=sched.name,
-                    status="error",
-                    reason=f"unexpected executor error: {exc}",
+                    status="skipped",
+                    reason=(
+                        f"max_schedules={self._max_schedules} reached; "
+                        "deferred to a later tick"
+                    ),
                 )
+            else:
+                if is_connector:
+                    connector_attempts += 1
+                try:
+                    result = self._execute_one(sched, reg, ingest)
+                except Exception as exc:
+                    logger.exception(
+                        "Unexpected error executing connector schedule %s",
+                        sched.schedule_id,
+                    )
+                    result = ExecutorResult(
+                        schedule_id=sched.schedule_id,
+                        schedule_name=sched.name,
+                        status="error",
+                        reason=f"unexpected executor error: {exc}",
+                    )
             summary.results.append(result)
             if result.status == "ok":
                 summary.syncs_ok += 1
@@ -148,6 +166,8 @@ class ConnectorSyncExecutor:
                 reason="max_runs exhausted",
             )
 
+        # Record the attempt before configuration or runner failures can return.
+        self._store.mark_run(sched.schedule_id)
         config = _build_config(sched, registry)
         if isinstance(config, str):  # build failed → error reason
             return ExecutorResult(
@@ -169,7 +189,6 @@ class ConnectorSyncExecutor:
         report = self._runner.run(connector, config, ingest=ingest)
         reason_of_status = report.status
         status = "ok" if reason_of_status in ("ok", "skipped_disabled") else "error"
-        self._store.mark_run(sched.schedule_id)
         return ExecutorResult(
             schedule_id=sched.schedule_id,
             schedule_name=sched.name,

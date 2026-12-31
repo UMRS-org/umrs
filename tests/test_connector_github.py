@@ -29,6 +29,13 @@ def _issue(number, *, pull_request=False):
     return issue
 
 
+def _distinct_issue_pages(page_count):
+    return {
+        page: [_issue((page - 1) * 100 + number) for number in range(1, 101)]
+        for page in range(1, page_count + 1)
+    }
+
+
 def _tree_config():
     return ConnectorConfig(
         name="github-test",
@@ -203,6 +210,55 @@ def test_github_issue_pages_respect_max_pages(monkeypatch):
     assert requested_pages == [1]
     assert [document.metadata["issue_number"] for document in documents] == list(
         range(1, 101)
+    )
+
+
+def test_github_default_issue_pagination_is_bounded(monkeypatch):
+    connector = GitHubConnector()
+    monkeypatch.setattr(connector, "_fetch_tree", lambda *_args: [])
+    default_max_pages = 100
+    pages = _distinct_issue_pages(default_max_pages + 1)
+    final_updated_at = "2024-02-03T04:05:06Z"
+    pages[default_max_pages][-1]["updated_at"] = final_updated_at
+    requested_pages = []
+
+    def request(_path, _token, params):
+        page = int(params["page"])
+        requested_pages.append(page)
+        return pages[page]
+
+    monkeypatch.setattr(connector, "_request", request)
+    config = _tree_config()
+    config.settings["include_issues"] = True
+
+    documents = list(connector.fetch(config))
+
+    assert requested_pages == list(range(1, default_max_pages + 1))
+    assert len(documents) == default_max_pages * 100
+    _assert_default_issue_page(connector, documents, default_max_pages)
+
+    requested_pages.clear()
+    config.settings["max_pages"] = default_max_pages + 1
+    documents = list(connector.fetch(config))
+
+    assert requested_pages == list(range(1, default_max_pages + 2))
+    assert len(documents) == (default_max_pages + 1) * 100
+    assert documents[-1].metadata["issue_number"] == 10100
+
+    requested_pages.clear()
+    config.settings["max_pages"] = 0
+
+    assert list(connector.fetch(config)) == []
+    assert requested_pages == []
+
+
+def _assert_default_issue_page(connector, documents, default_max_pages):
+    first_number = (default_max_pages - 1) * 100 + 1
+    assert [document.metadata["issue_number"] for document in documents[-100:]] == list(
+        range(first_number, first_number + 100)
+    )
+    assert connector.document_checkpoint_cursor(documents[-1]) == (
+        "2024-02-03T04:05:06+00:00"
     )
 
 
@@ -579,3 +635,49 @@ def test_github_tree_file_content_preserves_document(monkeypatch):
         "branch": "main",
         "sha": "abc123",
     }
+
+
+def test_github_enforces_response_byte_cap(monkeypatch):
+    monkeypatch.setattr("umrs.connectors.github._MAX_FILE_SIZE", 4)
+    connector = GitHubConnector()
+    monkeypatch.setattr(
+        connector,
+        "_request",
+        lambda _path, _token, _params=None: {
+            "tree": [
+                {"type": "blob", "path": "oversized.txt", "size": 1},
+                {"type": "blob", "path": "exact.txt", "size": 4},
+                {"type": "blob", "path": "later.txt", "size": 2},
+            ]
+        },
+    )
+    reads = []
+
+    class _UndecodableBytes(bytes):
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("oversized response was decoded")
+
+    class _OversizedResponse(io.BytesIO):
+        def read(self, *args):
+            reads.append(args)
+            return _UndecodableBytes(super().read(*args))
+
+    bodies = {"exact.txt": b"1234", "later.txt": b"ok"}
+
+    def urlopen(request, timeout):
+        path = urllib.parse.unquote(urllib.parse.urlsplit(request.full_url).path)
+        filename = path.rsplit("/", 1)[-1]
+        if filename == "oversized.txt":
+            return _OversizedResponse(b"12345")
+        return io.BytesIO(bodies[filename])
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+
+    documents = list(connector.fetch(_tree_config()))
+
+    assert [document.source_id for document in documents] == [
+        "owner/repo/exact.txt",
+        "owner/repo/later.txt",
+    ]
+    assert [document.content for document in documents] == ["1234", "ok"]
+    assert reads == [(5,)]

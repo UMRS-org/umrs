@@ -251,6 +251,39 @@ def _fire_post_upload_ingest(
     )
 
 
+def _project_id_from_jwt(
+    authorization: str | None,
+    x_project_id: str | None,
+    *,
+    strict: bool,
+) -> str | None:
+    """Resolve a JWT-authorized project, or let MVP use its legacy fallback."""
+    # Keep endpoint helpers lazy so file routes do not import the endpoint
+    # registry while their own module is being assembled.
+    from .endpoints import (
+        _claim_project_memberships,
+        _jwt_claims,
+        _project_id_authorized_by_claims,
+    )
+
+    try:
+        claims = _jwt_claims(authorization, required=False)
+    except HTTPException:
+        if strict:
+            raise
+        # MVP deliberately treats an unusable JWT as absent so its explicit
+        # development-only header and default-project fallbacks still apply.
+        return None
+
+    if claims is None:
+        return None
+    if not strict and not _claim_project_memberships(claims):
+        # A token without project or membership claims has no usable project
+        # authorization; retain MVP's explicit header/default-project behavior.
+        return None
+    return _project_id_authorized_by_claims(claims, _header_str(x_project_id))
+
+
 def get_project_id(
     authorization: str | None = Header(None),
     x_verified_project_id: str | None = Header(None),
@@ -268,12 +301,10 @@ def get_project_id(
     Strict mode: honor X-Verified-Project-ID ONLY with a valid gateway
     signature over the full identity tuple (live-spoof class closed.
     """
+    strict = os.environ.get("UMRS_AUTH_MODE", "strict").strip().lower() == "strict"
     verified_project_id = _header_str(x_verified_project_id)
-    if (
-        # Default strict (audit B12): mvp is an explicit dev opt-in.
-        os.environ.get("UMRS_AUTH_MODE", "strict").strip().lower() == "strict"
-        and verified_project_id
-    ):
+    # Default strict (audit B12): mvp is an explicit dev opt-in.
+    if strict and verified_project_id:
         from ._verified_headers import handshake_secret, verified_headers_trusted
 
         if verified_headers_trusted(
@@ -291,8 +322,13 @@ def get_project_id(
                 "Verified project identity rejected (signature mismatch)",
             )
         )
+
+    jwt_project_id = _project_id_from_jwt(authorization, x_project_id, strict=strict)
+    if jwt_project_id is not None:
+        return jwt_project_id
+
     # Default strict (audit B12): mvp is an explicit dev opt-in.
-    if os.environ.get("UMRS_AUTH_MODE", "strict").strip().lower() == "strict":
+    if strict:
         raise_typed(
             PlatformError.auth(
                 "verified_project_required",

@@ -80,6 +80,15 @@ def test_spec_defaults_applied():
     assert out["embedding_dim"] is None
 
 
+def test_reindex_spec_rejects_batch_limit_above_page_cap():
+    assert reindex.KNOWLEDGE_REINDEX_MAX_BATCH_LIMIT == 10_000
+    out = validate_knowledge_reindex_spec({**SPEC, "batch_limit": 10_000})
+    assert out["batch_limit"] == 10_000
+
+    with pytest.raises(EmbeddingMetadataError, match=r"batch_limit.*10000"):
+        validate_knowledge_reindex_spec({**SPEC, "batch_limit": 10_001})
+
+
 def test_reindex_sweep_selects_same_model_dimension_mismatch():
     cur = _Cur(rows=[("art-other-dim",)])
     spec = validate_knowledge_reindex_spec({**SPEC, "embedding_dim": 768})
@@ -300,6 +309,29 @@ def test_reembed_jobs_stay_in_the_jobs_project_with_their_sources(monkeypatch):
     assert cur.statements[2][1] == (["art-1", "art-2", "art-3"], "p1")
 
 
+def test_reindex_stops_when_sweep_makes_no_progress(monkeypatch):
+    """A repeated full page is an error, not another embedding wave."""
+    monkeypatch.setenv("UMRS_KNOWLEDGE_EMBED_MODEL", "/srv/models/bge-m3")
+    page = [("art-1",), ("art-2",)]
+    sources = [
+        ("art-1", "p1", "k1", "document", {"source_name": "a.md"}),
+        ("art-2", "p1", "k2", "document", {}),
+    ]
+    cur = _Cur(batches=[page, sources, [], page, sources, []])
+    monkeypatch.setattr(reindex, "_artifact_conn", lambda: _conn_scope(cur))
+    _stub_compute(monkeypatch)
+    submitted = _stub_job_service(monkeypatch)
+
+    with pytest.raises(EmbeddingMetadataError, match="sweep stalled.*did not advance"):
+        _sync(_run_backend(KnowledgeReindexBackend(), dict(SPEC, batch_limit=2)))
+
+    assert len(submitted) == 1
+    sweep_statements = [
+        q for q, _ in cur.statements if "SELECT artifact_id FROM knowledge_artifacts" in q
+    ]
+    assert len(sweep_statements) == 2
+
+
 @pytest.mark.parametrize("site", ["", "/srv/models/e5-base-v2"])
 def test_target_model_must_be_the_site_embedder(monkeypatch, site):
     monkeypatch.setenv("UMRS_KNOWLEDGE_EMBED_MODEL", site)
@@ -354,6 +386,35 @@ def test_checker_fails_on_missing_or_malformed_ref():
     assert _sync(KnowledgeReindexStatusChecker().check_status(attempt, job)).status == "failed"
     attempt, job = _make_attempt("custom|foo=bar")
     assert _sync(KnowledgeReindexStatusChecker().check_status(attempt, job)).status == "failed"
+
+
+def test_checker_reports_permanently_skipped_artifacts():
+    ref = (
+        "knowledge_reindex|database=db|table=items|index=idx|model=model|"
+        "scheme=fixed-v0|swept=12|reembed_jobs=2|pages=3|failed_skipped=9"
+    )
+    attempt, job = _make_attempt(ref)
+    result = _sync(KnowledgeReindexStatusChecker().check_status(attempt, job))
+
+    assert result.status == "succeeded"
+    assert result.metrics == {
+        "swept": "12",
+        "reembed_jobs": "2",
+        "pages": "3",
+        "failed_skipped": "9",
+    }
+
+    legacy_attempt, legacy_job = _make_attempt(ref.replace("|failed_skipped=9", ""))
+    legacy_result = _sync(
+        KnowledgeReindexStatusChecker().check_status(legacy_attempt, legacy_job)
+    )
+    assert legacy_result.status == "succeeded"
+    assert legacy_result.metrics == {
+        "swept": "12",
+        "reembed_jobs": "2",
+        "pages": "3",
+        "failed_skipped": "0",
+    }
 
 
 # ── wiring ────────────────────────────────────────────────────────────────

@@ -4,7 +4,14 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from umrs.api.models import get_model_store, router
+from umrs.api.models import (
+    CERTIFICATION_NOTES_MAX_BYTES,
+    CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES,
+    CERTIFICATION_SMOKE_MESSAGE_LIMIT,
+    CERTIFICATION_SMOKE_PROMPT_MAX_BYTES,
+    get_model_store,
+    router,
+)
 from umrs.model_registry.certification import CertificationResult
 from umrs.model_registry.models import ModelEntry, ModelScope
 from umrs.model_registry.store import HiddenModelError, ModelNotFoundError
@@ -29,6 +36,7 @@ class _FakeModelStore:
         self.certifications: dict[tuple[str, str], CertificationResult] = {}
         self.certification_reads = 0
         self.certification_list_reads = 0
+        self.certification_list_calls = []
 
     def get_model(self, model_id, ctx):
         model = self.models.get(model_id)
@@ -48,8 +56,9 @@ class _FakeModelStore:
         self.certification_reads += 1
         return self.certifications.get((model_id, cert_id))
 
-    def list_certifications(self, model_id, limit=100, offset=0):
+    def list_certifications(self, model_id, limit=100, offset=0, active_only=False):
         self.certification_list_reads += 1
+        self.certification_list_calls.append((model_id, limit, offset, active_only))
         records = sorted(
             (
                 result
@@ -193,6 +202,62 @@ def test_record_certification_rejects_non_boolean_smoke_passed():
     )
     assert passed.smoke_test_passed is True
     assert passed.is_valid_for("launcher-sha256") is True
+
+
+def test_certification_request_bounds_smoke_evidence():
+    store = _FakeModelStore()
+
+    def unexpected_store_call(*args, **kwargs):
+        raise AssertionError("oversized smoke evidence reached the model store")
+
+    store.get_model = unexpected_store_call
+    store.record_certification = unexpected_store_call
+    oversized_fields = (
+        (
+            "smoke_test_prompt",
+            "p" * (CERTIFICATION_SMOKE_PROMPT_MAX_BYTES + 1),
+            CERTIFICATION_SMOKE_PROMPT_MAX_BYTES,
+        ),
+        (
+            "smoke_test_messages",
+            [{"role": "user", "content": "message"}] * (CERTIFICATION_SMOKE_MESSAGE_LIMIT + 1),
+            CERTIFICATION_SMOKE_MESSAGE_LIMIT,
+        ),
+        (
+            "notes",
+            "n" * (CERTIFICATION_NOTES_MAX_BYTES + 1),
+            CERTIFICATION_NOTES_MAX_BYTES,
+        ),
+    )
+
+    with _client(store) as client:
+        for field_name, value, limit in oversized_fields:
+            payload = _certification_payload()
+            payload[field_name] = value
+            response = client.post(
+                "/umrs/models/mdl-alice/certifications",
+                params={"user_id": "admin", "is_admin": "true"},
+                json=payload,
+            )
+            assert response.status_code == 422, response.text
+            assert str(limit) in response.text
+
+        payload = _certification_payload()
+        payload["smoke_test_prompt"] = "p" * CERTIFICATION_SMOKE_PROMPT_MAX_BYTES
+        payload["smoke_test_messages"] = [
+            {
+                "role": "user",
+                "content": "m" * (CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES // 2),
+            }
+        ]
+        payload["notes"] = "n" * CERTIFICATION_NOTES_MAX_BYTES
+        response = client.post(
+            "/umrs/models/mdl-alice/certifications",
+            params={"user_id": "admin", "is_admin": "true"},
+            json=payload,
+        )
+        assert response.status_code == 422, response.text
+        assert str(CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES) in response.text
 
 
 def test_admin_can_record_and_read_a_certification():
@@ -363,6 +428,30 @@ def test_list_model_certifications():
         _assert_certification_page(response)
         _assert_certification_pagination_and_isolation(client)
         _assert_certification_list_validation_and_acl(client, store)
+
+
+def test_certification_list_can_request_only_active_evidence():
+    store = _FakeModelStore()
+    _seed_certification_history(store)
+    with _client(store) as client:
+        response = client.get(
+            "/umrs/models/mdl-alice/certifications",
+            params={
+                "user_id": "alice",
+                "active_only": "true",
+                "limit": 2,
+                "offset": 1,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert store.certification_list_calls == [("mdl-alice", 2, 1, True)]
+
+        denied = client.get(
+            "/umrs/models/mdl-alice/certifications",
+            params={"user_id": "bob", "active_only": "true"},
+        )
+        assert denied.status_code == 404
+        assert store.certification_list_calls == [("mdl-alice", 2, 1, True)]
 
 
 def test_non_admin_cannot_record_and_inaccessible_model_is_not_a_certification_oracle():

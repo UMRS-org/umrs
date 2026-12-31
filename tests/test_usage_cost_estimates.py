@@ -4,6 +4,7 @@ import asyncio
 from datetime import date
 from types import SimpleNamespace
 
+import pytest
 from umrs.api import usage
 from umrs.billing import cost_model
 from umrs.billing.cost_model import ModelPricing, TokenRates, compute_cost
@@ -390,3 +391,24 @@ def test_usage_rollups_paginate_without_hard_cap():
     for sql, _params in cursor.calls:
         normalized_sql = " ".join(sql.split())
         assert "ORDER BY total_tokens DESC, model LIMIT %s OFFSET %s" in normalized_sql
+
+
+def test_usage_rollups_reject_non_progressing_pages():
+    class RepeatedPageCursor(_SummaryPageCursor):
+        def execute(self, sql, params):
+            self.calls.append((sql, list(params)))
+            if len(self.calls) > 2:
+                raise AssertionError("a third page must not be requested")
+            self.page = self.source_rows[: params[-2]]
+
+    source_rows = [(f"model-{index:03d}", 200 - index) for index in range(200)]
+    cursor = RepeatedPageCursor(source_rows)
+    connection = SimpleNamespace(cursor=lambda: cursor)
+    returned = []
+    pool = SimpleNamespace(getconn=lambda: connection, putconn=returned.append)
+
+    with pytest.raises(RuntimeError, match="same full page"):
+        usage._query_summary(pool, group_by="model")
+
+    assert [params[-1] for _sql, params in cursor.calls] == [0, 200]
+    assert returned == [connection]

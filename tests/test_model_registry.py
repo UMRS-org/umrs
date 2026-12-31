@@ -573,12 +573,8 @@ class TestModelStore:
         invalidated_row = active_row[:-2] + (invalidated_at, "launcher changed")
         self.mock_cursor.fetchone.side_effect = [invalidated_row, invalidated_row]
 
-        first = self.store.invalidate_certification(
-            "mdl-1", "cert-1", "launcher changed"
-        )
-        second = self.store.invalidate_certification(
-            "mdl-1", "cert-1", "replacement reason"
-        )
+        first = self.store.invalidate_certification("mdl-1", "cert-1", "launcher changed")
+        second = self.store.invalidate_certification("mdl-1", "cert-1", "replacement reason")
 
         _assert_invalidation_results(first, second, invalidated_at)
         assert self.mock_cursor.execute.call_count == 2
@@ -631,19 +627,43 @@ class TestModelStore:
         recorded = self.store.record_certification(result)
         fetched = self.store.get_certification("mdl-1", "cert-1")
         listed = self.store.list_certifications("mdl-1")
-        invalidated = self.store.invalidate_certification(
-            "mdl-1", "cert-1", "expired evidence"
-        )
+        invalidated = self.store.invalidate_certification("mdl-1", "cert-1", "expired evidence")
 
         assert recorded.expires_at == expires_at.isoformat()
         _assert_certification_expiry_reads(fetched, listed, invalidated, expires_at)
-        assert CertificationResult.from_dict(fetched.to_dict()).expires_at == str(
-            expires_at
-        )
+        assert CertificationResult.from_dict(fetched.to_dict()).expires_at == str(expires_at)
         calls = self.mock_cursor.execute.call_args_list
         assert len(calls) == 4
         assert all("expires_at" in call.args[0] for call in calls)
         assert calls[0].args[1][9] == expires_at.isoformat()
+
+    def test_list_certifications_active_only_filters_before_pagination(self):
+        self.store.list_certifications("mdl-1", limit=7, offset=11, active_only=True)
+
+        sql, params = self.mock_cursor.execute.call_args.args
+        normalized_sql = " ".join(sql.split())
+        active_predicates = (
+            "invalidated_at IS NULL",
+            "certified_at IS NOT NULL",
+            "(expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",
+            "smoke_test_result -> 'passed' = 'true'::jsonb",
+        )
+        active_filter = normalized_sql.split("WHERE model_id = %s", 1)[1].split("ORDER BY", 1)[0]
+        assert all(predicate in active_filter for predicate in active_predicates)
+        assert normalized_sql.endswith(
+            "ORDER BY certified_at DESC, cert_id DESC LIMIT %s OFFSET %s"
+        )
+        assert params == ("mdl-1", 7, 11)
+
+        self.mock_cursor.execute.reset_mock()
+        self.store.list_certifications("mdl-1", limit=7, offset=11)
+        omitted_sql, omitted_params = self.mock_cursor.execute.call_args.args
+        self.mock_cursor.execute.reset_mock()
+        self.store.list_certifications("mdl-1", limit=7, offset=11, active_only=False)
+        disabled_sql, disabled_params = self.mock_cursor.execute.call_args.args
+        assert omitted_sql == disabled_sql
+        assert omitted_params == disabled_params == ("mdl-1", 7, 11)
+        assert all(predicate not in disabled_sql for predicate in active_predicates)
 
     def test_list_models_filters_by_visibility(self):
         """Test list_models returns only visible models."""

@@ -283,7 +283,7 @@ def test_a_list_beyond_its_cap_is_cut_and_the_rest_counted(
     path: list[Any], rows: list[Any], kept: int
 ) -> None:
     clean = checked_compute_survey(_with(path, rows))
-    cap = {"gpus": 16, "interconnect": 16, "scratch": 1, "isa": 19, "errors": 5}[path[-1]]
+    cap = {"gpus": 16, "interconnect": 16, "scratch": 1, "isa": 19, "errors": 6}[path[-1]]
     assert (len(_at(clean, path)), clean["dropped_rows"]) == (kept, len(rows) - cap)
 
 
@@ -291,7 +291,7 @@ def test_the_caps_are_the_contract_values() -> None:
     caps = (sc.MAX_COMPUTE_BYTES, sc.MAX_COMPUTE_TARGETS, sc.MAX_GPU_ROWS, sc.MAX_INTERCONNECT_ROWS)
     assert caps == (65536, 16, 16, 16)
     assert (sc.COMPUTE_FORMAT, sc.RECORD_FORMAT) == (1, 2)
-    assert sc.COMPUTE_PARTS == ("cpu", "memory", "gpus", "interconnect", "scratch")
+    assert sc.COMPUTE_PARTS == ("cpu", "memory", "gpus", "interconnect", "scratch", "isolation")
 
 
 # ── checked_compute_survey: refusals ──────────────────────────────────────

@@ -13,6 +13,7 @@ _CUTOFF = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 _NEW_EDIT = "2024-01-03T04:05:06.000Z"
 _NEW_EDIT_PARSED = datetime(2024, 1, 3, 4, 5, 6, tzinfo=timezone.utc)
 _OLD_EDIT = "2024-01-01T00:00:00.000Z"
+_DEFAULT_MAX_PAGES = 100
 
 
 def _config(
@@ -513,6 +514,86 @@ def test_notion_block_content_error_propagates(
 
     with pytest.raises(RuntimeError, match="block fetch failed"):
         list(connector.fetch(_config()))
+
+
+@pytest.mark.parametrize("database_id", [None, "database-id"])
+def test_notion_default_pagination_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+    database_id: str | None,
+) -> None:
+    connector = NotionConnector()
+    responses = [
+        {
+            "results": [],
+            "next_cursor": f"cursor-{index}",
+            "has_more": True,
+        }
+        for index in range(_DEFAULT_MAX_PAGES)
+    ]
+    responses.append({"results": [], "next_cursor": None, "has_more": False})
+    api_calls = _install_fake_api(monkeypatch, connector, responses)
+
+    documents = list(connector.fetch(_config(database_id)))
+
+    assert documents == []
+    assert len(api_calls) == _DEFAULT_MAX_PAGES
+    assert api_calls[-1][1]["start_cursor"] == f"cursor-{_DEFAULT_MAX_PAGES - 2}"
+
+
+def test_notion_default_pagination_bounds_block_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [_page("new-page", _NEW_EDIT)],
+                "next_cursor": None,
+                "has_more": False,
+            }
+        ],
+    )
+    responses = [
+        {
+            "results": [
+                {
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [{"plain_text": f"Block {index}"}],
+                    },
+                }
+            ],
+            "next_cursor": f"block-cursor-{index}",
+            "has_more": True,
+        }
+        for index in range(_DEFAULT_MAX_PAGES)
+    ]
+    responses.append(
+        {
+            "results": [
+                {
+                    "type": "paragraph",
+                    "paragraph": {
+                        "rich_text": [{"plain_text": "Beyond the default"}],
+                    },
+                }
+            ],
+            "next_cursor": None,
+            "has_more": False,
+        }
+    )
+    block_calls = _install_fake_block_api(monkeypatch, connector, responses)
+
+    documents = list(connector.fetch(_config()))
+
+    assert len(documents) == 1
+    assert documents[0].content == "\n".join(
+        f"Block {index}" for index in range(_DEFAULT_MAX_PAGES)
+    )
+    assert len(block_calls) == _DEFAULT_MAX_PAGES
+    assert block_calls[-1][1]["start_cursor"] == (f"block-cursor-{_DEFAULT_MAX_PAGES - 2}")
 
 
 def test_notion_search_respects_max_pages(

@@ -4,7 +4,8 @@ KNOWLEDGE_EMBED's model compute (tokenize, chunk, embed) runs in a
 throwaway rootless-Podman container instead of the UMRS server process:
 
 - ``--network=none``, read-only root filesystem, ``no-new-privileges``, all
-  capabilities dropped — the profile's "model-fetch denied, no egress";
+  capabilities dropped, a 512-process limit and a 256-descriptor limit — the
+  profile's "model-fetch denied, no egress";
 - the pre-staged model directory mounted read-only, Hugging Face offline;
 - JSON over stdin/stdout (``umrs.knowledge.embed_worker``) — texts in,
   chunks + vectors out. No credentials, database or object-store access
@@ -124,6 +125,8 @@ def sandbox_config_from_env(model_dir: str) -> SandboxConfig | None:
 
 
 EMBED_WORKER_MODULE = "umrs.knowledge.embed_worker"
+#: Soft and hard file-descriptor limit of every embedding sandbox.
+EMBED_NOFILE_LIMIT = 256
 
 
 def worker_sandbox_config() -> SandboxConfig | None:
@@ -170,7 +173,10 @@ def build_argv(
         "-i",
         "--network=none",
         "--read-only",
-        "--tmpfs=/tmp",
+        "--pids-limit=512",
+        "--ulimit",
+        f"nofile={EMBED_NOFILE_LIMIT}:{EMBED_NOFILE_LIMIT}",
+        "--tmpfs=/tmp:size=1g,noexec,nosuid,nodev",
         "--security-opt=no-new-privileges",
         "--cap-drop=all",
         f"--memory={config.memory}",

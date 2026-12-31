@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 from umrs.connectors import ConnectorType
@@ -114,6 +114,141 @@ def test_tick_marks_runs():
     executor.tick(now=_NOW)
     assert store.get(sched.schedule_id).run_count == 1
     assert store.get(sched.schedule_id).last_run is not None
+
+
+def _assert_attempt_state(store, schedules, last_run, run_count):
+    for sched in schedules:
+        persisted = store.get(sched.schedule_id)
+        assert persisted.last_run == last_run
+        assert persisted.run_count == run_count
+
+
+def test_tick_marks_failed_connector_attempts():
+    runner_failure = _spec(name="runner-failure", cron="* * * * *")
+    config_failure = _spec(
+        name="config-failure",
+        cron="* * * * *",
+        job_config={"type": "not-a-connector"},
+    )
+    store = _store_with(runner_failure, config_failure)
+
+    class RaisingRunner(_RecordingRunner):
+        def run(self, connector, config, ingest=None):
+            super().run(connector, config, ingest=ingest)
+            raise RuntimeError("runner defect")
+
+    runner = RaisingRunner()
+    executor = ConnectorSyncExecutor(store, runner)
+    first_tick = _NOW.replace(second=10)
+    second_tick = _NOW.replace(second=40)
+    next_minute = second_tick + timedelta(minutes=1)
+
+    with patch("umrs.scheduler.datetime") as scheduler_datetime:
+        scheduler_datetime.now.return_value = first_tick
+        first_summary = executor.tick(now=first_tick)
+
+        assert (first_summary.due, first_summary.syncs_error) == (2, 2)
+        assert runner.calls == [("runner-failure", "filesystem")]
+        _assert_attempt_state(store, (runner_failure, config_failure), first_tick, 1)
+
+        scheduler_datetime.now.return_value = second_tick
+        second_summary = executor.tick(now=second_tick)
+
+        assert (second_summary.due, second_summary.syncs_error) == (0, 0)
+        assert len(runner.calls) == 1
+
+        scheduler_datetime.now.return_value = next_minute
+        retry_summary = executor.tick(now=next_minute)
+
+    assert (retry_summary.due, retry_summary.syncs_error) == (2, 2)
+    assert runner.calls == [
+        ("runner-failure", "filesystem"),
+        ("runner-failure", "filesystem"),
+    ]
+    _assert_attempt_state(store, (runner_failure, config_failure), next_minute, 2)
+
+
+def test_tick_defers_due_schedules_beyond_the_configured_bound():
+    schedules = [_spec(name=f"due-{index}") for index in range(3)]
+    store = _store_with(*schedules)
+    runner = _RecordingRunner()
+    executor = ConnectorSyncExecutor(store, runner, max_schedules=2)
+    deferred = schedules[2]
+
+    with patch("umrs.scheduler.datetime") as scheduler_datetime:
+        scheduler_datetime.now.return_value = _NOW
+        with patch.object(store, "mark_run", wraps=store.mark_run) as mark_run:
+            summary = executor.tick(now=_NOW)
+
+        assert (summary.due, summary.syncs_ok, summary.skipped, runner.calls) == (
+            3,
+            2,
+            1,
+            [("due-0", "filesystem"), ("due-1", "filesystem")],
+        )
+        deferred_result = summary.results[2]
+        assert (deferred_result.schedule_id, deferred_result.status) == (
+            deferred.schedule_id,
+            "skipped",
+        )
+        assert "deferred" in deferred_result.reason
+        assert mark_run.call_args_list == [
+            call(schedules[0].schedule_id),
+            call(schedules[1].schedule_id),
+        ]
+        assert store.get(deferred.schedule_id).run_count == 0
+
+        next_summary = executor.tick(now=_NOW)
+
+    assert (next_summary.due, next_summary.syncs_ok) == (1, 1)
+    assert (runner.calls[-1], store.get(deferred.schedule_id).run_count) == (
+        ("due-2", "filesystem"),
+        1,
+    )
+
+
+def test_non_connector_jobs_do_not_consume_connector_tick_allowance():
+    recipes = (
+        _spec(name="recipe-0", job_type="recipe_run", job_config={}),
+        _spec(name="recipe-1", job_type="recipe_run", job_config={}),
+    )
+    connector = _spec(name="connector")
+    store = _store_with(*recipes, connector)
+    runner = _RecordingRunner()
+    executor = ConnectorSyncExecutor(store, runner, max_schedules=1)
+
+    with patch.object(store, "mark_run", wraps=store.mark_run) as mark_run:
+        summary = executor.tick(now=_NOW)
+
+    assert (summary.due, summary.syncs_ok, summary.syncs_error, summary.skipped) == (
+        3,
+        1,
+        0,
+        2,
+    )
+    assert [result.schedule_id for result in summary.results] == [
+        recipes[0].schedule_id,
+        recipes[1].schedule_id,
+        connector.schedule_id,
+    ]
+    assert [result.status for result in summary.results] == ["skipped", "skipped", "ok"]
+    assert (
+        summary.results[0].reason
+        == summary.results[1].reason
+        == "job_type=recipe_run not connector_sync"
+    )
+    assert runner.calls == [("connector", "filesystem")]
+    assert mark_run.call_args_list == [call(connector.schedule_id)]
+
+
+@pytest.mark.parametrize("max_schedules", [0, -1])
+def test_rejects_non_positive_schedule_bound(max_schedules):
+    with pytest.raises(ValueError, match="max_schedules"):
+        ConnectorSyncExecutor(
+            _store_with(),
+            _RecordingRunner(),
+            max_schedules=max_schedules,
+        )
 
 
 def test_tick_does_not_repeat_connector_within_same_cron_minute():

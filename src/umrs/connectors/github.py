@@ -51,6 +51,8 @@ _TEXT_EXTENSIONS = {
     ".sql",
 }
 _MAX_FILE_SIZE = 1_000_000  # 1 MB
+# A default issue sync is bounded to 100 API pages of up to 100 issues each.
+_DEFAULT_MAX_ISSUE_PAGES = 100
 
 
 class GitHubConnector(Connector):
@@ -109,7 +111,7 @@ class GitHubConnector(Connector):
 
     def _fetch_file_content(
         self, repo: str, path: str, token: str, branch: str | None = None
-    ) -> str:
+    ) -> str | None:
         """Fetch raw file content."""
         encoded_path = urllib.parse.quote(path, safe="/")
         url = f"{_GITHUB_API}/repos/{repo}/contents/{encoded_path}"
@@ -125,7 +127,10 @@ class GitHubConnector(Connector):
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+            content = resp.read(_MAX_FILE_SIZE + 1)
+            if len(content) > _MAX_FILE_SIZE:
+                return None
+            return content.decode("utf-8", errors="replace")
 
     def fetch(
         self,
@@ -153,6 +158,8 @@ class GitHubConnector(Connector):
                 continue
 
             content = self._fetch_file_content(repo, path, token, branch)
+            if content is None:
+                continue
 
             yield Document(
                 source_type=ConnectorType.GITHUB,
@@ -227,7 +234,8 @@ class GitHubConnector(Connector):
         page = 1
         seen_issue_pages: set[str] = set()
         fetched_pages = 0
-        while max_pages is None or fetched_pages < max_pages:
+        page_limit = _DEFAULT_MAX_ISSUE_PAGES if max_pages is None else max_pages
+        while fetched_pages < page_limit:
             page_params = {**params, "page": str(page)}
             issues = self._request(f"/repos/{repo}/issues", token, page_params)
             fetched_pages += 1

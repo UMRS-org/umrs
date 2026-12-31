@@ -17,6 +17,7 @@ from __future__ import annotations
 import io
 import os
 import tracemalloc
+import zipfile
 import zlib
 from typing import Any
 
@@ -25,6 +26,7 @@ from tests.test_c3_knowledge_bounded_reads import _S3
 from umrs.data_catalog import extract
 from umrs.jobs import knowledge_adapters as ka
 from umrs.knowledge import canonical_identity
+from umrs.knowledge import office_extract as oe
 
 _TEXT = "Thesis chapter one: quantum materials"
 _KEY = ("kb", "projects/p/knowledge/artifacts/h")
@@ -140,6 +142,24 @@ def _pptx(image_side: int) -> bytes:
     return out.getvalue()
 
 
+def _pptx_with_expanded_slide() -> bytes:
+    """Keep a valid deck, but make one slide XML part expand past the caps."""
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(_pptx(256))) as source, zipfile.ZipFile(
+        output, "w"
+    ) as target:
+        for info in source.infolist():
+            data = source.read(info)
+            if info.filename == "ppt/slides/slide1.xml":
+                marker = b"<a:t>Graphene membranes</a:t>"
+                assert marker in data
+                data = data.replace(
+                    marker, b"<a:t>" + b"x" * (32 * 1024) + b"</a:t>", 1
+                )
+            target.writestr(info, data)
+    return output.getvalue()
+
+
 def _source(name: str) -> dict[str, Any]:
     return {"artifact_id": "art-1", "source_ref": _KEY[1], "metadata": {"source_name": name}}
 
@@ -174,6 +194,205 @@ def test_a_deck_past_read_cap_gives_the_text_of_the_whole_deck(small_cap):
     assert result.failed_items == [] and content is not None
     whole, _tags = extract._extract_pptx_detailed(deck)
     assert content.decode() == whole and _TEXT in whole
+
+
+def _large_office(
+    parts: dict[str, bytes], *, xml_compression: int = zipfile.ZIP_STORED
+) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as package:
+        for name, content in parts.items():
+            package.writestr(name, content, compress_type=xml_compression)
+        package.writestr("padding.bin", b"0" * 4096)
+    return output.getvalue()
+
+
+def test_large_docx_and_xlsx_are_extracted_from_spooled_files(small_cap, monkeypatch):
+    monkeypatch.setattr(ka, "_embed_read_bytes", lambda: 1024)
+    word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    sheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    documents = {
+        "report.docx": _large_office(
+            {
+                "word/header1.xml": (
+                    f'<w:hdr xmlns:w="{word}"><w:p><w:r><w:t>Header text.</w:t>'
+                    "</w:r></w:p></w:hdr>"
+                ).encode(),
+                "word/document.xml": (
+                    f'<w:document xmlns:w="{word}"><w:body><w:p><w:r><w:t>'
+                    "Body text.</w:t></w:r></w:p></w:body></w:document>"
+                ).encode(),
+            }
+        ),
+        "book.xlsx": _large_office(
+            {
+                "xl/worksheets/sheet2.xml": (
+                    f'<worksheet xmlns="{sheet}"><sheetData><row><c t="inlineStr">'
+                    "<is><t>Second sheet.</t></is></c></row></sheetData></worksheet>"
+                ).encode(),
+                "xl/sharedStrings.xml": (
+                    f'<sst xmlns="{sheet}"><si><t>Shared text.</t></si></sst>'
+                ).encode(),
+                "xl/worksheets/sheet1.xml": (
+                    f'<worksheet xmlns="{sheet}"><sheetData><row><c t="s"><v>0</v>'
+                    '</c><c t="inlineStr"><is><t>First sheet inline.</t></is></c>'
+                    "</row></sheetData></worksheet>"
+                ).encode(),
+            }
+        ),
+    }
+    expected = {
+        "report.docx": "Body text.\nHeader text.",
+        "book.xlsx": "Shared text.\tFirst sheet inline.\nSecond sheet.",
+    }
+
+    def no_pptx(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("DOCX/XLSX must not use the PPTX extractor")
+
+    def no_whole_fetch(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("DOCX/XLSX must not be fetched whole a second time")
+
+    monkeypatch.setattr(extract, "_pptx_text", no_pptx)
+    monkeypatch.setattr(extract, "extract_document_file", no_pptx)
+    monkeypatch.setattr(ka, "_fetch_artifact_bytes", no_whole_fetch)
+    for name, content in documents.items():
+        assert len(content) > 1024
+        s3 = _S3({_KEY: content})
+        understood = ka.KnowledgeUnderstandResult()
+        extracted = ka._understand_bytes(s3, "kb", _source(name), understood)
+        assert understood.failed_items == []
+        assert extracted is not None and extracted.decode() == expected[name]
+
+        embedded = ka.KnowledgeEmbedResult()
+        embedded_content = ka._embed_bytes(_source(name), s3, "kb", embedded)
+        assert embedded_content == expected[name].encode()
+        assert embedded.failed_items == []
+        assert max(s3.reads) <= ka._STREAM_PART_BYTES
+
+
+def _expanding_office(kind: str) -> tuple[bytes, str]:
+    if kind == "docx":
+        document = (
+            b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:body><w:p><w:r><w:t>"
+            + b"D" * 512
+            + b"</w:t></w:r></w:p></w:body></w:document>"
+        )
+        header = (
+            b'<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            b"<w:p><w:r><w:t>"
+            + b"H" * 512
+            + b"</w:t></w:r></w:p></w:hdr>"
+        )
+        content = _large_office(
+            {"word/document.xml": document, "word/header1.xml": header},
+            xml_compression=zipfile.ZIP_DEFLATED,
+        )
+        return content, "D" * 512 + "\n" + "H" * 512
+    shared = (
+        b'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b"<si><t>" + b"S" * 512 + b"</t></si></sst>"
+    )
+    worksheet = (
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row><c t="inlineStr"><is><t>'
+        + b"W" * 512
+        + b"</t></is></c></row></sheetData></worksheet>"
+    )
+    content = _large_office(
+        {"xl/sharedStrings.xml": shared, "xl/worksheets/sheet1.xml": worksheet},
+        xml_compression=zipfile.ZIP_DEFLATED,
+    )
+    return content, "W" * 512
+
+
+def _assert_permanent_office_refusal(result: ka.KnowledgeEmbedResult) -> None:
+    (failed,) = result.failed_items
+    assert failed["artifact_id"] == "art-1"
+    assert failed["permanent"] is True
+    assert "no extractable text" in failed["error"]
+
+
+def _assert_bounded_office_reads(reads: list[tuple[int, int]], cap: int) -> None:
+    assert reads
+    assert all(0 <= size <= cap + 1 for size, _length in reads)
+    assert sum(length for _size, length in reads) <= cap + 1
+
+
+def _assert_bounded_pptx_reads(
+    reads: list[tuple[str, int, int]], member_cap: int, total_cap: int
+) -> None:
+    assert reads
+    read_cap = min(member_cap, total_cap)
+    assert all(0 <= size <= read_cap + 1 for _name, size, _length in reads)
+    slide_reads = [
+        length for name, _size, length in reads if name == "ppt/slides/slide1.xml"
+    ]
+    assert sum(slide_reads) <= member_cap + 1
+    assert sum(length for _name, _size, length in reads) <= total_cap + 1
+
+
+@pytest.mark.parametrize("kind", ["docx", "xlsx"])
+@pytest.mark.parametrize("budget", ["member", "aggregate"])
+def test_office_zip_member_over_uncompressed_cap_is_refused(
+    kind, budget, small_cap, monkeypatch
+):
+    content, expected = _expanding_office(kind)
+    assert oe.extract_office_file(kind, io.BytesIO(content)) == (expected, [])
+
+    member_cap, total_cap = {"member": (256, 4096), "aggregate": (2048, 768)}[budget]
+    monkeypatch.setenv(oe._OFFICE_XML_MEMBER_MAX_ENV, str(member_cap))
+    monkeypatch.setenv(oe._OFFICE_XML_TOTAL_MAX_ENV, str(total_cap))
+    reads = []
+    real_read = zipfile.ZipExtFile.read
+
+    def record_read(self, size=-1):
+        data = real_read(self, size)
+        reads.append((size, len(data)))
+        return data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", record_read)
+    monkeypatch.setattr(ka, "_embed_read_bytes", lambda: 1024)
+    name = f"expanding.{kind}"
+    result = ka.KnowledgeEmbedResult()
+    assert ka._embed_bytes(_source(name), _S3({_KEY: content}), "kb", result) is None
+
+    _assert_permanent_office_refusal(result)
+    cap = min(member_cap, total_cap)
+    _assert_bounded_office_reads(reads, cap)
+
+
+@pytest.mark.parametrize(
+    ("member_cap", "total_cap"),
+    [(16 * 1024, 1024 * 1024), (64 * 1024, 96 * 1024)],
+    ids=["member", "aggregate"],
+)
+def test_pptx_xml_member_over_uncompressed_cap_is_refused(
+    small_cap, monkeypatch, member_cap, total_cap
+):
+    content = _pptx_with_expanded_slide()
+    monkeypatch.setenv(oe._OFFICE_XML_MEMBER_MAX_ENV, str(member_cap))
+    monkeypatch.setenv(oe._OFFICE_XML_TOTAL_MAX_ENV, str(total_cap))
+    reads = []
+    real_read = zipfile.ZipExtFile.read
+
+    def record_read(self, size=-1):
+        data = real_read(self, size)
+        reads.append((self.name, size, len(data)))
+        return data
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", record_read)
+    monkeypatch.setattr(ka, "_embed_read_bytes", lambda: 1024)
+    result = ka.KnowledgeEmbedResult()
+    assert (
+        ka._embed_bytes(
+            _source("expanding.pptx"), _S3({_KEY: content}), "kb", result
+        )
+        is None
+    )
+
+    _assert_permanent_office_refusal(result)
+    _assert_bounded_pptx_reads(reads, member_cap, total_cap)
 
 
 def test_a_pdf_with_no_text_past_read_cap_fails_by_name(small_cap):

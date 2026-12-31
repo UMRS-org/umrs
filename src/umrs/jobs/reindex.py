@@ -59,7 +59,7 @@ Payload contract (validated at submit time):
 
     {"database": str, "table": str, "target_model": str,
      "index_name": str | None, "embedding_dim": int > 0 | None,
-     "batch_limit": int > 0 (default 500),
+     "batch_limit": int > 0 and <= 10000 (default 500),
      "project_id": str | None, "chunk_scheme": str | None,
      "retry_failed": bool (default false)}
 
@@ -96,6 +96,9 @@ logger = logging.getLogger(__name__)
 # Same env name as the KNOWLEDGE_EMBED backend (knowledge_adapters).
 _SITE_EMBED_MODEL_ENV = "UMRS_KNOWLEDGE_EMBED_MODEL"
 
+#: Maximum artifacts in one sweep page and its resulting child-job fan-out.
+KNOWLEDGE_REINDEX_MAX_BATCH_LIMIT = 10_000
+
 #: The unfinished jobs whose sources a pass does not sweep again.
 HELD_BY = HeldBy(
     job_types=(JobType.KNOWLEDGE_EMBED.value, JobType.KNOWLEDGE_UNDERSTAND.value),
@@ -130,6 +133,10 @@ def validate_knowledge_reindex_spec(spec: dict) -> dict:
     dim = validate_embedding_dim(spec.get("embedding_dim"))
     limit = spec.get("batch_limit", 500)
     _require_positive_int(limit, "batch_limit")
+    if limit > KNOWLEDGE_REINDEX_MAX_BATCH_LIMIT:
+        raise EmbeddingMetadataError(
+            f"batch_limit must be at most {KNOWLEDGE_REINDEX_MAX_BATCH_LIMIT}"
+        )
     retry_failed = spec.get("retry_failed", False)
     if not isinstance(retry_failed, bool):
         raise EmbeddingMetadataError("retry_failed must be a bool")
@@ -243,6 +250,11 @@ def _pass(job: Job, conn, spec: dict) -> _PassTotals:
     while True:
         page = _sweep(conn, spec, after)
         if page:
+            if after is not None and page[-1] <= after:
+                raise EmbeddingMetadataError(
+                    "KNOWLEDGE_REINDEX sweep stalled: page did not advance "
+                    f"past previous cursor {after!r}"
+                )
             totals.pages += 1
             totals.swept += len(page)
             batches = _stale_sources(conn, page, spec["project_id"])
@@ -587,5 +599,6 @@ class KnowledgeReindexStatusChecker(BackendStatusChecker):
                 "swept": parsed.get("swept"),
                 "reembed_jobs": parsed.get("reembed_jobs"),
                 "pages": parsed.get("pages"),
+                "failed_skipped": parsed.get("failed_skipped", "0"),
             }
         )

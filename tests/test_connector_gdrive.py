@@ -218,6 +218,36 @@ def test_gdrive_repeated_page_token_stops_pagination(monkeypatch):
     assert listings[1]["pageToken"] == "repeated-page-token"
 
 
+def test_gdrive_default_pagination_is_bounded(monkeypatch):
+    def run_sync(max_files: int | None) -> tuple[list[object], list[dict[str, str]]]:
+        pages = [
+            {
+                "files": [_file(f"page-{page}", _FRESH)],
+                "nextPageToken": f"token-{page + 1}",
+            }
+            for page in range(102)
+        ]
+        calls = _install_http(monkeypatch, pages)
+        config = _config()
+        if max_files is not None:
+            config.settings["max_files"] = max_files
+
+        documents = list(GoogleDriveConnector().fetch(config))
+        return documents, _listing_params(calls)
+
+    documents, listings = run_sync(None)
+
+    assert len(documents) == 100
+    assert len(listings) == 100
+    assert listings[-1]["pageToken"] == "token-99"
+
+    documents, listings = run_sync(101)
+
+    assert len(documents) == 101
+    assert len(listings) == 101
+    assert listings[-1]["pageToken"] == "token-100"
+
+
 def test_gdrive_max_files_stops_pagination(monkeypatch):
     connector = GoogleDriveConnector()
     config = _config()
@@ -524,3 +554,44 @@ def test_gdrive_legacy_cursor_uses_last_sync_after_success(monkeypatch):
     assert store.get("gdrive-test").cursor == "123"
     listing = _listing_params(http)[0]
     assert listing["q"] == f"{_BASE_QUERY} and modifiedTime >= '{durable_last_sync}'"
+
+
+def test_gdrive_enforces_response_byte_cap(monkeypatch):
+    monkeypatch.setattr("umrs.connectors.gdrive._MAX_FILE_SIZE", 4)
+    connector = GoogleDriveConnector()
+    files = [_file(file_id, _FRESH) for file_id in ("oversized", "exact", "later")]
+    for file_info in files:
+        file_info["size"] = "1"
+    files[1]["size"] = "4"
+    calls = _install_http(monkeypatch, [{"files": files}])
+    listing_urlopen = urllib.request.urlopen
+    reads = []
+
+    class _UndecodableBytes(bytes):
+        def decode(self, *_args, **_kwargs):
+            raise AssertionError("oversized response was decoded")
+
+    class _OversizedResponse(io.BytesIO):
+        def read(self, *args):
+            reads.append(args)
+            return _UndecodableBytes(super().read(*args))
+
+    bodies = {"exact": b"1234", "later": b"ok"}
+
+    def urlopen(request, timeout):
+        params = _params(request.full_url)
+        if params.get("alt") != "media":
+            return listing_urlopen(request, timeout)
+        calls.append((request.full_url, params))
+        file_id = urllib.parse.urlsplit(request.full_url).path.rsplit("/", 1)[-1]
+        if file_id == "oversized":
+            return _OversizedResponse(b"12345")
+        return io.BytesIO(bodies[file_id])
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    documents = list(connector.fetch(_config()))
+
+    assert [document.source_id for document in documents] == ["gdrive:exact", "gdrive:later"]
+    assert [document.content for document in documents] == ["1234", "ok"]
+    assert reads == [(5,)]
