@@ -32,7 +32,7 @@ from test_infer_proxy import (
 from test_infer_proxy_site import _registry
 from umrs.billing.cost_model import ModelPricing, TokenRates
 from umrs.infer_proxy.app import create_app
-from umrs.quotas.enforcer import QuotaEnforcer
+from umrs.quotas.enforcer import QuotaEnforcer, sum_cost, sum_tokens
 from umrs.security.seal import generate_recipient_keypair
 from umrs.session_policy import (
     PolicyError,
@@ -181,6 +181,71 @@ def _post(app, url=CHAT, model="gpt-x"):
     )
 
 
+def test_daily_token_usage_excludes_future_rows():
+    start = datetime(2026, 10, 23, tzinfo=timezone.utc)
+    until = datetime(2026, 10, 24, tzinfo=timezone.utc)
+    pool = _Pool()
+
+    assert (
+        sum_tokens(
+            pool,
+            venue="rccs",
+            scope="user",
+            subject="alice",
+            since=start,
+            until=until,
+        )
+        == 0
+    )
+    sql, params = pool.sql[-1]
+    assert "origin = 'infer_proxy'" in sql and "venue = %s" in sql
+    assert "user_id = %s" in sql
+    assert "event_time >= %s AND event_time < %s" in sql
+    assert params == ("rccs", "alice", start, until)
+
+    open_ended = _Pool()
+    sum_tokens(open_ended, venue="rccs", scope="user", subject="alice", since=start)
+    open_sql, open_params = open_ended.sql[-1]
+    assert "event_time < %s" not in open_sql
+    assert open_params == ("rccs", "alice", start)
+
+
+def test_daily_cost_usage_excludes_future_rows():
+    start = datetime(2026, 10, 23, tzinfo=timezone.utc)
+    until = datetime(2026, 10, 24, tzinfo=timezone.utc)
+    rates = TokenRates(prompt=2.0, completion=4.0)
+    pricing = ModelPricing(defaults=rates, overrides={"qwen3-8b": rates})
+    pool = _Pool(cost_rows=[("qwen3-8b", 10, 5, 0, 0, 0, 0)])
+
+    sum_cost(
+        pool,
+        pricing,
+        venue="rccs",
+        scope="user",
+        subject="alice",
+        since=start,
+        until=until,
+    )
+    sql, params = pool.sql[-1]
+    assert "origin = 'infer_proxy'" in sql and "venue = %s" in sql
+    assert "user_id = %s" in sql
+    assert "event_time >= %s AND event_time < %s GROUP BY model" in sql
+    assert params == ("rccs", "alice", start, until)
+
+    open_ended = _Pool()
+    sum_cost(
+        open_ended,
+        pricing,
+        venue="rccs",
+        scope="user",
+        subject="alice",
+        since=start,
+    )
+    open_sql, open_params = open_ended.sql[-1]
+    assert "event_time < %s" not in open_sql
+    assert open_params == ("rccs", "alice", start)
+
+
 class TestUsageRows:
     def test_one_usage_row_per_proxied_call(self, monkeypatch):
         app, pool, _broker, calls = _app(monkeypatch)
@@ -244,11 +309,13 @@ class TestDailyTokens:
         app, pool, _broker, calls = _app(
             monkeypatch, limits_fn=_limits(tokens_per_day_user=2000000), pool=pool
         )
-        assert _post(app).status_code == 200 and len(calls) == 1
+        assert (_post(app).status_code, len(calls)) == (200, 1)
         sql, params = next((s, p) for s, p in pool.sql if "SUM(total_tokens)" in s)
-        assert "origin = 'infer_proxy'" in sql and "user_id = %s" in sql
+        assert ("origin = 'infer_proxy'" in sql, "user_id = %s" in sql) == (True, True)
         assert params[:2] == ("rccs", "alice")
         assert params[2] == datetime(2026, 10, 23, tzinfo=timezone.utc)
+        assert "event_time >= %s AND event_time < %s" in sql
+        assert params[3] == datetime(2026, 10, 24, tzinfo=timezone.utc)
 
     def test_project_cap_names_the_project(self, monkeypatch):
         pool = _Pool(used={"user": 0, "project": 500})
@@ -269,6 +336,7 @@ class TestDailyTokens:
         assert denial.resets_at == "2026-10-23T15:00:00Z"
         assert denial.retry_after_s == 6 * 3600
         assert pool.sql[0][1][2] == datetime(2026, 10, 22, 15, tzinfo=timezone.utc)
+        assert pool.sql[0][1][3] == datetime(2026, 10, 23, 15, tzinfo=timezone.utc)
 
     def test_models_listing_is_not_metered(self, monkeypatch):
         pool = _Pool(used={"user": 9})
@@ -369,16 +437,26 @@ def _assert_cost_denied(res, broker, calls, scope="user"):
 def _assert_cost_query(pool):
     sql, params = next((s, p) for s, p in pool.sql if "GROUP BY model" in s)
     assert "origin = 'infer_proxy'" in sql and "venue = %s" in sql
-    assert "user_id = %s" in sql and "event_time >= %s" in sql
+    assert "user_id = %s" in sql
+    assert "event_time >= %s AND event_time < %s GROUP BY model" in sql
     assert params[:2] == ("rccs", "alice")
+    assert params[2:] == (
+        datetime(2026, 10, 23, tzinfo=timezone.utc),
+        datetime(2026, 10, 24, tzinfo=timezone.utc),
+    )
 
 
 def _assert_project_cost_query(pool):
     sql, params = next((s, p) for s, p in pool.sql if "GROUP BY model" in s)
-    assert "origin = 'infer_proxy'" in sql and "venue = %s" in sql
-    assert "project_id = %s" in sql and "event_time >= %s" in sql
+    assert ("origin = 'infer_proxy'" in sql, "venue = %s" in sql) == (True, True)
+    assert "project_id = %s" in sql
+    assert "event_time >= %s AND event_time < %s GROUP BY model" in sql
     assert "user_id = %s" not in sql
     assert params[:2] == ("rccs", "opossum")
+    assert params[2:] == (
+        datetime(2026, 10, 23, tzinfo=timezone.utc),
+        datetime(2026, 10, 24, tzinfo=timezone.utc),
+    )
 
 
 def _assert_cost_unavailable(res, broker, calls):
