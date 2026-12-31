@@ -183,11 +183,21 @@ def test_the_fallback_has_no_terminal_and_its_own_session() -> None:
 def test_modules_load_only_inside_the_namespace() -> None:
     script, text = _render(), _stage_text(kit.build_body())
     outer = script.replace(g._q(text), "")
-    assert "module load gcc/12.3.0 >&2 || exit 91" in text
+    inside = (
+        "module load gcc/12.3.0 >&2 || exit 91",
+        "export CC=mpicc",
+        "export FC=mpifort",
+        "export CFLAGS='-O2 -g'",
+        "export CXXFLAGS=''",
+    )
+    assert _held(inside, text) == list(inside)
     assert text.index("module load openmpi/4.1.5") > text.index("module load gcc/12.3.0")
-    assert "export CC=mpicc" in text and "export FC=mpifort" in text and "export CXX=" not in text
-    assert "export CFLAGS='-O2 -g'" in text and "export CXXFLAGS=''" in text
-    assert not [word for word in ("module load", "module purge", "source /") if word in outer]
+    assert _held(("export CXX=",), text) == []
+    assert _held(("module load", "module purge", "source /"), outer) == []
+
+
+def _held(words: tuple[str, ...], text: str) -> list[str]:
+    return list(filter(text.__contains__, words))
 
 
 def test_render_refuses_what_the_profile_does_not_offer() -> None:
@@ -271,8 +281,9 @@ def test_no_namespace_means_nothing_of_the_build_runs(
     probes = [call["argv"][-1] for tool in ("bwrap", "unshare") for call in rig.calls(tool)]
     assert (done.returncode, probes) == (78, ["probe", "probe"])
     assert done.stderr.rstrip().endswith(f"[umrs-step] FATAL: {FATAL_NS}")
-    assert rig.calls("cmake") == [] and rig.calls("module") == [] and rig.calls("tar") == []
-    assert not (rig.wd / "reply" / "output.json").exists() and not rig.artefact.exists()
+    assert (rig.calls("cmake"), rig.calls("module"), rig.calls("tar")) == ([], [], [])
+    left = ((rig.wd / "reply" / "output.json").exists(), rig.artefact.exists())
+    assert left == (False, False)
 
 
 def test_the_second_tool_is_used_when_the_first_fails(
@@ -361,15 +372,31 @@ def test_bubblewrap_gets_the_allow_list_root_and_a_fixed_environment(
 ) -> None:
     rig = _rig(tmp_path, monkeypatch)
     done = rig.run()
-    calls = {call["argv"][-1]: call for call in rig.calls("bwrap")}
+    calls = _stage_calls(rig)
     text = calls["configure"]["argv"][-3]
-    env = calls["build"]["env"]
-    assert done.returncode == 0 and rig.calls("unshare") == []
-    for stage in ("probe", "configure", "package"):
-        assert calls[stage]["argv"] == _bwrap_argv(rig.wd, text, stage)
-    assert "--unshare-net" in calls["build"]["argv"] and "/umrs/out" not in calls["build"]["argv"]
-    assert not [path for path in _binds(calls["package"]["argv"]) if g._paths_overlap(path, HOME)]
-    assert set(env) - OS_ENV == NS_ENV and "zzagent" not in json.dumps(env)
+    stages = ("probe", "configure", "package")
+    assert (done.returncode, rig.calls("unshare")) == (0, [])
+    assert [calls[s]["argv"] for s in stages] == [_bwrap_argv(rig.wd, text, s) for s in stages]
+    build = calls["build"]["argv"]
+    assert ("--unshare-net" in build, "/umrs/out" in build) == (True, False)
+    assert list(filter(_reaches_home, _binds(calls["package"]["argv"]))) == []
+
+
+def _stage_calls(rig: Any) -> dict[str, Any]:
+    return {call["argv"][-1]: call for call in rig.calls("bwrap")}
+
+
+def _reaches_home(path: str) -> bool:
+    return g._paths_overlap(path, HOME)
+
+
+def test_the_namespace_gets_a_fixed_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _rig(tmp_path, monkeypatch)
+    rig.run()
+    env = _stage_calls(rig)["build"]["env"]
+    assert (set(env) - OS_ENV, "zzagent" in json.dumps(env)) == (NS_ENV, False)
     assert (env["HOME"], env["PATH"], env["USER"]) == ("/umrs/home", g.CLEAN_PATH, kit.LOGIN)
     assert env["UMRS_NS_OUTER"].split() == [f"{n}:[4026531999]" for n in NS_NAMES]
 
@@ -401,13 +428,15 @@ def test_the_report_holds_only_filtered_facts(
     done = rig.run()
     report = rig.report()
     log = (rig.wd / "out" / kit.OUT_BUCKET / "build.log").read_text()
-    assert done.returncode == 0 and set(report["seconds"]) == set(g._BUILD_STAGES)
+    assert (done.returncode, set(report["seconds"])) == (0, set(g._BUILD_STAGES))
     assert (report["v"], report["type"], report["node"]) == (1, "build-report", 3)
     assert (report["modules_loaded"], report["dropped"]) == (["gcc/12.3.0", "openmpi/4.1.5"], 2)
-    assert report["compilers"]["c"] == {"name": "mpicc", "version": "12.3.0"}
-    assert report["compilers"]["cxx"] == {"name": "", "version": ""}
-    assert report["tools"] == {"cmake": "3.26.5", "make": "4.3"}
+    assert (report["compilers"]["c"], report["compilers"]["cxx"], report["tools"]) == (
+        {"name": "mpicc", "version": "12.3.0"},
+        {"name": "", "version": ""},
+        {"cmake": "3.26.5", "make": "4.3"},
+    )
     assert report["cpu"] == {"arch": "x86_64", "model": "Fake CPU @ 2.0GHz", "cores": 8}
     assert re.fullmatch("[0-9a-f]{64}", report["module_init_sha256"])
-    assert "facts stderr line" in log and "cmake ran: --build /umrs/build/b" in log
+    assert ("facts stderr line" in log, "cmake ran: --build /umrs/build/b" in log) == (True, True)
     assert sorted(os.listdir(rig.wd / "log")) == ["build.facts", "build.log"]

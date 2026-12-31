@@ -184,10 +184,10 @@ def _tokens_pole(
     from umrs.session_policy import limit_value
 
     zone = day_zone(os.environ.get("UMRS_QUOTA_DAY_TZ", "UTC"))
-    start, _end = day_window(time.time(), zone)
+    start, end = day_window(time.time(), zone)
     try:
         current = sum_tokens(
-            pool, venue=venue, scope="user", subject=user_id, since=start
+            pool, venue=venue, scope="user", subject=user_id, since=start, until=end
         )
     except Exception:
         logger.warning("token usage unreadable for quota units", exc_info=True)
@@ -206,7 +206,7 @@ def _estimated_usd_pole(pool: Any, user_id: str) -> EstimatedUsdPoleRow | None:
     try:
         limits = policy_limits(pool, venue=venue, user_id=user_id)
         zone = day_zone(os.environ.get("UMRS_QUOTA_DAY_TZ", "UTC"))
-        start, _end = day_window(time.time(), zone)
+        start, end = day_window(time.time(), zone)
         current = sum_cost(
             pool,
             load_pricing(),
@@ -214,6 +214,7 @@ def _estimated_usd_pole(pool: Any, user_id: str) -> EstimatedUsdPoleRow | None:
             scope="user",
             subject=user_id,
             since=start,
+            until=end,
         )
     except Exception:  # usage or pricing is unavailable: only this pole is null
         logger.warning("estimated USD usage unreadable for quota units", exc_info=True)
@@ -253,9 +254,14 @@ def _project_tokens_pole(
 
     try:
         zone = day_zone(os.environ.get("UMRS_QUOTA_DAY_TZ", "UTC"))
-        start, _end = day_window(time.time(), zone)
+        start, end = day_window(time.time(), zone)
         current = sum_tokens(
-            pool, venue=venue, scope="project", subject=project_id, since=start
+            pool,
+            venue=venue,
+            scope="project",
+            subject=project_id,
+            since=start,
+            until=end,
         )
     except Exception:  # usage is unavailable: only this pole is null
         logger.warning("project token usage unreadable for quota units", exc_info=True)
@@ -274,7 +280,7 @@ def _project_estimated_usd_pole(
 
     try:
         zone = day_zone(os.environ.get("UMRS_QUOTA_DAY_TZ", "UTC"))
-        start, _end = day_window(time.time(), zone)
+        start, end = day_window(time.time(), zone)
         current = sum_cost(
             pool,
             load_pricing(),
@@ -282,6 +288,7 @@ def _project_estimated_usd_pole(
             scope="project",
             subject=project_id,
             since=start,
+            until=end,
         )
     except Exception:  # usage or pricing is unavailable: only this pole is null
         logger.warning(
