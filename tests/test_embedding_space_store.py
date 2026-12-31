@@ -255,6 +255,17 @@ def test_seed_refuses_a_space_reusing_another_rows_name():
     assert db.writes() == []
 
 
+def test_seed_rejects_name_collisions_within_the_input_batch():
+    first = dataclasses.replace(CLIP, space_id="clip_first")
+    second = dataclasses.replace(CLIP, space_id="clip_second")
+    db = _Db()
+    with pytest.raises(EmbeddingSpaceError) as err:
+        store.seed_spaces(db, [first, second])
+    assert err.value.code == CODE_NAME_TAKEN
+    assert "clip_first" in str(err.value) and "clip_second" in str(err.value)
+    assert db.writes() == []
+
+
 def test_seed_refuses_a_retired_rows_name_under_a_new_id():
     retired = dataclasses.replace(ME5B, status="retired")
     again = dataclasses.replace(ME5B, space_id="me5b_again", model_name="/opt/me5b")
