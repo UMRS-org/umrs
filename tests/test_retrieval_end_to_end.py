@@ -364,10 +364,10 @@ class FakeDB:
         ]
 
     def _cosines(self, sql: str, params: list[Any]) -> list[tuple]:
-        count = sql.count("e.embedding <=> %s::vector")
+        count = sql.count("<=>")
         queries, wanted = [_literal(p) for p in params[:count]], set(params[count])
         rows = []
-        for node, vector in self.corpus.embedded(_space(params), chunks_only=False):
+        for node, vector in self.corpus.embedded(_space(params, sql), chunks_only=False):
             if node.node_id in wanted:
                 rows.append((node.node_id, min(1.0 - float(vector @ q) for q in queries)))
         return rows
