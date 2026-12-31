@@ -322,6 +322,95 @@ def test_incremental_confluence_orders_pages_for_bounded_resume(
     ]
 
 
+def test_confluence_default_page_cap_resumes_initial_listing(monkeypatch):
+    connector = ConfluenceConnector()
+    config = _config()
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    requested_urls = []
+    initial_url = (
+        "https://confluence.example.test/wiki/rest/api/content?"
+        "start=0&limit=25&expand=body.storage,version,space&spaceKey=ENG"
+    )
+    next_url = (
+        "https://confluence.example.test/wiki/rest/api/content?start=25&limit=25"
+    )
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        requested_urls.append(url)
+        if url == initial_url:
+            return {
+                "results": [_page("oldest", _OLD_MODIFIED)],
+                "size": 25,
+                "_links": {"next": next_url},
+            }
+        if url == next_url:
+            return {"results": [_page("middle", _AT_CUTOFF_MODIFIED)], "size": 1}
+        if "cql=" in url:
+            return {
+                "results": [
+                    _page("middle", _AT_CUTOFF_MODIFIED),
+                    _page("newest", _NEW_MODIFIED),
+                ],
+                "size": 2,
+            }
+        raise AssertionError(f"unexpected Confluence URL: {url}")
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+    monkeypatch.setattr("umrs.connectors.confluence._DEFAULT_MAX_API_PAGES", 1)
+
+    first = runner.run(connector, config, ingest=ingested.append)
+    first_state = store.get(config.name)
+    second = runner.run(connector, config, ingest=ingested.append)
+    second_state = store.get(config.name)
+    third = runner.run(connector, config, ingest=ingested.append)
+    third_state = store.get(config.name)
+
+    assert first.status == second.status == third.status == "ok"
+    assert [document.source_id for document in ingested] == [
+        "confluence:oldest",
+        "confluence:middle",
+        "confluence:newest",
+    ]
+    assert requested_urls[:2] == [initial_url, next_url]
+    assert "cql=" not in requested_urls[1]
+    incremental_query = urllib.parse.parse_qs(
+        urllib.parse.urlsplit(requested_urls[2]).query
+    )["cql"]
+    assert incremental_query == [
+        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00" '
+        "ORDER BY lastmodified ASC"
+    ]
+    assert (
+        first_state.checkpoint_json,
+        second_state.checkpoint_json["initial_listing_next_url"],
+        third_state.checkpoint_json["initial_listing_next_url"],
+    ) == ({"initial_listing_next_url": next_url}, None, None)
+    assert third.docs_skipped_dup == 1
+
+
+def test_confluence_rejects_unsafe_pending_initial_listing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    checkpoint = SyncCheckpoint(
+        connector_name="confluence-test",
+        last_sync=_CUTOFF,
+        metadata={
+            "initial_listing_next_url": "https://other.example.test/wiki/rest/api/content"
+        },
+    )
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        raise AssertionError("unsafe pending initial-listing URL was requested")
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+
+    with pytest.raises(ValueError, match="unsafe pending Confluence"):
+        list(connector.fetch(_config(), checkpoint))
+
+
 def test_confluence_default_pagination_is_bounded(monkeypatch):
     connector = ConfluenceConnector()
 
