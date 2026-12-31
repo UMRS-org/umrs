@@ -115,11 +115,7 @@ class FakePool:
         self, *, exists=True, link=LIVE_ROWS, hop=(), fail=None, scope=None, registry=None
     ):
         self.registry = (
-            [
-                registry_row(
-                    "e5_base_v2", "/models/e5-base-v2", 2, legacy_names=("e5-base-v2",)
-                )
-            ]
+            [registry_row("e5_base_v2", "/models/e5-base-v2", 2, legacy_names=("e5-base-v2",))]
             if registry is None
             else list(registry)
         )
@@ -727,7 +723,11 @@ def test_graph_hop_passes_requested_modality():
     pool = FakePool(
         registry=[
             registry_row(
-                "e5_base_v2", "/models/e5-base-v2", 2, modalities=("text", "image")
+                "e5_base_v2",
+                "/models/e5-base-v2",
+                2,
+                legacy_names=("e5-base-v2",),
+                modalities=("text", "image"),
             )
         ]
     )
@@ -761,7 +761,7 @@ def test_graph_hop_rejects_undeclared_modality():
 
 def _assert_hop_scope(pool, scope, scope_params):
     for sql, params in pool.statements("graph:hop"):
-        assert scope in sql and params[1] == "text" and params[2:-4] == scope_params
+        assert scope in sql and params[1:-4] == scope_params
 
 
 # ── in the pipeline: appended, never displacing ─────────────────────────────

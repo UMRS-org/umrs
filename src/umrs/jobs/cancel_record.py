@@ -249,6 +249,25 @@ def for_job(
     return advance(record, witness=NOT_SUBMITTED, at=since)
 
 
+def awaits_witness(record: Any, since: datetime) -> bool:
+    """*record* is one a scheduler may still be asked about: it accepted the
+    cancel at or after *since* and nothing has confirmed the end yet. A
+    record whose scancel was refused is only requested and never waits:
+    no later answer can say that this cancel ended the job. A time that
+    cannot be read counts as too old."""
+    if not isinstance(record, dict) or record.get("state") != ACKNOWLEDGED:
+        return False
+    if record.get("witness"):
+        return False
+    try:
+        at = datetime.fromisoformat(str(record.get("acknowledged_at")))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at >= since
+
+
 def least_advanced(states: Iterable[str | None]) -> str | None:
     """The state an answer about several records may give: the one furthest
     from the end. None when there is none."""
@@ -271,6 +290,7 @@ __all__ = [
     "Requester",
     "advance",
     "at_cancel",
+    "awaits_witness",
     "cancel_requester",
     "for_job",
     "least_advanced",

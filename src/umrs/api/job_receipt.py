@@ -54,10 +54,21 @@ served: a field that holds anything else is null and named in a warning, and
 the requester's reason is cut at 500 characters. A cancelled job with no
 record on that attempt, or with one that names no known state, gets null and
 a warning, not a made-up record. For a workflow run this is the run's own
-record; the scheduler cancels of its steps live in the run's execution record
-and are not read here. ``requested_by`` is the user id of who asked, which
-the job's owner already reads in the attempt metrics of
-``GET /umrs/jobs/{id}``.
+record. ``requested_by`` is the user id of who asked, which the job's owner
+already reads in the attempt metrics of ``GET /umrs/jobs/{id}``.
+
+``step_cancellations`` (2026-12-31) is the scheduler side of a cancelled
+workflow run: one entry per Slurm job of a step for which the step lane sent
+a scancel, with that job's own cancel record. They are read from the run's
+execution record (``steps[].extra.slurm_jobs[].cancel``), the only place
+they are kept. That record lives in the execution registry: in Postgres
+(``workflow_executions.record_json``) where the server has a database, and
+then it outlasts a restart; in memory only otherwise, and then it is gone
+after one. A record that cannot be found or read gives an empty list and a
+warning under ``cancellation`` that says so, never a failed receipt. Only
+checked text is served (:func:`_step_cancel_view`): no workdir, no login, no
+node. At most :data:`STEP_CANCEL_LIMIT` entries are listed, and a warning
+names how many were left out.
 
 Access is the job's own (owner or admin, ``_enforce_job_access``): another
 user's or another project's job answers 404 like an unknown id, and every
@@ -70,7 +81,9 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -78,7 +91,13 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from umrs_protocol import result_manifest as rm
 
-from ..jobs.cancel_record import CANCEL_KEY, at_cancel
+from ..jobs.cancel_record import (
+    CANCEL_KEY,
+    CAUSE_KEY,
+    CAUSE_LANE,
+    CAUSE_RUN_CANCELLED,
+    at_cancel,
+)
 from ..jobs.cancel_record import STATES as CANCEL_STATES
 from ..jobs.job_events import valid_session_id
 from ..jobs.models import Job, JobAttempt
@@ -214,6 +233,33 @@ class ReceiptCancellation(BaseModel):
     )
 
 
+class ReceiptStepCancellation(BaseModel):
+    """The cancel record of one Slurm job of a run's step (ADR-139 D-5)."""
+
+    step: str = Field(..., description="The step's name, at most 200 characters")
+    scheduler_job_id: str | None = None
+    state: str = Field(
+        ..., description="cancel_requested, cancel_acknowledged or cancelled"
+    )
+    witness: str | None = Field(
+        None,
+        description=(
+            "The scheduler state that confirmed the end; null while nothing has"
+        ),
+    )
+    requested_at: str | None = None
+    acknowledged_at: str | None = None
+    confirmed_at: str | None = None
+    cause: Literal["run_cancelled", "lane"] | None = Field(
+        None,
+        description=(
+            "run_cancelled: the scancel was sent for the run's cancel. lane: "
+            "the step lane sent it on its own (a step deadline, a newer "
+            "attempt). null: not recorded"
+        ),
+    )
+
+
 class JobReceiptResponse(BaseModel):
     """A job's results as references (ADR-105 D-10)."""
 
@@ -234,6 +280,14 @@ class JobReceiptResponse(BaseModel):
     attribution: ReceiptAttribution = Field(default_factory=ReceiptAttribution)
     cancellation: ReceiptCancellation | None = Field(
         None, description="null when the job is not cancelled or kept no record"
+    )
+    step_cancellations: list[ReceiptStepCancellation] = Field(
+        default_factory=list,
+        description=(
+            "Only for a cancelled workflow run: the cancel record of each "
+            "Slurm job of a step the step lane sent a scancel for, at most 50; "
+            "a warning under cancellation says when they cannot be read"
+        ),
     )
     warnings: list[ReceiptWarning] = Field(default_factory=list)
     build: BuildReceipt | None = Field(
@@ -818,6 +872,126 @@ def _cancellation(
     return ReceiptCancellation(**fields), _warnings("cancellation", note)
 
 
+# ── the step jobs of a cancelled run ────────────────────────────────────────
+
+#: Step job records one receipt lists.
+STEP_CANCEL_LIMIT = 50
+#: Characters of a step name the receipt serves.
+STEP_NAME_LIMIT = 200
+_NO_RUN_RECORD = (
+    "the run's execution record was not found or could not be read, so the "
+    "cancel records of its step jobs are not shown; a server without a "
+    "database keeps that record in memory only and loses it at a restart"
+)
+_NO_EXECUTION_ID = (
+    "this run names no execution, so the cancel records of its step jobs "
+    "cannot be looked up"
+)
+_NOT_THIS_RUN = (
+    "the execution record under this run's id belongs to another job; the "
+    "cancel records of its step jobs are not shown"
+)
+#: A scheduler job id: a number, with the suffix of an array task or a part.
+_SCHEDULER_ID = re.compile(r"[0-9]{1,20}(?:[_.+][0-9A-Za-z_.+\[\]-]{0,40})?")
+#: A witness: the record's own words, or scheduler states (comma separated).
+_WITNESS = re.compile(r"[A-Za-z_]{1,32}(?:,[A-Za-z_]{1,32}){0,15}")
+
+
+def _matching(value: Any, pattern: re.Pattern[str]) -> str | None:
+    """*value* when it is text of the expected form, else None: a stored
+    value of another form may hold what no reader was meant to see."""
+    if isinstance(value, str) and pattern.fullmatch(value):
+        return value
+    return None
+
+
+def _a_time(value: Any) -> str | None:
+    """*value* when it is a time as the record writes one, else None."""
+    try:
+        return datetime.fromisoformat(value).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def _step_cancel_view(step: str, facts: dict[str, Any]) -> dict[str, Any] | None:
+    """The served fields of one step job's cancel record; None for a job
+    without a record or with one that names no known state. Each field is
+    served only in the form the lane writes it; the job's other facts (its
+    workdir, the login it ran under) are never read."""
+    record = facts.get(CANCEL_KEY)
+    if not isinstance(record, dict) or record.get("state") not in CANCEL_STATES:
+        return None
+    cause = facts.get(CAUSE_KEY)
+    return {
+        "step": step[:STEP_NAME_LIMIT],
+        "scheduler_job_id": _matching(record.get("scheduler_job_id"), _SCHEDULER_ID),
+        "state": record["state"],
+        "witness": _matching(record.get("witness"), _WITNESS),
+        "requested_at": _a_time(record.get("requested_at")),
+        "acknowledged_at": _a_time(record.get("acknowledged_at")),
+        "confirmed_at": _a_time(record.get("confirmed_at")),
+        "cause": cause if cause in (CAUSE_RUN_CANCELLED, CAUSE_LANE) else None,
+    }
+
+
+def _step_job_facts(record: Any) -> list[tuple[str, dict[str, Any]]]:
+    """(step name, job facts) of every recorded Slurm job of the run, in the
+    record's order: a job is recorded once, under its workdir."""
+    from ..server.step_reaper import JOBS_KEY
+
+    found = []
+    for step in record.to_dict()["steps"]:
+        jobs = (step.get("extra") or {}).get(JOBS_KEY)
+        for facts in (jobs if isinstance(jobs, dict) else {}).values():
+            if isinstance(facts, dict):
+                found.append((str(step.get("name") or ""), facts))
+    return found
+
+
+def _run_record(job: Job) -> tuple[Any, str | None]:
+    """The execution record of run *job*, or why there is none to read. The
+    registry reads through to its database, so a record the server kept
+    there is found after a restart; one kept in memory only is not."""
+    from ..server.workflow_execution_registry import get_execution_registry
+
+    execution_id = _spec_text(job, "execution_id")
+    if execution_id is None:
+        return None, _NO_EXECUTION_ID
+    record = get_execution_registry().get(execution_id)
+    if record is None:
+        return None, _NO_RUN_RECORD
+    if getattr(record, "durable_job_id", None) not in (None, job.job_id):
+        return None, _NOT_THIS_RUN
+    return record, None
+
+
+def _step_cancellations(
+    job: Job,
+) -> tuple[list[ReceiptStepCancellation], list[ReceiptWarning]]:
+    """The cancel records of the step jobs of cancelled run *job*, at most
+    :data:`STEP_CANCEL_LIMIT`. Any other job has none, and nothing is looked
+    up for it."""
+    if _status(job.job_type) != "workflow_run" or _status(job.status) != "cancelled":
+        return [], []
+    record, why = _run_record(job)
+    if record is None:
+        return [], _warnings("cancellation", why)
+    views = [_step_cancel_view(step, facts) for step, facts in _step_job_facts(record)]
+    shown = [ReceiptStepCancellation(**view) for view in views if view]
+    return shown[:STEP_CANCEL_LIMIT], _warnings("cancellation", _left_out(len(shown)))
+
+
+def _left_out(count: int) -> str | None:
+    """What to say when *count* step job records are more than one receipt
+    lists; None when all are shown."""
+    if count <= STEP_CANCEL_LIMIT:
+        return None
+    return (
+        f"{count} step jobs have a cancel record; the first "
+        f"{STEP_CANCEL_LIMIT} are shown"
+    )
+
+
 def _section(name: str, read: Callable[[], tuple], empty: Any) -> tuple:
     """One of the two sections above, degraded like a joined one: a read
     that raises gives the empty section and a warning that names it."""
@@ -838,8 +1012,11 @@ def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
     cancellation, unkept = _section(
         "cancellation", lambda: _cancellation(store, job), None
     )
+    step_cancels, unread = _section(
+        "cancellation", lambda: _step_cancellations(job), []
+    )
     joined = _joined(store, job)
-    joined["warnings"] = [*joined["warnings"], *unshown, *unkept]
+    joined["warnings"] = [*joined["warnings"], *unshown, *unkept, *unread]
     return JobReceiptResponse(
         build=_build(built),
         job_id=job.job_id,
@@ -854,6 +1031,7 @@ def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
         outputs=_outputs(attempt or built),
         attribution=attribution,
         cancellation=cancellation,
+        step_cancellations=step_cancels,
         **joined,
     )
 
@@ -888,7 +1066,8 @@ def register(router: APIRouter) -> None:
             "started the job (an approver and plan id only for a job a plan "
             "commit provably started and no retry or reproduce started "
             "again; a warning says why one is not shown) and the stored "
-            "cancel record. Another "
+            "cancel record; a cancelled workflow run adds `step_cancellations`, "
+            "the cancel record of each Slurm job of its steps. Another "
             "user's job answers 404 like an unknown id."
         ),
     )

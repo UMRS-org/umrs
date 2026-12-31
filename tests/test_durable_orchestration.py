@@ -361,6 +361,100 @@ def test_enforce_rejects_expired_certification(monkeypatch):
     db.close()
 
 
+def test_enforce_rejects_future_certification(monkeypatch):
+    """Future-dated evidence cannot authorize provisioning in either query."""
+    import json
+    import sqlite3
+
+    from umrs.jobs import adapters
+
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        """
+        CREATE TABLE model_certifications (
+            cert_id TEXT PRIMARY KEY,
+            model_id TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            launcher_fingerprint TEXT NOT NULL,
+            sif_version TEXT,
+            sif_sha256 TEXT,
+            certified_config TEXT,
+            smoke_test_result TEXT,
+            certified_at TEXT,
+            tester TEXT,
+            notes TEXT,
+            invalidated_at TEXT,
+            invalidated_reason TEXT,
+            expires_at TEXT
+        )
+        """
+    )
+    future = (datetime.utcnow() + timedelta(days=1)).isoformat(sep=" ")
+    db.execute(
+        """
+        INSERT INTO model_certifications (
+            cert_id, model_id, model_name, launcher_fingerprint,
+            certified_config, smoke_test_result, certified_at, expires_at
+        ) VALUES (
+            'cert-future', 'model-future', 'uncertified-model',
+            'launcher-fingerprint', '{}', '{"passed": true}', ?, NULL
+        )
+        """,
+        (future,),
+    )
+
+    result_cursor = None
+    cursor = MagicMock()
+
+    def execute(query, params):
+        nonlocal result_cursor
+        result_cursor = db.execute(query.replace("%s", "?"), params)
+
+    def fetchone():
+        row = result_cursor.fetchone()
+        if row is None:
+            return None
+        values = list(row)
+        values[6] = json.loads(values[6]) if values[6] else {}
+        values[7] = json.loads(values[7]) if values[7] else {}
+        return tuple(values)
+
+    cursor.execute.side_effect = execute
+    cursor.fetchone.side_effect = fetchone
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    pool = MagicMock()
+    pool.getconn.return_value = connection
+    monkeypatch.setattr(
+        "umrs.shared.pg.build_durable_job_db_pool_from_env", lambda: pool
+    )
+
+    def active(launcher_fingerprint=""):
+        entry = SimpleNamespace(model_id="model-future", name="uncertified-model")
+        return adapters._check_active_certification(
+            entry, launcher_fingerprint=launcher_fingerprint
+        )
+
+    for fingerprint in ("", "launcher-fingerprint"):
+        assert active(fingerprint) is None
+
+    future_orchestrator = MagicMock()
+    future_orchestrator.submit_job = AsyncMock()
+    with pytest.raises(RuntimeError) as exc_info:
+        _submit_with_certification(
+            monkeypatch,
+            "hard",
+            certification=active(),
+            mock_orchestrator=future_orchestrator,
+        )
+    message = str(exc_info.value)
+    assert "Model 'uncertified-model' has no active certification." in message
+    assert "umrs model certify" in message
+    future_orchestrator.submit_job.assert_not_awaited()
+
+    db.close()
+
+
 class MockConnection:
     """Mock Postgres connection for testing."""
 

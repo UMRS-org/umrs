@@ -480,10 +480,10 @@ class _Cursor:
         ]
 
     def _dense(self, params: list[Any]) -> list[tuple]:
-        query, modality, project = np.asarray(json.loads(params[0])), params[1], params[2]
+        # A single-modality space's read binds no modality (task 5512).
+        query, project = np.asarray(json.loads(params[0])), params[1]
         scored = sorted(
-            (1.0 - float(np.dot(query, v["embedding"])), nid)
-            for nid, v in self._in_space(project, modality)
+            (1.0 - float(np.dot(query, v["embedding"])), nid) for nid, v in self._in_space(project)
         )
         return [
             (nid, json.dumps(self.db.nodes[nid]["content"]), d)
@@ -491,7 +491,7 @@ class _Cursor:
         ]
 
     def _count(self, params: list[Any]) -> list[tuple]:
-        return [(len(self._in_space(params[1], params[0])), None)]
+        return [(len(self._in_space(params[0])), None)]
 
     def _pending(self, project: str) -> list[tuple[str, dict[str, Any]]]:
         return [

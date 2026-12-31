@@ -253,9 +253,14 @@ def reap_record(
                 record.execution_id,
             )
             return
+        ended: dict[str, str] = {}
         try:
             done = reaper.reap_step(
-                str(record.execution_id), name, *left, for_retry=for_retry
+                str(record.execution_id),
+                name,
+                *left,
+                for_retry=for_retry,
+                ended=ended,
             )
         except Exception:
             logger.warning(
@@ -265,8 +270,41 @@ def reap_record(
                 exc_info=True,
             )
             continue
+        _keep_ends(record, name, left, ended)
         if done:
             _mark_cleaned(record, name, left)
+
+
+def _keep_ends(
+    record: Any, step: str, left: list[dict[str, Any]], ended: dict[str, str]
+) -> None:
+    """Move on the cancel record of each of the step's jobs whose final
+    state the reap learnt (*ended*, by job id; ADR-139 D-5). After a restart
+    or a settle that gave up, the reap is the only pass that still sees the
+    job, and without this its record stayed ``cancel_acknowledged`` for
+    good. The rule is the record's own (``cancel_record.advance``): only an
+    accepted scancel and a ``CANCELLED`` end make it ``cancelled``; any
+    other end is kept as the witness. The record moved on is the one the
+    live run record holds now, so a settle thread's later write is not
+    undone. Never raises: the reap goes on without the evidence."""
+    from umrs.jobs.cancel_record import CANCEL_KEY, advance
+
+    try:
+        live = live_record(record)
+        held = step_jobs(live.steps.get(step))
+        for facts in left:
+            state = ended.get(str(facts.get("job_id") or ""))
+            stored = held.get(_entry(facts), {}).get(CANCEL_KEY)
+            if state and isinstance(stored, dict):
+                moved = {CANCEL_KEY: advance(stored, witness=state), "state": state}
+                live.update_step_entry(step, JOBS_KEY, _entry(facts), moved)
+    except Exception:
+        logger.warning(
+            "step lane: cancel evidence of step %s of run %s not kept",
+            step,
+            getattr(record, "execution_id", "?"),
+            exc_info=True,
+        )
 
 
 def _may_retry(
