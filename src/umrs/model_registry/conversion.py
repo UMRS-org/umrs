@@ -92,11 +92,16 @@ class ConversionExecutionError(RuntimeError):
 
 
 def _kill_converter_process_group(process: Any) -> None:
-    """Kill the converter's own session, unless it has already exited."""
+    """Kill the converter's own session, or its root process as a fallback."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except (AttributeError, NotImplementedError, OSError):
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
 
 
 class _BoundedConverterOutput(threading.Thread):
