@@ -171,17 +171,32 @@ def _compute_depth(
     node_id: str,
     children_map: dict[str, list[str]],
     cache: dict[str, int],
+    active_path: set[str] | None = None,
+    cycle_nodes: set[str] | None = None,
 ) -> int:
-    """Compute the depth of the DAG below a given node (inclusive)."""
-    if node_id in cache:
+    """Compute the depth below a node, stopping at an active-path revisit."""
+    if active_path is None:
+        active_path = set()
+    if cycle_nodes is None:
+        cycle_nodes = _cyclic_nodes([node_id], children_map)
+    if node_id in active_path:
+        return 0
+    if node_id not in cycle_nodes and node_id in cache:
         return cache[node_id]
+    active_path.add(node_id)
     kids = children_map.get(node_id, [])
-    if not kids:
-        cache[node_id] = 1
-        return 1
-    max_child = max(_compute_depth(c, children_map, cache) for c in kids)
-    cache[node_id] = 1 + max_child
-    return cache[node_id]
+    max_child = max(
+        (
+            _compute_depth(c, children_map, cache, active_path, cycle_nodes)
+            for c in kids
+        ),
+        default=0,
+    )
+    active_path.remove(node_id)
+    result = 1 + max_child
+    if node_id not in cycle_nodes:
+        cache[node_id] = result
+    return result
 
 
 def _compute_critical_path(
@@ -189,25 +204,97 @@ def _compute_critical_path(
     children_map: dict[str, list[str]],
     durations: dict[str, float],
 ) -> float | None:
-    """Compute the longest (critical) path through the DAG by duration."""
+    """Compute the longest path by duration, stopping at path revisits."""
     if not roots:
         return None
 
     longest: dict[str, float] = {}
+    cycle_nodes = _cyclic_nodes(roots, children_map)
 
-    def _longest_path(node_id: str) -> float:
-        if node_id in longest:
+    def _longest_path(node_id: str, active_path: set[str]) -> float:
+        if node_id in active_path:
+            return 0.0
+        if node_id not in cycle_nodes and node_id in longest:
             return longest[node_id]
+        active_path.add(node_id)
         dur = durations.get(node_id, 0.0)
         kids = children_map.get(node_id, [])
-        if not kids:
-            longest[node_id] = dur
-            return dur
-        max_child = max(_longest_path(c) for c in kids)
-        longest[node_id] = dur + max_child
-        return longest[node_id]
+        max_child = max(
+            (_longest_path(c, active_path) for c in kids),
+            default=0.0,
+        )
+        active_path.remove(node_id)
+        result = dur + max_child
+        if node_id not in cycle_nodes:
+            longest[node_id] = result
+        return result
 
-    return max(_longest_path(r) for r in roots)
+    return max(_longest_path(r, set()) for r in roots)
+
+
+def _reachable_finish_order(
+    roots: list[str], children_map: dict[str, list[str]]
+) -> list[str]:
+    """Return reachable nodes in iterative DFS finishing order."""
+    order: list[str] = []
+    visited: set[str] = set()
+    for root in roots:
+        if root in visited:
+            continue
+        visited.add(root)
+        stack = [(root, iter(children_map.get(root, [])))]
+        while stack:
+            node_id, children = stack[-1]
+            child = next(children, None)
+            if child is None:
+                stack.pop()
+                order.append(node_id)
+            elif child not in visited:
+                visited.add(child)
+                stack.append((child, iter(children_map.get(child, []))))
+    return order
+
+
+def _reverse_children(
+    nodes: list[str], children_map: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    reverse = {node_id: [] for node_id in nodes}
+    for node_id in nodes:
+        for child in children_map.get(node_id, []):
+            if child in reverse:
+                reverse[child].append(node_id)
+    return reverse
+
+
+def _component(
+    root: str, reverse: dict[str, list[str]], assigned: set[str]
+) -> list[str]:
+    component: list[str] = []
+    assigned.add(root)
+    stack = [root]
+    while stack:
+        node_id = stack.pop()
+        component.append(node_id)
+        for parent in reverse[node_id]:
+            if parent not in assigned:
+                assigned.add(parent)
+                stack.append(parent)
+    return component
+
+
+def _cyclic_nodes(roots: list[str], children_map: dict[str, list[str]]) -> set[str]:
+    """Return nodes in reachable non-trivial strongly connected components."""
+    order = _reachable_finish_order(roots, children_map)
+    reverse = _reverse_children(order, children_map)
+    assigned: set[str] = set()
+    cyclic: set[str] = set()
+    for root in reversed(order):
+        if root in assigned:
+            continue
+        component = _component(root, reverse, assigned)
+        if len(component) > 1 or root in children_map.get(root, []):
+            cyclic.update(component)
+    return cyclic
 
 
 def build_lineage_graph(
@@ -303,8 +390,12 @@ def _max_depth(
     children_map: dict[str, list[str]],
     depth_cache: dict[str, int],
 ) -> int:
+    cycle_nodes = _cyclic_nodes(root_ids, children_map)
     return max(
-        (_compute_depth(root_id, children_map, depth_cache) for root_id in root_ids),
+        (
+            _compute_depth(root_id, children_map, depth_cache, cycle_nodes=cycle_nodes)
+            for root_id in root_ids
+        ),
         default=0,
     )
 

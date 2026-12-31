@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import umrs.jobs.lineage_graph as lineage_graph
+
 # Plain imports (ADR-053): the umrs.jobs import cycle cited above was broken
 # in Phase 1.1; the spec-load harness is obsolete.
 from umrs.jobs.execution_trace_store import TraceRecord
@@ -229,8 +231,95 @@ class TestBuildLineageGraphMetadata:
         assert graph.execution_id == "exec-abc"
 
 
-class TestBuildLineageGraphEdgeCases:
+class TestLineageGraphEdgeCases:
     """Edge cases and robustness tests."""
+
+    def test_depth_handles_a_trace_cycle_without_recursing(self):
+        """A reachable parent cycle must not hide records or recurse forever."""
+        traces = [
+            _trace("root", started_at=_ts(0), finished_at=_ts(1)),
+            _trace(
+                "cycle-a",
+                parent_trace_id="root",
+                started_at=_ts(1),
+                finished_at=_ts(3),
+            ),
+            _trace(
+                "cycle-b",
+                parent_trace_id="cycle-a",
+                started_at=_ts(3),
+                finished_at=_ts(6),
+            ),
+            # A second legacy record for cycle-a closes the reachable cycle.
+            _trace(
+                "cycle-a",
+                parent_trace_id="cycle-b",
+                started_at=_ts(1),
+                finished_at=_ts(3),
+            ),
+        ]
+
+        graph = build_lineage_graph("job-123", traces)
+
+        assert (
+            [node.trace_id for node in graph.nodes],
+            [(edge.source, edge.target) for edge in graph.edges],
+            graph.root_ids,
+            graph.leaf_ids,
+        ) == (
+            ["root", "cycle-a", "cycle-b", "cycle-a"],
+            [("root", "cycle-a"), ("cycle-a", "cycle-b"), ("cycle-b", "cycle-a")],
+            ["root"],
+            [],
+        )
+        assert (
+            graph.metrics.total_nodes,
+            graph.metrics.total_edges,
+            graph.metrics.depth,
+            graph.metrics.critical_path_seconds,
+        ) == (len(traces), 3, 3, 6.0)
+        assert build_lineage_graph("job-123", traces).metrics == graph.metrics
+
+    def test_cycle_metrics_do_not_cache_a_path_dependent_branch(self):
+        """A branch must not reuse a result truncated by another path's cycle."""
+        traces = [
+            _trace("root", started_at=_ts(0), finished_at=_ts(1)),
+            _trace("a", parent_trace_id="root", started_at=_ts(0), finished_at=_ts(2)),
+            _trace("b", parent_trace_id="root", started_at=_ts(0), finished_at=_ts(3)),
+            _trace("b", parent_trace_id="a", started_at=_ts(0), finished_at=_ts(3)),
+            _trace("c", parent_trace_id="a", started_at=_ts(0), finished_at=_ts(4)),
+            _trace("a", parent_trace_id="b", started_at=_ts(0), finished_at=_ts(2)),
+        ]
+
+        graph = build_lineage_graph("job-123", traces)
+        reversed_graph = build_lineage_graph("job-123", list(reversed(traces)))
+
+        assert (graph.metrics.depth, graph.metrics.critical_path_seconds) == (4, 10.0)
+        assert reversed_graph.metrics == graph.metrics
+
+    def test_converging_acyclic_depth_uses_memoized_results(self, monkeypatch):
+        """A shared child is cached, not recursively expanded for every parent."""
+        traces = [_trace("root")]
+        parents = ["root"]
+        for layer in range(8):
+            children = [f"n{layer}_{branch}" for branch in range(2)]
+            for child in children:
+                traces.extend(_trace(child, parent_trace_id=parent) for parent in parents)
+            parents = children
+
+        original_compute_depth = lineage_graph._compute_depth
+        calls = 0
+
+        def counted_compute_depth(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original_compute_depth(*args, **kwargs)
+
+        monkeypatch.setattr(lineage_graph, "_compute_depth", counted_compute_depth)
+        graph = lineage_graph.build_lineage_graph("job-123", traces)
+
+        assert graph.metrics.depth == 9
+        assert calls == len(graph.edges) + 1
 
     def test_orphan_parent_reference(self):
         """Parent trace_id references a trace NOT in the provided list."""
