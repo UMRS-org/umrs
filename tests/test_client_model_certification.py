@@ -212,6 +212,37 @@ def test_model_certify_text_names_the_record_without_printing_evidence(
     }
 
 
+def test_model_certify_forwards_expiry_evidence(umrs, gateway):
+    expires_at = "2027-01-02T03:04:05+05:30"
+    certification = {**_CERTIFICATION, "expires_at": expires_at}
+    gateway.answer = HTTPResult(201, certification)
+
+    code, out, err = umrs.command(
+        "--output", "json", *_required_args(), "--expires-at", expires_at
+    )
+
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {"status": "ok", **certification}
+    assert len(gateway.sent) == 1
+    request = gateway.sent[0]
+    assert request.method == "POST"
+    assert request.full_url == (
+        f"{_GATEWAY}/gw/models/mdl-a%2Fb%20c/certifications"
+    )
+    assert json.loads(request.data)["expires_at"] == expires_at
+
+
+@pytest.mark.parametrize("arguments", [("--expires-at",), ("--expires-at", "soon")])
+def test_model_certify_rejects_missing_or_malformed_expiry(
+    umrs, gateway, arguments
+):
+    code, out, err = umrs.command(*_required_args(), *arguments)
+
+    assert (code, out) == (2, "")
+    assert "--expires-at" in err
+    assert gateway.sent == []
+
+
 def test_model_certify_requires_a_launcher_fingerprint(umrs, gateway):
     code, _out, err = umrs.command("model", "certify", "mdl-1")
 

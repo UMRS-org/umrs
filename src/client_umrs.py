@@ -9,6 +9,7 @@ import sys
 import time
 import traceback
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import quote
@@ -5183,13 +5184,28 @@ def _smoke_test_messages(raw: str | None) -> list[dict[str, Any]]:
     return messages
 
 
+def _certification_expiry(value: str) -> str:
+    """Validate a timezone-aware ISO timestamp without changing its text."""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "expires-at must be a timezone-aware ISO timestamp"
+        ) from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise argparse.ArgumentTypeError(
+            "expires-at must be a timezone-aware ISO timestamp"
+        )
+    return value
+
+
 def _model_certification_evidence(args) -> dict[str, Any]:
     config = (
         parse_json_object_arg(args.certified_config, field_name="certified-config")
         if args.certified_config
         else {}
     )
-    return {
+    evidence = {
         "launcher_fingerprint": args.launcher_fingerprint,
         "sif_version": args.sif_version,
         "sif_sha256": args.sif_sha256,
@@ -5202,6 +5218,10 @@ def _model_certification_evidence(args) -> dict[str, Any]:
         "tester": args.tester,
         "notes": args.notes,
     }
+    expires_at = getattr(args, "expires_at", None)
+    if expires_at is not None:
+        evidence["expires_at"] = expires_at
+    return evidence
 
 
 def _model_certification_request(args):
@@ -9675,6 +9695,13 @@ def main():
     )
     mc_p.add_argument("--tester", default="", help="Person who ran the external test")
     mc_p.add_argument("--notes", default="", help="Notes about the certification evidence")
+    mc_p.add_argument(
+        "--expires-at",
+        default=None,
+        type=_certification_expiry,
+        metavar="ISO_TIMESTAMP",
+        help="Optional timezone-aware ISO timestamp when the certification expires",
+    )
 
     # model certification list | show | invalidate (HTTPS only)
     mcert_p = model_sub.add_parser(
