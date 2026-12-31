@@ -2701,6 +2701,9 @@ class _ResolvedTrigger:
     #: Gate v6: the digest of the plan a commit starts this run from; ``""``
     #: on every other route. A grant run's spec names it for the gate's log.
     plan_digest: str = ""
+    #: ADR-139 D-3: the step images that plan signed (``signed.step_images``),
+    #: for the run to check what it loads; None on every other route.
+    step_images: dict[str, Any] | None = None
 
     @property
     def name(self) -> str:
@@ -2780,11 +2783,18 @@ def _resolve_trigger(
     )
 
 
-def _plan_digest_field(resolved: _ResolvedTrigger) -> dict[str, str]:
+def _plan_digest_field(resolved: _ResolvedTrigger) -> dict[str, Any]:
     """``_plan_digest`` for the run handler when a plan commit set one (gate
-    v6); nothing otherwise, so every other payload is unchanged. The handler
-    honours it only beside the plan id it was derived from."""
-    return {"_plan_digest": resolved.plan_digest} if resolved.plan_digest else {}
+    v6), and beside it ``_plan_step_images``, the step images that plan
+    signed (ADR-139 D-3); nothing otherwise, so every other payload is
+    unchanged. The handler honours both only beside the plan id the digest
+    was derived from."""
+    if not resolved.plan_digest:
+        return {}
+    fields: dict[str, Any] = {"_plan_digest": resolved.plan_digest}
+    if resolved.step_images:
+        fields["_plan_step_images"] = resolved.step_images
+    return fields
 
 
 def _dispatch_trigger(
@@ -3379,6 +3389,14 @@ def _refuse_stale_plan(
         )
 
 
+def _signed_step_images(signed: dict[str, Any]) -> dict[str, Any] | None:
+    """The step images the verified plan signed, for its run (ADR-139 D-3):
+    the staged lane refuses a step whose loaded image is not the signed one.
+    None for a plan signed before the field, whose run checks as before."""
+    images = signed.get("step_images")
+    return images if isinstance(images, dict) and images else None
+
+
 def _bind_signed_grant(
     resolved: _ResolvedTrigger, signed: dict[str, Any], plan_id: str
 ) -> _ResolvedTrigger:
@@ -3502,6 +3520,7 @@ def commit_workflow(
         origin_session_id=origin_session_id,
         approved_by=approved_by,
         plan_digest=request.digest,
+        step_images=_signed_step_images(signed),
     )
     if request.auto:
         _refuse_auto_commit(resolved.project_id, quote.max_gpu_hours)

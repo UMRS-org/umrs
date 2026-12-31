@@ -59,7 +59,10 @@ from umrs.server.workflow_versions import (
 )
 from umrs.shared.access_scopes import ResourceCaller, access_admits, share_project
 from umrs.shared.config import get_resolved_umrs_subdir
-from umrs.shared.workflow_execution_access import VERIFIED_PROJECT_SPEC_KEY
+from umrs.shared.workflow_execution_access import (
+    SIGNED_STEP_IMAGES_SPEC_KEY,
+    VERIFIED_PROJECT_SPEC_KEY,
+)
 
 if TYPE_CHECKING:
     from umrs.server.job_tracking_handler import DurableJobCommandBackend
@@ -1362,6 +1365,7 @@ def _launch_workflow_from_catalog(
     workflow_version: str | None = None,
     source_sha256: str | None = None,
     intent: dict[str, str] | None = None,
+    signed_step_images: dict[str, Any] | None = None,
 ):
     source_path, workflow_json, step_count = _workflow_run_context(
         workflow_name,
@@ -1428,6 +1432,9 @@ def _launch_workflow_from_catalog(
         source_sha256=source_sha256,
         intent=intent,
     )
+    # ADR-139 D-3: what the run's plan signed for each step's image; the
+    # staged lane compares the image a step's job loaded with it.
+    record.signed_step_images = signed_step_images
     _take_over_prior_run(prior, record)
 
     project_id = _workflow_project_id(params)
@@ -1563,6 +1570,7 @@ def _submit_durable_workflow_run(
     approved_by: Any = None,
     existing_job: dict[str, Any] | None = None,
     graph_id: str | None = None,
+    signed_step_images: dict[str, Any] | None = None,
 ) -> str:
     spec: dict[str, Any] = {
         "workflow_name": workflow_name,
@@ -1590,6 +1598,7 @@ def _submit_durable_workflow_run(
     stamp_origin_session(spec, origin_session_id)
     _stamp_scope(spec, scope)
     _stamp_approval(spec, approved_by)
+    _stamp_signed_images(spec, signed_step_images)
     _stamp_graph(spec, graph_id)
     # ADR-118 D-7: the ingest of the run's outputs inherits who asked for it.
     stamp_origin_actor("workflow_run", spec, origin_actor)
@@ -1693,6 +1702,14 @@ def _stamp_approval(spec: dict[str, Any], approved_by: Any) -> None:
     """Record the verified approver, when this was an approved agent plan."""
     if approved_by:
         spec["approved_by"] = str(approved_by)
+
+
+def _stamp_signed_images(spec: dict[str, Any], images: Any) -> None:
+    """Record the step images the committed plan signed (ADR-139 D-3), for
+    the lane that compares a loaded image with them. A run without them
+    keeps the spec, and so the key set, it had."""
+    if isinstance(images, dict) and images:
+        spec[SIGNED_STEP_IMAGES_SPEC_KEY] = images
 
 
 def _verified_scope(payload: dict[str, Any], identity_verified: bool) -> Any:
@@ -2156,6 +2173,21 @@ def _committed_plan_digest(payload: dict[str, Any], idempotency_key: str | None)
     return digest if plan_id_for(digest) == idempotency_key else ""
 
 
+def _committed_step_images(
+    payload: dict[str, Any], idempotency_key: str | None
+) -> dict[str, Any] | None:
+    """The step images the plan this run is committed from signed, else None.
+
+    The commit route puts them in ``_plan_step_images`` beside the plan's
+    digest, from the plan it verified. They count only where that digest
+    counts (:func:`_committed_plan_digest`: the idempotency key is the plan
+    id of the digest, and only the commit sets one), so no ZMQ client and no
+    plain trigger can say which image its run is checked against."""
+    images = payload.get("_plan_step_images")
+    committed = _committed_plan_digest(payload, idempotency_key)
+    return images if committed and isinstance(images, dict) else None
+
+
 def _hpc_admission(
     target: _RunTarget,
     client_id: str,
@@ -2276,6 +2308,7 @@ def _durable_admission_answer(
         approved_by=_verified_approval(payload, identity_verified),
         existing_job=existing_job,
         graph_id=payload.get("graph_id"),
+        signed_step_images=_committed_step_images(payload, idempotency_key),
     )
     if refused and _response_field(answer, "status") != "ok":
         return None

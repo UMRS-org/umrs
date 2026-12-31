@@ -70,6 +70,7 @@ from umrs.server.step_executor import (
     EXECUTOR_IMAGE_METADATA_KEY,
     EXECUTOR_PAYLOAD_S3_METADATA_KEY,
     EXECUTOR_ROUTED_KEYS_METADATA_KEY,
+    EXECUTOR_SIGNED_IMAGE_METADATA_KEY,
     EXECUTOR_SOURCE_DIR_METADATA_KEY,
     EXECUTOR_TOPOLOGY_METADATA_KEY,
     EXECUTOR_UPSTREAM_METADATA_KEY,
@@ -537,7 +538,19 @@ def _retry_left(attempt: int, max_attempts: int, exc: StepExecutionError) -> boo
     """Another attempt follows unless this was the last one, or the failure
     is final (``exc.final``: a usage-ledger refusal before submit, ADR-112
     wave D K14: the step fails without retry and the run stops)."""
-    return attempt < max_attempts and not getattr(exc, "final", False)
+    final = getattr(exc, "final", False) or _signed_image_refused(exc)
+    return attempt < max_attempts and not final
+
+
+def _signed_image_refused(exc: StepExecutionError) -> bool:
+    """A staged job found another step image on the cluster than the run's
+    plan signed (ADR-139 D-3), or no signed id for its node's architecture.
+    The lane reports a failed job by its log tail, so the job's own words
+    are what tells it apart. Another attempt would be a new allocation that
+    loads the same archive, so the step fails once."""
+    from umrs.server.slurm_step_executor import SIGNED_IMAGE_REFUSALS
+
+    return any(text in exc.message for text in SIGNED_IMAGE_REFUSALS)
 
 
 def _execute_with_retry(
@@ -1173,6 +1186,43 @@ def _topology_metadata(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _signed_image_metadata(record: ExecutionRecord, step_name: str) -> dict[str, Any]:
+    """The image the run's committed plan signed for *step_name* (ADR-139
+    D-3), for the lane that loads the image on the cluster. It comes from
+    the run's record alone (``signed_step_images``, set from the durable job
+    a plan commit wrote), never from the step's spec or the run's params, so
+    neither a workflow document nor a trigger can name it. A run under the
+    person's own account gets none: its gate checks the images of its own
+    signed run spec."""
+    images = getattr(record, "signed_step_images", None)
+    signed = images.get(step_name) if isinstance(images, dict) else None
+    if not isinstance(signed, dict) or _is_gated(record):
+        return {}
+    return {EXECUTOR_SIGNED_IMAGE_METADATA_KEY: dict(signed)}
+
+
+def _note_signed_image(
+    routing_log: dict[str, dict[str, Any]],
+    step_name: str,
+    state_lock: threading.Lock,
+    executor: StepExecutor,
+    metadata: dict[str, Any],
+) -> None:
+    """Evidence for a step that succeeded: beside the image the routing log
+    names, that the image the job loaded carried the id the plan signed.
+    Said only when a digest was signed and the lane compares it in the job
+    (``checks_signed_image``): such a job ends before the step's code when
+    the ids differ, so a result means they matched."""
+    signed = metadata.get(EXECUTOR_SIGNED_IMAGE_METADATA_KEY) or {}
+    checked = getattr(executor, "checks_signed_image", False) is True
+    if not checked or signed.get("digest") is None:
+        return
+    with state_lock:
+        entry = routing_log.get(step_name)
+        if entry is not None:
+            entry["image_matched_plan"] = True
+
+
 def _step_refusal(
     image_hint: Any, executor: StepExecutor, spec: dict[str, Any]
 ) -> tuple[str, str] | None:
@@ -1512,6 +1562,7 @@ def _execute_step(
         image_hint, gpu_hint, source_path, routed_keys, _gpu_count_hint(spec)
     )
     metadata.update(_topology_metadata(spec))
+    metadata.update(_signed_image_metadata(record, step_name))
     _bind_step_lane(executor, spec, metadata, record, verified_project)
     _bind_step_endpoint(executor, metadata, decision)
     payload_s3_enabled, payload_bucket, payload_s3_prefix = _payload_s3_hint(metadata)
@@ -1576,6 +1627,7 @@ def _execute_step(
         affinity_state=affinity_state,
         state_lock=state_lock,
     )
+    _note_signed_image(routing_log, step_name, state_lock, executor, metadata)
     return step_name, result, None
 
 

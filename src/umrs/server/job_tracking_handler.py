@@ -38,6 +38,7 @@ from umrs.jobs.store import (
     JobStore,
 )
 from umrs.metrics import METRICS
+from umrs.shared.workflow_execution_access import SIGNED_STEP_IMAGES_SPEC_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -370,10 +371,11 @@ def stamp_origin_actor(job_type: Any, spec: dict[str, Any], actor: Any) -> None:
 #: (``api.job_plans.commit_seal``).
 COMMIT_SEAL_KEY = "plan_commit_seal"
 
-#: Spec keys that only a plan commit writes: the verified approver and the
-#: commit's seal. The job receipt shows them as evidence (ADR-139 D-6), so a
-#: spec a client sent never keeps them.
-COMMIT_ONLY_SPEC_KEYS = ("approved_by", COMMIT_SEAL_KEY)
+#: Spec keys that only a plan commit writes: the verified approver, the
+#: commit's seal and the step images the plan signed. The job receipt shows
+#: the first two as evidence (ADR-139 D-6) and a run is checked against the
+#: third, so a spec a client sent never keeps them.
+COMMIT_ONLY_SPEC_KEYS = ("approved_by", COMMIT_SEAL_KEY, SIGNED_STEP_IMAGES_SPEC_KEY)
 
 
 #: Every spec key the server adds to the spec a script plan described: who

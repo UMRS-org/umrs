@@ -169,6 +169,13 @@ class ExecutionRecord:
     cancel_request: dict[str, Any] | None = field(
         default=None, repr=False, compare=False
     )
+    #: ADR-139 D-3: the step images the run's committed plan signed, by step
+    #: name (``{"ref", "digest"}``); None on a run no plan commit started.
+    #: Set at each dispatch from the durable job's spec, which only the
+    #: server writes. Never serialized: the plan and the job hold it.
+    signed_step_images: dict[str, Any] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:

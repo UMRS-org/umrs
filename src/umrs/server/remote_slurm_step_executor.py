@@ -93,6 +93,7 @@ from .slurm_step_executor import (
     measure_slurm_accounting,
     read_slurm_account,
     render_staged_job_script,
+    signed_image_ids,
     slurm_duration_seconds,
     stamp_slurm_accounting,
 )
@@ -112,6 +113,7 @@ from .step_executor import (
     EXECUTOR_IMAGE_METADATA_KEY,
     EXECUTOR_PAYLOAD_S3_METADATA_KEY,
     EXECUTOR_ROUTED_KEYS_METADATA_KEY,
+    EXECUTOR_SIGNED_IMAGE_METADATA_KEY,
     EXECUTOR_SOURCE_DIR_METADATA_KEY,
     EXECUTOR_TOPOLOGY_METADATA_KEY,
     EXECUTOR_UPSTREAM_METADATA_KEY,
@@ -216,6 +218,7 @@ _INTERNAL_METADATA_KEYS = frozenset(
         EXECUTOR_IMAGE_METADATA_KEY,
         EXECUTOR_PAYLOAD_S3_METADATA_KEY,
         EXECUTOR_ROUTED_KEYS_METADATA_KEY,
+        EXECUTOR_SIGNED_IMAGE_METADATA_KEY,
         EXECUTOR_GPU_METADATA_KEY,
         EXECUTOR_GPU_COUNT_METADATA_KEY,
         EXECUTOR_TOPOLOGY_METADATA_KEY,
@@ -442,6 +445,10 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
     #: it through a forwarder and a socket (the runner hands the endpoint
     #: over in ``EXECUTOR_ENDPOINT_METADATA_KEY``).
     endpoint_socket: ClassVar[bool] = True
+    #: ADR-139 D-3: the job compares the image it loaded with the id the
+    #: run's plan signed (``EXECUTOR_SIGNED_IMAGE_METADATA_KEY``), so the
+    #: runner may record a finished step's image as the signed one.
+    checks_signed_image: ClassVar[bool] = True
 
     ssh_config: SSHControlConfig = field(default_factory=lambda: _site_ssh_config())
     helper_path: str = field(default_factory=lambda: _env("UMRS_STEP_HELPER"))
@@ -1074,6 +1081,9 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
                 time_limit=self._format_time_limit(seconds) or "01:00:00",
                 gres_gpus=self.gpus,
                 image=image,
+                signed_image_ids=signed_image_ids(
+                    ctx.metadata.get(EXECUTOR_SIGNED_IMAGE_METADATA_KEY), image
+                ),
                 platform_image=self.image,
                 image_archive_dir=self.image_archive_dir,
                 venue_script=self.venue_script,

@@ -370,6 +370,7 @@ def render_rank_script(job: staged.StagedJob, topology: StepTopology) -> str:
     lines = _rank_prologue() + _rank_lock_lines(job)
     lines += staged._staged_venue_lines(job.venue_script)
     lines += staged._staged_image_lines(job.image, job.image_archive_dir)
+    lines += staged._signed_image_lines(job)
     lines += staged._staged_trusted_image_lines(job)
     lines += staged._staged_seccomp_lines(job, seccomp)
     lines += staged._staged_pids_lines(job) + staged._staged_stale_lines()

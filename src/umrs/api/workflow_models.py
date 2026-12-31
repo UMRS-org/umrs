@@ -343,8 +343,11 @@ class WorkflowPlanStep(_OpenModel):
             "for it by node architecture ({arch: {image_id, archive_sha256}}), "
             "null when it records none; absent for a step the server resolves "
             "no image for. Signed in `signed.step_images`: a commit resolves "
-            "both again and is refused as stale when either differs; the run "
-            "itself does not check the signed digest again"
+            "both again and is refused as stale when either differs. A step "
+            "the run starts as a staged Slurm job under the service account "
+            "runs only when the image its node loaded has the signed "
+            "`image_id` for that node's architecture; with a null `digest` "
+            "the image is bound by its reference only"
         ),
     )
 

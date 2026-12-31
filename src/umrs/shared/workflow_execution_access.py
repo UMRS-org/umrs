@@ -35,6 +35,7 @@ def get_execution_registry() -> Any:
 
 
 __all__ = [
+    "SIGNED_STEP_IMAGES_SPEC_KEY",
     "VERIFIED_PROJECT_SPEC_KEY",
     "durable_job_verified_project",
     "get_execution_registry",
@@ -73,6 +74,13 @@ def _launch_workflow_from_catalog(**kwargs: Any) -> Any:
 # ``project:`` share only through that record — never the bare
 # ``jobs.project_id``, which the ZMQ trigger lane takes from a payload claim.
 VERIFIED_PROJECT_SPEC_KEY = "verified_project_id"
+
+# ADR-139 D-3: the step images a workflow plan signed (``{step: {"ref",
+# "digest"}}``), on the ``workflow_run`` job its commit starts. Only the
+# commit writes the key: both client submit lanes refuse the job type and
+# drop the key from any spec a client sends. The staged lane compares the
+# image a step's job loaded with it.
+SIGNED_STEP_IMAGES_SPEC_KEY = "signed_step_images"
 
 
 def durable_job_verified_project(project_id: Any, spec: Any) -> str | None:

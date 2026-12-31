@@ -120,9 +120,17 @@ EXECUTOR_UPSTREAM_METADATA_KEY = "__executor_upstream_steps__"
 # it, never the worker's payload.
 EXECUTOR_ENDPOINT_METADATA_KEY = "__executor_endpoint__"
 
+# ADR-139 D-3: the image the committed plan signed for this step
+# (``{"ref", "digest"}`` of the plan's ``signed.step_images``). Only the
+# runner sets it, from the run's record, and only for a run a plan commit
+# started: a workflow document and a trigger body have no way to name it. A
+# lane that loads the image on the cluster compares what it loaded with it.
+EXECUTOR_SIGNED_IMAGE_METADATA_KEY = "__executor_signed_image__"
+
 # Executor-internal keys a worker never sees in its ``ctx.metadata``.
 _WORKER_INTERNAL_KEYS = frozenset(
     {
+        EXECUTOR_SIGNED_IMAGE_METADATA_KEY,
         EXECUTOR_IMAGE_METADATA_KEY,
         EXECUTOR_PAYLOAD_S3_METADATA_KEY,
         EXECUTOR_GPU_METADATA_KEY,

@@ -394,6 +394,66 @@ def image_archive_stem(image: str) -> str:
     return f"{name}-{tag}"
 
 
+#: What a staged job says when its node holds another image than the one the
+#: run's plan signed (ADR-139 D-3), and when the plan signed image ids but
+#: none for the node's architecture. The job's log tail is the step's error,
+#: so these texts are also how the runner knows the failure: another attempt
+#: would load the same archive, so the step is not retried.
+SIGNED_IMAGE_MISMATCH = "the step image on the cluster is not the one the plan signed"
+SIGNED_IMAGE_NO_ARCH = "the plan signed no step image id for this architecture"
+SIGNED_IMAGE_REFUSALS = (SIGNED_IMAGE_MISMATCH, SIGNED_IMAGE_NO_ARCH)
+#: An architecture as ``uname -m`` prints it, and an image id as podman does.
+_SIGNED_ARCH_RE = re.compile(r"[A-Za-z0-9_]{1,32}")
+_SIGNED_ID_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class SignedImageRefused(StepExecutionError):
+    """The step would run another image than its plan signed. Final: the
+    runner does not retry it, since nothing an attempt does changes it."""
+
+    final = True
+
+
+def _signed_ids(digest: Any) -> list[tuple[str, str]]:
+    """``(architecture, image id)`` of each entry of a signed *digest* that
+    names an image id. An entry with an archive hash alone names none: the
+    job does not hash the archive, so that architecture is not covered."""
+    entries = digest.items() if isinstance(digest, dict) else ()
+    pairs = [
+        (str(arch), entry.get("image_id"))
+        for arch, entry in entries
+        if isinstance(entry, dict)
+    ]
+    return [
+        (arch, image_id)
+        for arch, image_id in pairs
+        if isinstance(image_id, str)
+        and _SIGNED_ARCH_RE.fullmatch(arch)
+        and _SIGNED_ID_RE.fullmatch(image_id)
+    ]
+
+
+def signed_image_ids(signed: Any, image: str) -> tuple[tuple[str, str], ...] | None:
+    """The image ids the run's plan signed for *image*, by node architecture
+    (:attr:`StagedJob.signed_image_ids`); *signed* is the step's entry of the
+    plan's ``step_images`` as the runner hands it over.
+
+    None when the run was not started by a plan, or its plan signed no
+    digest for the step (``digest: null``: the image is bound by its name
+    only): the job then checks what it checked before. A signed digest for
+    another reference than the one the lane resolved is refused here,
+    before anything is submitted: its ids say nothing about *image*."""
+    if not isinstance(signed, dict) or signed.get("digest") is None:
+        return None
+    if signed.get("ref") != image:
+        raise SignedImageRefused(
+            "setup",
+            f"the plan signed the image {signed.get('ref')!r} for this step, "
+            f"not {image!r}; nothing was submitted",
+        )
+    return tuple(sorted(_signed_ids(signed["digest"])))
+
+
 #: ADR-109 D-5: the step's socket to its routed endpoint, in the pod and in
 #: the forwarder (``reply/endpoint.sock`` on the node), and its env name.
 ENDPOINT_SOCKET_ENV = "UMRS_STEP_ENDPOINT_SOCKET"
@@ -458,6 +518,13 @@ class StagedJob:
     image_archive_dir: str
     venue_script: str
     needs_gpu: bool
+    #: ADR-139 D-3: ``(architecture, image id)`` pairs the run's plan signed
+    #: for :attr:`image` (:func:`signed_image_ids`). None: no plan, or a plan
+    #: that signed no digest, so the job compares with the archive's ``.id``
+    #: alone. Otherwise the loaded image must also carry the id signed for
+    #: the node's architecture, and a node of another architecture runs
+    #: nothing.
+    signed_image_ids: tuple[tuple[str, str], ...] | None = None
     #: ``step_executor.gpu_form`` — the devices a step that needs a GPU gets
     #: (:data:`STAGED_GPU_DEVICES`).
     gpu_form: str = "cdi"
@@ -957,6 +1024,37 @@ def _staged_image_lines(
     ]
 
 
+def _signed_image_lines(job: StagedJob) -> list[str]:
+    """The step image the node holds must be the one the run's plan signed
+    (ADR-139 D-3). The archive and its ``.id`` live on the cluster, so the
+    comparison above only says that the two agree; the signed id comes from
+    the server. Runs right after the step image's ensure, whose
+    ``${_step_have}`` (the loaded image's id) and ``${_step_archive}`` (its
+    name ends in the node's architecture) it reads: no further command."""
+    if job.signed_image_ids is None:
+        return []
+    cases = [
+        f"    {shlex.quote(arch)}) _step_signed={shlex.quote(image_id)} ;;"
+        for arch, image_id in job.signed_image_ids
+    ]
+    no_arch = f"{SIGNED_IMAGE_NO_ARCH}{_WHERE} (${{_step_arch}})"
+    differs = (
+        f"{SIGNED_IMAGE_MISMATCH}{_WHERE}: "
+        "expected ${_step_signed}, found ${_step_have}"
+    )
+    return [
+        '_step_arch="${_step_archive##*-}"',
+        '_step_arch="${_step_arch%.tar}"',
+        'case "${_step_arch}" in',
+        *cases,
+        f'    *) _step_fatal {_EX_CONFIG} "{no_arch}" ;;',
+        "esac",
+        _or_fatal('[[ "${_step_have}" == "${_step_signed}" ]]', _EX_CONFIG, differs),
+        "echo '[umrs-step] image is the one the plan signed'",
+        "",
+    ]
+
+
 def _staged_trusted_image_lines(job: StagedJob) -> list[str]:
     """``${_step_trusted}``: the platform step image, the only image whose
     code shapes the step's posture (ADR-110 D-6). A step on another image
@@ -1246,6 +1344,7 @@ def render_staged_job_script(job: StagedJob) -> str:
     lines = _staged_directives(job) + _staged_prologue(job)
     lines += _staged_venue_lines(job.venue_script)
     lines += _staged_image_lines(job.image, job.image_archive_dir)
+    lines += _signed_image_lines(job)
     lines += _staged_trusted_image_lines(job)
     lines += _staged_seccomp_lines(job)
     lines += _staged_pids_lines(job) + _staged_stale_lines() + _staged_watch_lines(job)
