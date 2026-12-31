@@ -287,6 +287,80 @@ def test_batch_infer_receipt_contains_native_result_manifest(
     assert "verification" not in body["result_manifest"]["outputs"][0]
 
 
+def _batch_infer_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    metrics: dict[str, Any],
+    status: JobStatus = JobStatus.COMPLETED,
+) -> dict[str, Any]:
+    monkeypatch.setattr(
+        receipt_api, "get_s3_config", lambda: SimpleNamespace(bucket="batch-results")
+    )
+    job = _job()
+    job.job_type = JobType.BATCH_INFER
+    job.status = status
+    job.spec = {"model": "batch-target"}
+    attempt = _attempt("att-batch", 3, metrics)
+    job.commit_attempt_id = attempt.attempt_id
+
+    class _BatchStore(_Store):
+        def get_job(self, _job_id: str) -> Job:
+            return job
+
+        def get_attempts_for_job(self, _job_id: str) -> list[JobAttempt]:
+            return [attempt]
+
+    return _receipt(_BatchStore()).json()
+
+
+def test_batch_infer_receipt_manifest_carries_result_checksum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "jobs/job/attempt_3/results.jsonl"
+    content_hash = "c" * 64
+    body = _batch_infer_receipt(
+        monkeypatch,
+        {
+            "s3_key": key,
+            "rows_total": 3,
+            "size_bytes": 42,
+            "content_hash": content_hash,
+        },
+    )
+
+    manifest = body["result_manifest"]
+    assert manifest["outputs_total"] == 1
+    assert manifest["outputs"] == [
+        {
+            "bucket": "batch-results",
+            "key": key,
+            "step": None,
+            "role": "final",
+            "partial": False,
+            "storage": "object_store",
+            "size_bytes": 42,
+            "media_type": "application/x-ndjson",
+            "version": None,
+            "etag": None,
+            "checksum": {
+                "value": content_hash,
+                "state": "pending",
+                "algorithm": "sha256",
+            },
+        }
+    ]
+
+
+def test_batch_infer_receipt_without_completed_result_has_no_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = _batch_infer_receipt(
+        monkeypatch,
+        {"s3_key": "jobs/job/attempt_3/results.jsonl", "content_hash": "c" * 64},
+        status=JobStatus.RUNNING,
+    )
+    assert body["result_manifest"] is None
+
+
 def _model_eval_receipt(
     monkeypatch: pytest.MonkeyPatch,
     metrics: dict[str, Any],
@@ -348,6 +422,57 @@ def test_model_eval_receipt_contains_native_result_manifest(
         output["size_bytes"],
     ) == ("eval-results", key, "application/x-ndjson", None)
     assert "rows_total" not in output
+
+
+def test_model_eval_receipt_manifest_carries_result_checksum(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "jobs/job/attempt_2/eval_results.jsonl"
+    content_hash = "d" * 64
+    body = _model_eval_receipt(
+        monkeypatch,
+        {"s3_key": key, "rows_total": 3, "content_hash": content_hash},
+    )
+
+    manifest = body["result_manifest"]
+    assert manifest["outputs_total"] == 1
+    assert manifest["outputs"] == [
+        {
+            "bucket": "eval-results",
+            "key": key,
+            "step": None,
+            "role": "final",
+            "partial": False,
+            "storage": "object_store",
+            "size_bytes": None,
+            "media_type": "application/x-ndjson",
+            "version": None,
+            "etag": None,
+            "checksum": {
+                "value": content_hash,
+                "state": "pending",
+                "algorithm": "sha256",
+            },
+        }
+    ]
+
+
+@pytest.mark.parametrize("receipt_builder", [_batch_infer_receipt, _model_eval_receipt])
+@pytest.mark.parametrize("content_hash", ["not-a-sha256", "a" * 63, "A" * 64, 7])
+def test_native_receipt_manifest_rejects_malformed_result_checksum(
+    monkeypatch: pytest.MonkeyPatch,
+    receipt_builder: Any,
+    content_hash: Any,
+) -> None:
+    body = receipt_builder(
+        monkeypatch,
+        {"s3_key": "jobs/job/attempt_2/results.jsonl", "content_hash": content_hash},
+    )
+    assert body["result_manifest"]["outputs"][0]["checksum"] == {
+        "value": "",
+        "state": "unknown",
+        "algorithm": "sha256",
+    }
 
 
 @pytest.mark.parametrize(

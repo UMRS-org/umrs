@@ -443,6 +443,14 @@ def _spec_text(job: Job, key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _native_result_checksum(metrics: dict[str, Any]) -> rm.Checksum:
+    """Carry a recorded SHA-256 without claiming fresh verification."""
+    value = metrics.get("content_hash")
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        return rm.Checksum(value="", state="unknown")
+    return rm.Checksum(value=value, state="pending")
+
+
 def _batch_result_manifest(
     job: Job, attempt: JobAttempt | None
 ) -> rm.ResultManifest | None:
@@ -465,7 +473,7 @@ def _batch_result_manifest(
         storage=rm.STORAGE_OBJECT_STORE,
         size_bytes=size if isinstance(size, int) else None,
         media_type="application/x-ndjson",
-        checksum=rm.Checksum(value="", state="unknown"),
+        checksum=_native_result_checksum(metrics),
     )
     return rm.ResultManifest(
         execution_id=job.job_id,
@@ -502,7 +510,7 @@ def _model_eval_result_manifest(
         partial=False,
         storage=rm.STORAGE_OBJECT_STORE,
         media_type="application/x-ndjson",
-        checksum=rm.Checksum(value="", state="unknown"),
+        checksum=_native_result_checksum(metrics),
     )
     return rm.ResultManifest(
         execution_id=job.job_id,
