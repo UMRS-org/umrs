@@ -31,6 +31,8 @@ import sys
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import psycopg2
+
 from umrs.knowledge import (
     embedding_space_index,
     embedding_space_site,
@@ -319,7 +321,11 @@ def cmd_index(args: argparse.Namespace, _store: Any = None) -> int:
 
     def operation(conn: Any) -> int:
         spaces = embedding_space_store.list_spaces(conn, include_retired=True)
-        states = embedding_space_index.read_index_states(conn, spaces)
+        try:
+            states = embedding_space_index.read_index_states(conn, spaces)
+        except psycopg2.Error as exc:
+            _error(f"database: {exc}")
+            return EXIT_NO_DB
         work = embedding_space_index.plan_index_work(
             spaces, states, only=args.space or None
         )
