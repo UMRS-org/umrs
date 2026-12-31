@@ -6,6 +6,7 @@ import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler
 
@@ -126,6 +127,34 @@ def test_loki_builds_one_bounded_job_query_and_never_accepts_selectors() -> None
     assert query["limit"] == ["12"]
     assert query["start"] == ["1000000000"]
     assert query["query"] == ['{job_id="job-\\"}\\n{app=\\"other"}']
+
+
+@pytest.mark.parametrize(
+    ("failure", "body"),
+    [
+        pytest.param(URLError("private-transport-detail"), b"", id="url_error"),
+        pytest.param(TimeoutError("private-transport-detail"), b"", id="timeout"),
+        pytest.param(None, b'{"status":"success","private":', id="malformed_json"),
+        pytest.param(None, b"x" * 1_048_577, id="oversized_json"),
+        pytest.param(RuntimeError("response_too_large"), b"", id="response_size_error"),
+    ],
+)
+def test_loki_transport_and_payload_failures_are_safe_connection_errors(
+    failure: Exception | None, body: bytes
+) -> None:
+    class Opener:
+        def open(self, *_args: Any, **_kwargs: Any) -> _Response:
+            if failure is not None:
+                raise failure
+            return _Response(body)
+
+    reader = LokiReader(base_url="https://loki.invalid/loki", opener=Opener())
+
+    with pytest.raises(ConnectionError) as caught:
+        reader(job_id="job-1", since=1.0, until=2.0, tail=12)
+
+    assert str(caught.value) == "loki_unavailable"
+    assert caught.value.__suppress_context__
 
 
 def test_job_and_endpoint_status_projection_excludes_locations_and_specs() -> None:

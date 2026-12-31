@@ -15,7 +15,7 @@ import re
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -178,7 +178,7 @@ class LokiReader:
                 payload = _bounded_json(
                     response, deadline=deadline, monotonic=time.monotonic
                 )
-        except (HTTPError, TimeoutError):
+        except (URLError, TimeoutError, ValueError, RuntimeError):
             raise ConnectionError("loki_unavailable") from None
         return _log_lines(payload)
 

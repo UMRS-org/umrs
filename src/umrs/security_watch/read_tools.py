@@ -414,7 +414,10 @@ class ReadOnlyTools:
             arguments.get("job_id"), self._job_ids | self._endpoint_ids, "job"
         )
         since, until = self._window()
-        raw = reader(job_id=target, since=since, until=until, tail=tail)
+        try:
+            raw = reader(job_id=target, since=since, until=until, tail=tail)
+        except ConnectionError:
+            raise _ToolFailure("loki_unavailable", "unavailable") from None
         lines = self._project_logs(raw)
         return {"status": "ok", "job_id": target, "lines": lines}
 
