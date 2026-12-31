@@ -249,6 +249,32 @@ def test_a_bad_manifest_or_image_is_refused(site, manifest, name, over, code) ->
     assert refused.value.code == code
 
 
+def test_duplicate_readonly_mount_destinations_are_refused(
+    site, tmp_path, monkeypatch
+) -> None:
+    manifest = _manifest(
+        requires=["credential:token"],
+        filesystem={"readonly": ["/data/manuals", "/data/manuals"]},
+        network={"outbound": ["api.example.org"]},
+    )
+    podman = FakePodman()
+    executor = McpFrontExecutor(
+        None, site(manifest), InlineMcpRuntime(podman, tmp_path)
+    )
+    monkeypatch.setattr(
+        executor, "_admit", lambda _cfg: pytest.fail("instance admission was attempted")
+    )
+    monkeypatch.setattr(
+        executor, "_opened", lambda *_args: pytest.fail("credentials were opened")
+    )
+
+    with pytest.raises(McpLaunchError) as refused:
+        executor.start(_job(), _attempt(), "docs")
+
+    assert refused.value.code == "mcp.manifest_refused"
+    assert podman.calls == []
+
+
 @pytest.fixture
 def declared_runs(site, tmp_path):
     """The ``podman run`` argv per container of a server that declares both."""
