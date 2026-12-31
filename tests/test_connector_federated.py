@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from umrs.connectors.federated import FederatedResult, FederatedSearcher, FederatedSource
 
 
@@ -169,3 +170,38 @@ def test_federated_search_omitted_filters_passes_none() -> None:
 
     assert first.received_filters == [None]
     assert second.received_filters == [None]
+
+
+@pytest.mark.parametrize(
+    "search_kwargs",
+    [
+        pytest.param({"limit": -1}, id="per-source"),
+        pytest.param({"total_max_results": -1}, id="combined"),
+    ],
+)
+def test_federated_search_rejects_negative_result_limits(
+    search_kwargs: dict[str, int],
+) -> None:
+    searcher = FederatedSearcher()
+    first = _FakeSource("first", [6, 4, 2])
+    second = _FakeSource("second", [5, 3, 1])
+    searcher.register(first)
+    searcher.register(second)
+
+    with pytest.raises(ValueError, match="must be non-negative"):
+        searcher.search("query", {}, sources=["first", "second"], **search_kwargs)
+
+    assert first.limits == []
+    assert second.limits == []
+
+
+def test_federated_search_accepts_zero_result_limits() -> None:
+    searcher = FederatedSearcher()
+    source = _FakeSource("source", [3, 2, 1])
+    searcher.register(source)
+
+    assert searcher.search("query", {}, limit=0) == []
+    assert source.limits == [0]
+
+    assert searcher.search("query", {}, total_max_results=0) == []
+    assert source.limits == [0, 10]
