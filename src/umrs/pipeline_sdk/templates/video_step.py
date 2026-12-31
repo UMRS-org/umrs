@@ -127,9 +127,10 @@ class VideoStep(Step):
                     timeout=self.timeout_sec,
                     check=True,
                 )
-            except FileNotFoundError:
-                logger.warning("VideoStep: ffmpeg not found, returning mock frames")
-                return [self._mock_frame(source_key, idx) for idx in range(3)]
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    f"VideoStep: ffmpeg executable not found: {self.ffmpeg_path}"
+                ) from exc
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 details = getattr(exc, "stderr", str(exc))
                 raise RuntimeError(
