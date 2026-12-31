@@ -163,6 +163,56 @@ def _register(client: TestClient, params: dict, **body: Any) -> Any:
     return client.post("/umrs/knowledge/ontologies", json=payload, params=params)
 
 
+def test_register_obo_uses_the_bounded_parser(registry: _FakeRegistry) -> None:
+    source = """\
+format-version: 1.4
+ontology: mini-obo
+data-version: 2026-02
+idspace: EX http://example.org/EX_
+
+[Term]
+id: EX:0001
+name: Thing
+
+[Term]
+id: EX:0002
+name: Material
+is_a: EX:0001
+"""
+    client, _ = _client()
+
+    resp = _register(client, _ALICE, source=source, format="obo")
+
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    assert {
+        "ontology_id": body["record"]["ontology_id"],
+        "version": body["record"]["version"],
+        "source_format": body["record"]["source_format"],
+        "source_sha256": body["record"]["source_sha256"],
+    } == {
+        "ontology_id": "mini-obo",
+        "version": "2026-02",
+        "source_format": "obo",
+        "source_sha256": source_sha256(source),
+    }
+    record = registry.records[("mini-obo", "2026-02")]
+    assert (
+        record.status,
+        record.ontology.entity_types,
+        record.ontology.subtype_of,
+    ) == (
+        "active",
+        frozenset({"EX:0001", "EX:0002"}),
+        (("EX:0002", "EX:0001"),),
+    )
+    assert (record.source_format, record.source_text, record.source_sha256) == (
+        "obo",
+        source,
+        source_sha256(source),
+    )
+
+
 class TestRegister:
     def test_linkml_registration_201(self, registry: _FakeRegistry) -> None:
         client, _ = _client()
