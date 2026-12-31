@@ -99,9 +99,15 @@ def _group_expr(table: _Table, group_by: str) -> tuple[str, list[Any]]:
     return "COALESCE(details->>%s, '')", [name]
 
 
-def _filters(table: _Table, rule: Rule, since: float) -> tuple[str, list[Any]]:
-    clauses = [f"{table.event_col} = ANY(%s)", f"{table.ts_col} >= {table.since_expr}"]
-    params: list[Any] = [list(rule.events), since]
+def _filters(
+    table: _Table, rule: Rule, since: float, until: float
+) -> tuple[str, list[Any]]:
+    clauses = [
+        f"{table.event_col} = ANY(%s)",
+        f"{table.ts_col} >= {table.since_expr}",
+        f"{table.ts_col} < {table.since_expr}",
+    ]
+    params: list[Any] = [list(rule.events), since, until]
     if rule.outcome and table.outcome_col:
         clauses.append(f"{table.outcome_col} = %s")
         params.append(rule.outcome)
@@ -127,7 +133,7 @@ def build_query(rule: Rule, now: float) -> tuple[str, list[Any]]:
     """The rule's ``SELECT`` and its parameters (no rule text in the SQL)."""
     table = _TABLES[rule.source]
     group, group_params = _group_expr(table, rule.group_by)
-    where, where_params = _filters(table, rule, now - rule.window_seconds)
+    where, where_params = _filters(table, rule, now - rule.window_seconds, now)
     count = _count_expr(rule)
     sql = (
         f"SELECT {group} AS grp, {count} AS n, "
