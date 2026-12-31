@@ -378,6 +378,39 @@ def test_failed_eval_releases_only_its_own_cancellation_marker():
     upload.assert_not_awaited()
 
 
+def test_cancel_during_failed_final_upload_keeps_eval_cancelled():
+    backend = ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())
+    ctx = _ctx()
+    ctx.bench = [{"prompt": "capital", "expected": "Paris"}]
+
+    def cancel_and_fail_upload(*_args, **_kwargs):
+        backend._cancelled.add(ctx.attempt_id)
+        raise RuntimeError("S3 final upload failed")
+
+    upload = AsyncMock(side_effect=cancel_and_fail_upload)
+    with (
+        patch(
+            "umrs.jobs.model_eval._run_one_row",
+            new=AsyncMock(return_value={"ok": True, "output": "Paris", "usage": {}}),
+        ),
+        patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+    ):
+        asyncio.run(backend._execute(ctx))
+
+    assert ctx.progress == {
+        "rows_total": 1,
+        "rows_done": 1,
+        "rows_ok": 1,
+        "rows_failed": 0,
+        "pass_count": 1,
+        "fail_count": 0,
+        "status": "cancelled",
+        "cancel_reason": f"attempt {ctx.attempt_id} cancelled",
+    }
+    assert upload.await_count == 2
+    assert ctx.attempt_id not in backend._cancelled
+
+
 def test_cancel_during_final_result_upload_keeps_eval_cancelled():
     registry = ModelEvalTaskRegistry()
     backend = ModelEvalBackend(eval_registry=registry)
