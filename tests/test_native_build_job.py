@@ -200,12 +200,20 @@ def test_a_built_build_is_staged_submitted_collected_and_removed(site) -> None:
         "usage", "read-reply", "collect-out", "hello", "rmwd",
     ]  # fmt: skip
     assert (result.status, result.exit_reason) == ("succeeded", "success")
+    assert metrics["slurm_state"] == "COMPLETED"
+
+
+def test_a_built_build_stages_the_source_and_sends_only_the_build_envelope(site) -> None:
+    _build(site, build="built")
     gate = json.loads((site.state / "state.json").read_text())
     (wd,) = gate["wds"].values()
-    assert sorted(m[0] for m in wd["members"]) == ["src/CMakeLists.txt", "src/src/main.c"]
-    assert set(gate["envelopes"][0]) == {"build"}
-    assert set(gate["envelopes"][0]["build"]) == {"payload", "signature"}
-    assert metrics["slurm_state"] == "COMPLETED"
+    members = sorted(member[0] for member in wd["members"])
+    envelope = gate["envelopes"][0]
+    assert (members, set(envelope), set(envelope["build"])) == (
+        ["src/CMakeLists.txt", "src/src/main.c"],
+        {"build"},
+        {"payload", "signature"},
+    )
 
 
 def test_the_outputs_land_under_the_runs_build_prefix_and_are_hashed_here(site) -> None:
