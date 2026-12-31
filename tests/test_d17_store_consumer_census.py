@@ -51,6 +51,9 @@ STORE_CONSUMER_CENSUS = {
     "jobs/workflow_run.py": "follows_binding",
     "knowledge/retrieval/backfill.py": "follows_binding",
     "server/model_registry_handler.py": "follows_binding",
+    # ADR-141 slice 4: a native build's log and artefact go to the signed
+    # output bucket through the one bucket rule (``resolve_bucket_store``).
+    "server/native_build_lane.py": "follows_binding",
     # The remaining knowledge-plane modules stay server-default.
     "api/bundle_restore.py": "server_default",
     # Receipt manifests name the configured result bucket; they never read it.
@@ -115,6 +118,7 @@ BINDING_FOLLOWER_RESOLVERS = {
     "jobs/knowledge_adapters.py": "project_s3_config",
     "knowledge/retrieval/backfill.py": "project_s3_config",
     "server/model_registry_handler.py": "resolve_bucket_store",
+    "server/native_build_lane.py": "resolve_bucket_store",
 }
 
 
