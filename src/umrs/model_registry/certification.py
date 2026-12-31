@@ -112,7 +112,8 @@ class CertificationResult:
         return self.launcher_fingerprint == launcher_fingerprint
 
     def _has_valid_timestamps(self) -> bool:
-        if _parse_certification_timestamp(self.certified_at) is None:
+        certified_at = _parse_certification_timestamp(self.certified_at)
+        if certified_at is None or certified_at > datetime.now(timezone.utc):
             return False
         if self.expires_at is None:
             return True

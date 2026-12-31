@@ -151,6 +151,26 @@ def test_expired_certification_is_not_valid_for_launcher():
     assert not future.is_valid_for("launcher-sha256")
 
 
+def test_future_certification_is_not_valid_for_launcher():
+    now = datetime.now(timezone.utc)
+    for expires_at in (None, (now + timedelta(hours=1)).isoformat()):
+        future = CertificationResult(
+            launcher_fingerprint="launcher-sha256",
+            smoke_test_passed=True,
+            certified_at=(now + timedelta(hours=1)).isoformat(),
+            expires_at=expires_at,
+        )
+        current = CertificationResult(
+            launcher_fingerprint="launcher-sha256",
+            smoke_test_passed=True,
+            certified_at=(now - timedelta(seconds=1)).isoformat(),
+            expires_at=expires_at,
+        )
+
+        assert future.is_valid_for("launcher-sha256") is False
+        assert current.is_valid_for("launcher-sha256") is True
+
+
 def test_malformed_certification_timestamps_fail_closed():
     now = datetime.now(timezone.utc)
     for field_name in ("certified_at", "expires_at"):
