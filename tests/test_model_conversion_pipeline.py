@@ -296,6 +296,44 @@ def test_result_manifest_verifier_rejects_a_missing_output(tmp_path):
         ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
 
 
+def test_result_manifest_verifier_rejects_symlink_output(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    content = b"converted weights"
+    (output_root / "target.bin").write_bytes(content)
+    (output_root / "model.bin").symlink_to("target.bin")
+    manifest = _manifest_for_bytes("model.bin", content)
+
+    with pytest.raises(ValueError, match=r"model\.bin.*symbolic link"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
+
+
+def test_result_manifest_verifier_rejects_symlinked_output_parent(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    content = b"converted weights"
+    (output_root / "actual").mkdir()
+    (output_root / "actual" / "model.bin").write_bytes(content)
+    (output_root / "weights").symlink_to("actual", target_is_directory=True)
+    manifest = _manifest_for_bytes("weights/model.bin", content)
+
+    with pytest.raises(ValueError, match=r"weights/model\.bin.*symbolic link"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
+
+
+def test_result_manifest_verifier_rejects_symlink_outside_output_root(tmp_path):
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    content = b"outside weights"
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(content)
+    (output_root / "model.bin").symlink_to(outside)
+    manifest = _manifest_for_bytes("model.bin", content)
+
+    with pytest.raises(ValueError, match=r"model\.bin.*symbolic link"):
+        ConversionPipeline.verify_result_manifest(manifest, output_root, SOURCE_SHA256)
+
+
 def test_result_manifest_verifier_rejects_a_size_mismatch(tmp_path):
     output_root = tmp_path / "outputs"
     output_root.mkdir()

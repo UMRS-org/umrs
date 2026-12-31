@@ -205,6 +205,18 @@ def _file_sha256_and_size(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size_bytes
 
 
+def _validated_output_file(output_root: Path, relative_path: str) -> Path:
+    """Reject links and non-regular outputs before resolving or reading them."""
+    path = output_root
+    for part in PurePosixPath(relative_path).parts:
+        path /= part
+        if path.is_symlink():
+            raise ValueError(f"output {relative_path!r} contains a symbolic link")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"output {relative_path!r} is not a regular file")
+    return path
+
+
 class ConversionType(Enum):
     """Supported model conversion types."""
 
@@ -859,7 +871,7 @@ class ConversionPipeline:
         )
         for output in validated_outputs:
             relative_path = output["path"]
-            path = (root / relative_path).resolve()
+            path = _validated_output_file(root, relative_path).resolve()
             if not path.is_relative_to(root):
                 raise ValueError(
                     f"output {relative_path!r} is outside the output root"
