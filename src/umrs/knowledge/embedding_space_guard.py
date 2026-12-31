@@ -24,12 +24,14 @@ any site-declared row is inserted.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from umrs.knowledge import embedding_space_store
 from umrs.knowledge.embedding_spaces import (
     BUNDLED_SPACE,
+    CODE_EXISTS,
     CODE_MODALITY,
     COLUMNS,
     SOURCE_SITE,
@@ -84,6 +86,30 @@ def _as_site_row(space: EmbeddingSpace) -> EmbeddingSpace:
     return replace(space, status=STATUS_ACTIVE, source=SOURCE_SITE)
 
 
+def _resolve_concurrent_seed(
+    candidate: EmbeddingSpace, registry: list[EmbeddingSpace], model_name: str
+) -> EmbeddingSpace:
+    """Resolve a row that won the insert race, never the local candidate."""
+    stored = next((row for row in registry if row.space_id == candidate.space_id), None)
+    require_names_free(candidate, registry or [BUNDLED_SPACE])
+    if (
+        stored is not None
+        and dataclasses.replace(
+            stored, status=candidate.status, source=candidate.source
+        )
+        != candidate
+    ):
+        raise EmbeddingSpaceError(
+            CODE_EXISTS,
+            f"embedding space {candidate.space_id!r} already exists with a different "
+            "encoder definition",
+        )
+    resolved = resolve_space(model_name, registry)
+    if resolved is None or resolved.space_id != candidate.space_id:
+        raise UnregisteredEmbeddingModel(model_name)
+    return resolved
+
+
 def require_modality(space: EmbeddingSpace, modality: str) -> EmbeddingSpace:
     """Return ``space`` only when it declares the requested modality."""
     if modality not in space.modalities:
@@ -116,8 +142,13 @@ async def require_writer_space(
     # writer, or revive a retired space's model under a new id.
     require_names_free(space, registry or [BUNDLED_SPACE])
     require_modality(space, modality)
-    await conn.execute(INSERT_IF_ABSENT_SQL, *space_to_row(space))
-    return space
+    result = await conn.execute(INSERT_IF_ABSENT_SQL, *space_to_row(space))
+    if result != "INSERT 0 0":
+        return space
+    registry = await read_spaces(conn)
+    return require_modality(
+        _resolve_concurrent_seed(space, registry, model_name), modality
+    )
 
 
 def require_writer_space_sync(
@@ -141,5 +172,10 @@ def require_writer_space_sync(
     # the store, whose own conflict check sees only actual registry rows.
     require_names_free(space, registry or [BUNDLED_SPACE])
     require_modality(space, modality)
-    embedding_space_store.seed_spaces(conn, [space])
-    return space
+    inserted = embedding_space_store.seed_spaces(conn, [space])
+    if inserted:
+        return space
+    registry = embedding_space_store.list_spaces(conn, include_retired=True)
+    return require_modality(
+        _resolve_concurrent_seed(space, registry, model_name), modality
+    )
