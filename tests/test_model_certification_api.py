@@ -1,5 +1,6 @@
 """Route tests for recording and reading model certification evidence."""
 
+import json
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI
@@ -278,6 +279,44 @@ def test_certification_request_bounds_smoke_evidence():
         )
         assert response.status_code == 422, response.text
         assert str(CERTIFICATION_SMOKE_EVIDENCE_MAX_BYTES) in response.text
+
+
+def test_certification_rejects_non_finite_or_negative_duration():
+    store = _FakeModelStore()
+
+    def unexpected_store_call(*args, **kwargs):
+        raise AssertionError("invalid smoke-test duration reached the model store")
+
+    store.get_model = unexpected_store_call
+    store.record_certification = unexpected_store_call
+    with _client(store) as client:
+        for duration in (-1.0, float("nan"), float("inf")):
+            payload = _certification_payload()
+            payload["smoke_test_duration_ms"] = duration
+            response = client.post(
+                "/umrs/models/mdl-alice/certifications",
+                params={"user_id": "admin", "is_admin": "true"},
+                content=json.dumps(payload),
+                headers={"content-type": "application/json"},
+            )
+            assert response.status_code == 422, (duration, response.text)
+
+    assert store.certifications == {}
+
+    store = _FakeModelStore()
+    with _client(store) as client:
+        for duration in (0.0, 123.5):
+            payload = _certification_payload()
+            payload["smoke_test_duration_ms"] = duration
+            response = client.post(
+                "/umrs/models/mdl-alice/certifications",
+                params={"user_id": "admin", "is_admin": "true"},
+                json=payload,
+            )
+            assert response.status_code == 201, (duration, response.text)
+            body = response.json()
+            stored = store.certifications[("mdl-alice", body["cert_id"])]
+            assert stored.smoke_test_duration_ms == duration
 
 
 def test_admin_can_record_and_read_a_certification():
