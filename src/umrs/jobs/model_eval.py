@@ -402,10 +402,9 @@ class ModelEvalBackend:
     async def _upload_final_results(
         self, ctx: EvalTaskContext, rows: list[dict[str, Any]]
     ) -> str:
-        """Preserve a cancellation that arrives while the final upload is running."""
-        cancelled_before_upload = ctx.attempt_id in self._cancelled
+        """Preserve a cancellation that arrives before or during the final upload."""
         s3_key = await _upload_eval_results(ctx, rows)
-        if not cancelled_before_upload and ctx.attempt_id in self._cancelled:
+        if ctx.attempt_id in self._cancelled:
             raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
         return s3_key
 
