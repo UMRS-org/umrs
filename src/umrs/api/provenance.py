@@ -251,11 +251,18 @@ def _matching_job_total(store: JobStore, filters: dict[str, Any]) -> int:
 
     total = 0
     offset = 0
+    previous_full_page = None
     while True:
         jobs = store.list_jobs(**filters, limit=100, offset=offset)
+        if len(jobs) == 100 and jobs == previous_full_page:
+            raise RuntimeError(
+                "Provenance pagination made no progress: "
+                "the same full page was returned twice"
+            )
         total += len(jobs)
         if len(jobs) < 100:
             return total
+        previous_full_page = jobs
         offset += 100
 
 
