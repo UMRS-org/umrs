@@ -321,6 +321,83 @@ def test_failed_eval_releases_only_its_own_cancellation_marker():
     upload.assert_not_awaited()
 
 
+def test_cancel_during_final_result_upload_keeps_eval_cancelled():
+    registry = ModelEvalTaskRegistry()
+    backend = ModelEvalBackend(eval_registry=registry)
+    checker = ModelEvalStatusChecker(eval_registry=registry)
+    ctx = _ctx()
+    ctx.bench = [{"prompt": "capital", "expected": "Paris", "metric": "exact_trim"}]
+    attempt = _attempt()
+    job = _job({"target_model": "qwen3-8b", "bench": ctx.bench})
+    result_key = "jobs/job-e1/attempt_1/eval_results.jsonl"
+    upload_partial = AsyncMock(return_value=result_key)
+
+    async def execute_cancel_and_check():
+        await registry.register(ctx)
+        upload_started = asyncio.Event()
+        release_upload = asyncio.Event()
+
+        async def upload_results(*_args, **_kwargs):
+            upload_started.set()
+            await release_upload.wait()
+            return result_key
+
+        with (
+            patch(
+                "umrs.jobs.model_eval._run_one_row",
+                new=AsyncMock(return_value={"ok": True, "output": " Paris ", "usage": {}}),
+            ),
+            patch("umrs.jobs.model_eval._upload_eval_results", new=upload_results),
+            patch(
+                "umrs.jobs.model_eval._upload_partial_eval_results",
+                new=upload_partial,
+            ),
+        ):
+            execution = asyncio.create_task(backend._execute(ctx))
+            await upload_started.wait()
+            backend.cancel_attempt(ctx.attempt_id)
+            release_upload.set()
+            await execution
+
+        assert await registry.get(attempt.attempt_id) is ctx
+        result = await checker.check_status(attempt, job)
+        await checker._post_commit_terminal_result(attempt, job, result)
+        return result
+
+    result = asyncio.run(execute_cancel_and_check())
+
+    assert (result.status, result.exit_reason) == (
+        "cancelled",
+        "cancelled: attempt att-e1 cancelled",
+    )
+    upload_partial.assert_awaited_once()
+    metrics = dict(result.metrics)
+    size_bytes = metrics.pop("size_bytes")
+    assert {
+        key: metrics[key]
+        for key in (
+            "rows_total",
+            "rows_done",
+            "rows_ok",
+            "rows_failed",
+            "pass_count",
+            "fail_count",
+            "s3_key",
+        )
+    } == {
+        "rows_total": 1,
+        "rows_done": 1,
+        "rows_ok": 1,
+        "rows_failed": 0,
+        "pass_count": 1,
+        "fail_count": 0,
+        "s3_key": result_key,
+    }
+    assert size_bytes > 0
+    assert ctx.attempt_id not in backend._cancelled
+    assert asyncio.run(registry.get(attempt.attempt_id)) is None
+
+
 def test_model_eval_rows_are_serial_and_ordered():
     ctx = _ctx()
     ctx.bench = [

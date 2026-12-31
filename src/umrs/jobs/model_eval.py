@@ -384,6 +384,16 @@ class ModelEvalBackend:
             uses_site_key=ctx.uses_site_key,
         )
 
+    async def _upload_final_results(
+        self, ctx: EvalTaskContext, rows: list[dict[str, Any]]
+    ) -> str:
+        """Preserve a cancellation that arrives while the final upload is running."""
+        cancelled_before_upload = ctx.attempt_id in self._cancelled
+        s3_key = await _upload_eval_results(ctx, rows)
+        if not cancelled_before_upload and ctx.attempt_id in self._cancelled:
+            raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
+        return s3_key
+
     async def _drive_rows(
         self, ctx: EvalTaskContext
     ) -> tuple[list[dict[str, Any]], str]:
@@ -418,7 +428,7 @@ class ModelEvalBackend:
                         result_row["usage"] = out["usage"]
                     rows.append(result_row)
                     self._refresh_progress(ctx, rows, total)
-            s3_key = await _upload_eval_results(ctx, rows)
+            s3_key = await self._upload_final_results(ctx, rows)
         except (DownloadCancelledError, asyncio.CancelledError):
             s3_key = await _upload_partial_eval_results(ctx, rows)
             if s3_key is not None:
