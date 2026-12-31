@@ -20,6 +20,7 @@ _IMAGE_EXIF_ITEMS = 20
 _IMAGE_EXIF_SEQUENCE_ITEMS = 8
 _IMAGE_EXIF_SEQUENCE_DEPTH = 2
 _IMAGE_EXIF_VALUE_CHARS = 200
+_IMAGE_TEXT_ITEMS = 20
 _IMAGE_METADATA_CHARS = 4_000
 
 
@@ -579,9 +580,24 @@ def _extract_image_metadata(content: bytes) -> str:
         if exif:
             for tag_id, value in itertools.islice(exif.items(), _IMAGE_EXIF_ITEMS):
                 parts.append(f"exif:{tag_id}={_render_image_exif_value(value)}")
+        parts.extend(_render_image_png_text(image))
         return "; ".join(str(p) for p in parts)[:_IMAGE_METADATA_CHARS]
     except Exception:
         return ""
+
+
+def _render_image_png_text(image: Any) -> list[str]:
+    """Render bounded textual PNG fields, excluding binary image metadata."""
+    if image.format != "PNG":
+        return []
+    rendered = []
+    for key, value in image.info.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        rendered.append(f"png:{key}={_render_image_exif_value(value)}")
+        if len(rendered) >= _IMAGE_TEXT_ITEMS:
+            break
+    return rendered
 
 
 def _render_image_exif_value(value: Any, depth: int = 0) -> str:
