@@ -113,6 +113,36 @@ def test_failed_video_inputs_do_not_return_success(monkeypatch) -> None:
     assert ("output", _MANIFEST_KEY) not in s3.objects
 
 
+def test_video_step_missing_ffmpeg_fails_instead_of_returning_mock_frames(
+    monkeypatch,
+) -> None:
+    ffmpeg_path = "missing-ffmpeg-for-test"
+    monkeypatch.delenv("UMRS_VIDEO_MOCK", raising=False)
+
+    def missing_ffmpeg(*_args, **_kwargs):
+        raise FileNotFoundError(ffmpeg_path)
+
+    monkeypatch.setattr(
+        "umrs.pipeline_sdk.templates.video_step.subprocess.run",
+        missing_ffmpeg,
+    )
+    s3 = _InMemoryS3(b"video bytes")
+    ctx = StepContext(
+        s3=s3,
+        input_bucket="input",
+        input_keys=[_SOURCE_KEY],
+        output_bucket="output",
+    )
+    step = VideoStep()
+    step.setup({"ffmpeg_path": ffmpeg_path})
+
+    with pytest.raises(RuntimeError) as extraction_error:
+        step.run(ctx)
+
+    assert ffmpeg_path in str(extraction_error.value)
+    assert not any(bucket == "output" for bucket, _key in s3.objects)
+
+
 def test_multiple_inputs_preserve_frames_manifests_and_source_digests(
     monkeypatch,
 ) -> None:
