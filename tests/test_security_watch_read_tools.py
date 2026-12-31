@@ -429,6 +429,19 @@ def test_unconfigured_loki_returns_unavailable_without_transport_or_evidence_rea
     assert "loki_unavailable" in tools.limitations
 
 
+def test_loki_connection_failure_is_unavailable() -> None:
+    def loki(**_kwargs: Any) -> list[str]:
+        raise ConnectionError("private-response-or-transport-detail")
+
+    conn = _Connection(audit=[_audit_row(details={"job_id": "job-1"})])
+    tools = _tools("audit_events", conn, None, loki_logs=loki)
+
+    result = tools.dispatch("loki_logs", {"job_id": "job-1"})
+
+    assert result == {"status": "unavailable", "reason": "loki_unavailable"}
+    assert "private-response-or-transport-detail" not in json.dumps(result)
+
+
 def test_loki_rejects_query_injection_and_uses_fixed_bounds_and_projection() -> None:
     conn = _Connection(audit=[_audit_row(details={"job_id": "job-1"})])
     calls: list[dict[str, Any]] = []
