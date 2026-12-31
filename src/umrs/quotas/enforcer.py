@@ -168,21 +168,31 @@ _SUBJECT_COLUMNS = {"user": "user_id", "project": "project_id"}
 
 
 def sum_tokens(
-    pool: Any, *, venue: str, scope: str, subject: str, since: datetime
+    pool: Any,
+    *,
+    venue: str,
+    scope: str,
+    subject: str,
+    since: datetime,
+    until: datetime | None = None,
 ) -> int:
     """``infer_proxy`` tokens of one user or project at ``venue`` since ``since``."""
     if pool is None:
         raise RuntimeError("usage ledger unavailable: no database pool")
     column = _SUBJECT_COLUMNS[scope]
+    sql = (
+        "SELECT COALESCE(SUM(total_tokens), 0) FROM llm_usage_log"
+        f" WHERE origin = 'infer_proxy' AND venue = %s AND {column} = %s"
+        " AND event_time >= %s"
+    )
+    params: tuple[Any, ...] = (venue, subject, since)
+    if until is not None:
+        sql += " AND event_time < %s"
+        params += (until,)
     conn = pool.getconn()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT COALESCE(SUM(total_tokens), 0) FROM llm_usage_log"
-                f" WHERE origin = 'infer_proxy' AND venue = %s AND {column} = %s"
-                " AND event_time >= %s",
-                (venue, subject, since),
-            )
+            cur.execute(sql, params)
             row = cur.fetchone()
         conn.commit()
     finally:
@@ -234,6 +244,7 @@ def sum_cost(
     scope: str = "user",
     subject: str,
     since: datetime,
+    until: datetime | None = None,
 ) -> float:
     """Estimate one user's or project's venue/day cost from usage rows.
 
@@ -242,20 +253,25 @@ def sum_cost(
     rates and token totals likewise fail closed.
     """
     column = _SUBJECT_COLUMNS[scope]
+    sql = (
+        "SELECT model, COALESCE(SUM(prompt_tokens), 0),"
+        " COALESCE(SUM(completion_tokens), 0),"
+        " COALESCE(SUM(cached_read_tokens), 0),"
+        " COALESCE(SUM(cached_write_tokens), 0),"
+        " COALESCE(SUM(reasoning_tokens), 0),"
+        " COALESCE(SUM(audio_tokens), 0) FROM llm_usage_log"
+        f" WHERE origin = 'infer_proxy' AND venue = %s AND {column} = %s"
+        " AND event_time >= %s"
+    )
+    params: tuple[Any, ...] = (venue, subject, since)
+    if until is not None:
+        sql += " AND event_time < %s"
+        params += (until,)
+    sql += " GROUP BY model"
     conn = pool.getconn()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT model, COALESCE(SUM(prompt_tokens), 0),"
-                " COALESCE(SUM(completion_tokens), 0),"
-                " COALESCE(SUM(cached_read_tokens), 0),"
-                " COALESCE(SUM(cached_write_tokens), 0),"
-                " COALESCE(SUM(reasoning_tokens), 0),"
-                " COALESCE(SUM(audio_tokens), 0) FROM llm_usage_log"
-                f" WHERE origin = 'infer_proxy' AND venue = %s AND {column} = %s"
-                " AND event_time >= %s GROUP BY model",
-                (venue, subject, since),
-            )
+            cur.execute(sql, params)
             rows = list(cur.fetchall())
         conn.commit()
     finally:
@@ -338,9 +354,14 @@ class QuotaEnforcer:
         return None
 
     def tokens_today(self, *, venue: str, scope: str, subject: str) -> int:
-        start, _end = day_window(self._clock(), self._zone)
+        start, end = day_window(self._clock(), self._zone)
         return sum_tokens(
-            self._pool, venue=venue, scope=scope, subject=subject, since=start
+            self._pool,
+            venue=venue,
+            scope=scope,
+            subject=subject,
+            since=start,
+            until=end,
         )
 
     def _cost_denial(
@@ -359,6 +380,7 @@ class QuotaEnforcer:
                 scope=scope,
                 subject=subject,
                 since=start,
+                until=end,
             )
         except Exception as exc:  # noqa: BLE001 — usage or pricing: fail closed
             logger.warning("quota cost check failed for %s: %s", subject, exc)

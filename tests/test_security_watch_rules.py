@@ -252,7 +252,16 @@ def test_query_binds_every_rule_value(tmp_path: Path) -> None:
     sql, params = build_query(rule, now=10_000.0)
     for value in ("job_id", "include_raw", "export.requested", "true"):
         assert value not in sql
-    assert params == ["job_id", ["export.requested"], 10_000.0 - 900, "include_raw", "true", 1]
+    assert "ts < %s" in sql
+    assert params == [
+        "job_id",
+        ["export.requested"],
+        10_000.0 - 900,
+        10_000.0,
+        "include_raw",
+        "true",
+        1,
+    ]
 
 
 def test_audit_auth_weighting_does_not_change_gateway_row_counting() -> None:
@@ -260,6 +269,7 @@ def test_audit_auth_weighting_does_not_change_gateway_row_counting() -> None:
     edge_rule = load_rule_pack().get("edge-auth-failure-burst-client")
     assert audit_rule is not None and edge_rule is not None
     audit_sql, audit_params = build_query(audit_rule, now=10_000.0)
+    assert "ts < %s" in audit_sql
     weighted = "SUM(COALESCE((details->>'count')::int, 1))"
     assert (
         f"{weighted} AS n" in audit_sql,
@@ -268,6 +278,7 @@ def test_audit_auth_weighting_does_not_change_gateway_row_counting() -> None:
     ) == (True, True, 20)
 
     edge_sql, edge_params = build_query(edge_rule, now=10_000.0)
+    assert "timestamp < to_timestamp(%s)" in edge_sql
     assert (
         "COUNT(*) AS n" in edge_sql,
         "HAVING COUNT(*) >= %s" in edge_sql,
@@ -478,6 +489,7 @@ class _RecordingConn:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.queries: list[tuple[str, Any]] = []
 
     def cursor(self) -> Any:
         conn = self
@@ -491,6 +503,8 @@ class _RecordingConn:
 
             def execute(self, sql: str, params: Any = None) -> None:
                 conn.calls.append(sql.split(" ", 2)[0] if params else sql)
+                if params is not None:
+                    conn.queries.append((sql, params))
 
             def fetchone(self) -> tuple[bool]:
                 return (False,)
@@ -511,3 +525,24 @@ def test_detection_runs_read_only_and_rolls_back() -> None:
     assert run_rule(conn, rule, now=BASE_TS) == []
     # The writer check runs in the detection's own transaction (review S-D61a).
     assert conn.calls == ["SET TRANSACTION READ ONLY", "SELECT", "SELECT", "ROLLBACK"]
+
+
+def test_query_excludes_events_after_window_end() -> None:
+    now = BASE_TS
+    for rule_id, timestamp, since_expr in (
+        ("auth-failure-burst-surface", "ts", "%s"),
+        ("edge-auth-failure-burst-client", "timestamp", "to_timestamp(%s)"),
+    ):
+        conn = _RecordingConn()
+        rule = load_rule_pack().get(rule_id)
+        assert rule is not None
+        assert run_rule(conn, rule, now=now) == []
+        sql, params = conn.queries[-1]
+        assert f"{timestamp} >= {since_expr}" in sql
+        assert f"{timestamp} < {since_expr}" in sql
+        event_index = params.index(list(rule.events))
+        assert params[event_index : event_index + 3] == [
+            list(rule.events),
+            now - rule.window_seconds,
+            now,
+        ]

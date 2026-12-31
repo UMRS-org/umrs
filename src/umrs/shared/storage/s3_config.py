@@ -25,6 +25,7 @@ class S3Config:
         self.default_ttl = int(os.getenv("UMRS_PRESIGNED_URL_TTL_SEC", "3600"))
         self.max_ttl = int(os.getenv("UMRS_PRESIGNED_URL_MAX_TTL_SEC", "86400"))
         self.use_ssl = os.getenv("S3_USE_SSL", "false").lower() == "true"
+        self.verify = self.use_ssl
         # ADR-055: which object store answers (minio | seaweedfs), where its
         # IAM management API lives (SeaweedFS only) and the STS RoleArn
         # convention. Resolved lazily so importing this module stays cheap.

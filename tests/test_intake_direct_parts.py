@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import logging
 import time
+from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -549,6 +550,36 @@ def test_a_bound_store_project_gets_no_capability(client, s3):
     resp = _capability(client, manifest_id)
     _refused(resp, 409, "files.direct_not_configured", s3)
     assert "bound.site-b.example" not in resp.text
+
+
+def test_bound_part_signing_honors_tls_verification(monkeypatch):
+    import boto3
+    from umrs.shared.storage.project_storage import ProjectS3Config, parse_s3_url
+    from umrs.shared.storage.s3_config import S3Config
+
+    signer = MagicMock()
+    client_factory = MagicMock(return_value=signer)
+    monkeypatch.setattr(boto3, "client", client_factory)
+    disabled = ProjectS3Config(
+        parse_s3_url(
+            f"https://bound-key:{BOUND_SECRET}@bound-store.example/bound-store?verify=false"
+        )
+    )
+    default = ProjectS3Config(
+        parse_s3_url(f"https://bound-key:{BOUND_SECRET}@bound-store.example/bound-store")
+    )
+    monkeypatch.setenv("S3_USE_SSL", "true")
+    monkeypatch.setenv("S3_ENDPOINT_URL", "https://site-store.example")
+    ordinary = S3Config()
+
+    for store in (disabled, default, ordinary):
+        assert direct_mod._signing_client(store, store.endpoint_url) is signer
+
+    assert [call.kwargs["verify"] for call in client_factory.call_args_list] == [
+        False,
+        True,
+        True,
+    ]
 
 
 def test_the_transfer_workers_record_gets_no_capability(client, store, s3):
