@@ -202,7 +202,7 @@ class ArtifactStore:
         sql = "SELECT * FROM artifacts"
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
-        sql += " ORDER BY created_at DESC"
+        sql += " ORDER BY created_at DESC, id DESC"
         sql += " LIMIT %s OFFSET %s"
         params.extend([query.limit, query.offset])
 
