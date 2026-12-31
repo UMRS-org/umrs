@@ -18,6 +18,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -385,6 +386,37 @@ def test_a_bound_store_project_gets_no_capability_and_relays(client, s3) -> None
     relay = client.head("/umrs/files/download/data/x.bin", headers=_headers("carol", "proj-bound"))
     assert relay.status_code == 200, relay.text
     assert s3.calls == [("head", "bound-store", "proj-bound/data/x.bin")]
+
+
+def test_bound_download_signing_honors_tls_verification(monkeypatch) -> None:
+    import boto3
+    from umrs.api import _direct_download as direct
+    from umrs.shared.storage.project_storage import ProjectS3Config, parse_s3_url
+    from umrs.shared.storage.s3_config import S3Config
+
+    signer = MagicMock()
+    client_factory = MagicMock(return_value=signer)
+    monkeypatch.setattr(boto3, "client", client_factory)
+    disabled = ProjectS3Config(
+        parse_s3_url(
+            f"https://bound-key:{BOUND_SECRET}@bound-store.example/bound-store?verify=false"
+        )
+    )
+    default = ProjectS3Config(
+        parse_s3_url(f"https://bound-key:{BOUND_SECRET}@bound-store.example/bound-store")
+    )
+    monkeypatch.setenv("S3_USE_SSL", "true")
+    monkeypatch.setenv("S3_ENDPOINT_URL", "https://site-store.example")
+    ordinary = S3Config()
+
+    for store in (disabled, default, ordinary):
+        assert direct._signing_client(store, store.endpoint_url) is signer
+
+    assert [call.kwargs["verify"] for call in client_factory.call_args_list] == [
+        False,
+        True,
+        True,
+    ]
 
 
 def test_a_site_without_the_address_answers_409_not_a_start_failure(client, site, s3) -> None:

@@ -151,6 +151,7 @@ def _signing_client(store: S3Config, endpoint: str) -> Any:
         aws_secret_access_key=store.secret_key,
         region_name=store.region,
         config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "path"}),
+        verify=getattr(store, "verify", True),
     )
 
 
