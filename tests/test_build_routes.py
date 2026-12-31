@@ -142,7 +142,11 @@ def test_no_plan_for_a_module_or_compiler_the_record_does_not_list(site):
     _refused(response, "module_not_listed")
     assert "zz-private" not in response.text
     _refused(
-        _post(client, "plan", {**REQUEST, "build": {**BUILD, "compilers": {"c": "icx"}}}),
+        _post(
+            client,
+            "plan",
+            {**REQUEST, "build": {**BUILD, "modules": [], "compilers": {"c": "icx"}}},
+        ),
         "compiler_not_listed",
     )
     cut = record()

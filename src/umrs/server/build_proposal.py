@@ -298,14 +298,26 @@ def module_refusal(modules: list[Any], record: Any) -> str | None:
     return "module_not_listed"
 
 
-def compiler_refusal(compilers: dict[str, Any], record: Any) -> str | None:
-    """``compiler_not_listed`` unless every named compiler is a tool the
-    record's login survey found (``login.tools[].name``)."""
+def _login_tool_names(record: Any) -> set[Any]:
     rows = _login(record).get("tools")
     rows = rows if isinstance(rows, list) else []
-    known = {row.get("name") for row in rows if isinstance(row, dict)}
+    return {row.get("name") for row in rows if isinstance(row, dict)}
+
+
+def compiler_refusal(
+    compilers: dict[str, Any], record: Any, modules: list[Any] | None = None
+) -> str | None:
+    """``compiler_not_listed`` when a named compiler cannot be there.
+
+    The login survey lists the tools on the bare PATH (``login.tools[].name``).
+    A build that loads no module must name compilers from that list. A build
+    that loads modules may name any compiler of the gate's closed list: a
+    module may provide it, the survey cannot see inside modules, and the job
+    stops at its first stage when the compiler is not found."""
     named = [name for name in compilers.values() if name != ""]
-    if all(isinstance(name, str) and name in known for name in named):
+    if not all(isinstance(name, str) for name in named):
+        return "compiler_not_listed"
+    if modules or set(named) <= _login_tool_names(record):
         return None
     return "compiler_not_listed"
 
@@ -327,7 +339,7 @@ def build_refusal(target: BuildTarget) -> str | None:
             surveyable=target.surveyable,
         )
         or module_refusal(modules, target.record)
-        or compiler_refusal(compilers, target.record)
+        or compiler_refusal(compilers, target.record, modules)
     )
 
 

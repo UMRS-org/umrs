@@ -42,6 +42,18 @@ def _target(tmp_path, **over: Any) -> bp.BuildTarget:
     return bp.BuildTarget(**{**fields, **over})
 
 
+def test_a_build_that_loads_modules_may_name_a_compiler_the_login_survey_did_not_see():
+    """A module may provide the compiler; the bare PATH is all the survey saw."""
+    unseen = {"c": "icx", "cxx": "", "fortran": ""}
+    answers = (
+        bp.compiler_refusal(unseen, record()),
+        bp.compiler_refusal(unseen, record(), []),
+        bp.compiler_refusal(unseen, record(), ["intel/2024"]),
+        bp.compiler_refusal({"c": 7}, record(), ["intel/2024"]),
+    )
+    assert answers == ("compiler_not_listed", "compiler_not_listed", None, "compiler_not_listed")
+
+
 # ── isolation: the rule of the amendment, in one function ────────────────────
 
 
@@ -166,7 +178,8 @@ def test_a_site_without_an_enabled_build_on_the_partition_offers_none(profile):
 def test_the_first_refusal_is_named_and_a_good_build_has_none(tmp_path):
     good = _target(tmp_path)
     no_module = _target(tmp_path, build=bp.complete_build({**BUILD, "modules": ["absent/9"]}))
-    no_tool = _target(tmp_path, build=bp.complete_build({**BUILD, "compilers": {"c": "icx"}}))
+    bare = {**BUILD, "modules": [], "compilers": {"c": "icx"}}
+    no_tool = _target(tmp_path, build=bp.complete_build(bare))
     unmeasured = _target(tmp_path, record=record(compute={}))
     answers = [bp.build_refusal(t) for t in (good, no_module, no_tool, unmeasured)]
     assert answers == [None, "module_not_listed", "compiler_not_listed", "isolation_not_measured"]
