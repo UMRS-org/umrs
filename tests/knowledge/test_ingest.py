@@ -411,6 +411,46 @@ def test_ingest_object_convenience_function(ready_meta, fake_meta_store):
     assert result["has_extracted_text"] is True
 
 
+def test_ingest_result_exposes_verified_content_sha256(
+    mock_s3_client_with_content, fake_meta_store
+):
+    checksum = "a" * 64
+    metrics = {
+        "action": "ingested",
+        "s3_key": "test/example.py",
+        "modality": "code",
+        "content_sha256": checksum,
+    }
+    ingester = KnowledgeIngester(
+        mock_s3_client_with_content,
+        "test-bucket",
+        meta_store=fake_meta_store,
+    )
+
+    with patch("umrs.knowledge.ingest.catalog_ingest_object", return_value=metrics):
+        result = ingester.ingest_object(
+            project_id="test-project",
+            owner="test-user",
+            s3_key="test/example.py",
+            object_etag="abc123",
+        )
+
+    assert result.content_sha256 == checksum
+
+    with patch("umrs.knowledge.ingest.catalog_ingest_object", return_value=metrics):
+        convenience_metrics = ingest_object(
+            mock_s3_client_with_content,
+            "test-bucket",
+            s3_key="test/example.py",
+            object_etag="abc123",
+            project_id="test-project",
+            owner="test-user",
+            meta_store=fake_meta_store,
+        )
+
+    assert convenience_metrics["content_sha256"] == checksum
+
+
 # ── Result Type Tests ────────────────────────────────────────────────────
 
 
@@ -431,7 +471,7 @@ def test_ingestion_result_defaults():
     assert result.has_extracted_text is False
     assert result.sampled_bytes == 0
     assert result.total_size == 0
-    assert result.error is None
+    assert (result.error, result.content_sha256) == (None, None)
 
 
 def test_batch_ingestion_result_defaults():

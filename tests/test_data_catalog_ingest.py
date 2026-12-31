@@ -46,7 +46,7 @@ def test_ingest_object_reads_only_configured_sample():
     assert client.objects[extracted_keys[0]] == b"abcd"
 
 
-def test_ingest_copies_verified_provenance_checksum(monkeypatch):
+def test_ingest_metrics_include_verified_content_sha256(monkeypatch):
     s3_key = "proj-1/uploads/big.txt"
     body = b"abcdefghijklmnopqrstuvwxyz"
     digest = hashlib.sha256(body).hexdigest()
@@ -73,6 +73,7 @@ def test_ingest_copies_verified_provenance_checksum(monkeypatch):
         digest,
         "raw_bytes",
     )
+    assert metrics["content_sha256"] == digest
     assert (metrics["sampled_bytes"], client.object_ranges[s3_key]) == (
         4,
         ["bytes=0-3"],
