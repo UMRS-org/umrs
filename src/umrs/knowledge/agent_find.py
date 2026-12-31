@@ -372,7 +372,15 @@ def _order_sql(
     column = _FIXED_SORTS.get(name)
     if column is None:
         term = _attribute(ctx, name, class_id)
-        column, name = f"(n.attrs -> {params.add(term.term_id)}::text)", term.term_id
+        key = params.add(term.term_id)
+        if term.datatype in ("number", "integer"):
+            column = (
+                f"CASE WHEN jsonb_typeof(n.attrs -> {key}::text) = 'number' "
+                f"THEN (n.attrs ->> {key}::text)::numeric ELSE NULL END"
+            )
+        else:
+            column = f"(n.attrs -> {key}::text)"
+        name = term.term_id
     direction = "DESC" if descending else "ASC"
     return f"{column} {direction} NULLS LAST, n.node_id", f"{'-' * descending}{name}"
 
