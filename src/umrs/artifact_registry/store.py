@@ -220,13 +220,12 @@ class ArtifactStore:
                 cur.execute(
                     """
                     UPDATE artifacts
-                    SET metadata = jsonb_set(metadata, %s, %s::jsonb),
+                    SET metadata = metadata || %s::jsonb,
                         updated_at = NOW()
                     WHERE id = %s
                     """,
                     (
-                        "$response",
-                        str(patch),
+                        Json(patch),
                         str(artifact_id),
                     ),
                 )
