@@ -121,8 +121,23 @@ def test_sort_must_be_a_fixed_column_or_an_attribute_of_the_class() -> None:
     # frameRate belongs to Video only: a Dataset cannot be sorted on it.
     assert "class" in _refused(class_name="r4:Dataset", sort="r4:frameRate")
     assert "class" in _refused(class_name="r4:Dataset", cols=("r4:frameRate",))
-    assert _plan(class_name="r4:Video", sort="-r4:frameRate").order_sql.startswith("(n.attrs -> $")
+    assert _plan(class_name="r4:Video", sort="-r4:cameraModel").order_sql.startswith("(n.attrs -> $")
     assert _plan(sort="-label").order_sql == "n.label DESC NULLS LAST, n.node_id"
+
+
+def test_numeric_attribute_sort_uses_numeric_order() -> None:
+    for attribute in ("r4:frameRate", "r4:frameCount"):
+        for descending in (False, True):
+            sort = f"{'-' if descending else ''}{attribute}"
+            plan = _plan(class_name="r4:Video", sort=sort)
+            direction = "DESC" if descending else "ASC"
+            assert plan.order_sql == (
+                "CASE WHEN jsonb_typeof(n.attrs -> $7::text) = 'number' "
+                "THEN (n.attrs ->> $7::text)::numeric ELSE NULL END "
+                f"{direction} NULLS LAST, n.node_id"
+            )
+            assert plan.params[-2:] == (["r4:Video"], attribute)
+            assert attribute not in plan.order_sql
 
 
 @pytest.mark.parametrize(
@@ -1015,6 +1030,26 @@ def test_find_filters_sorts_and_relates_pg(seeded: Seeded, monkeypatch: Any) -> 
     client = seeded.client(monkeypatch)
     got = [seeded.ids(seeded.find(client, **_named(seeded, body))) for body, _ in _FIND_CASES]
     assert got == [expected for _, expected in _FIND_CASES]
+
+
+@needs_pg
+def test_numeric_attribute_sort_orders_values_and_cursor_pages_pg(
+    seeded: Seeded, monkeypatch: Any
+) -> None:
+    seeded.insert(
+        [
+            seeded.node("n2", "r4:Video", attrs={"r4:frameRate": 2}),
+            seeded.node("n10", "r4:Video", attrs={"r4:frameRate": 10}),
+        ],
+        [],
+    )
+    client = seeded.client(monkeypatch)
+    body = {"class": "r4:Asset", "sort": "r4:frameRate", "limit": 1}
+    # d1 has no frameRate and i1 has legacy text: both sort last without a cast error.
+    ascending = _walk_pages(seeded, client, body)
+    descending = _walk_pages(seeded, client, {**body, "sort": "-r4:frameRate"})
+    assert ascending["ids"] == ["n2", "n10", "v1", "v2", "d1", "i1"]
+    assert descending["ids"] == ["v2", "v1", "n10", "n2", "d1", "i1"]
 
 
 async def _seed_near_regions(conn: Any, seed: Seeded) -> None:

@@ -27,6 +27,13 @@ _VALID_TRANSPORTS = frozenset({"stdio", "http"})
 # "low" ships on real manifests (rikyu-docs): the registry's own vocabulary.
 _VALID_RISK = frozenset({"low", "standard", "privileged"})
 
+# Bounds for strings that are interpreted by the launcher. They apply after
+# the same whitespace normalization used by the existing manifest contract.
+MAX_STRING_LIST_ENTRIES = 256
+MAX_STRING_BYTES = 4096
+MAX_NAME_BYTES = 256
+MAX_VERSION_BYTES = 256
+
 
 class ManifestError(ValueError):
     """Named refusal: the manifest is malformed (never approximated)."""
@@ -46,9 +53,11 @@ def validate_manifest(data: Any) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ManifestError("manifest must be a JSON object")
     name = str(data.get("name") or "").strip()
+    _check_utf8_bytes(name, "manifest name", MAX_NAME_BYTES)
     if not name:
         raise ManifestError("manifest requires a non-empty name")
     version = str(data.get("version") or "").strip()
+    _check_utf8_bytes(version, "manifest version", MAX_VERSION_BYTES)
     if not version:
         raise ManifestError(f"manifest {name!r} requires a version")
     tools_label = f"manifest {name!r} tools"
@@ -131,6 +140,7 @@ def _choice(value: Any, default: str, valid: Any, name: str, field: str) -> str:
     if not isinstance(value, str):
         raise ManifestError(f"manifest {name!r} {field} must be a string")
     chosen = value.strip()
+    _check_utf8_bytes(chosen, f"manifest {name!r} {field}", MAX_STRING_BYTES)
     if chosen not in valid:
         raise ManifestError(
             f"manifest {name!r} {field} {chosen!r} invalid (one of {sorted(valid)})"
@@ -167,8 +177,20 @@ def _reject_duplicates(entries: list[str], label: str) -> None:
 def _string_list(raw: Any, label: str) -> list[str]:
     if raw is None:
         return []
-    if not isinstance(raw, list) or not all(
-        isinstance(x, str) and x.strip() for x in raw
-    ):
+    if not isinstance(raw, list):
         raise ManifestError(f"{label} must be a list of non-empty strings")
-    return [str(x).strip() for x in raw]
+    if len(raw) > MAX_STRING_LIST_ENTRIES:
+        raise ManifestError(
+            f"{label} has {len(raw)} entries; maximum is {MAX_STRING_LIST_ENTRIES}"
+        )
+    if not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ManifestError(f"{label} must be a list of non-empty strings")
+    entries = [str(x).strip() for x in raw]
+    for entry in entries:
+        _check_utf8_bytes(entry, label, MAX_STRING_BYTES)
+    return entries
+
+
+def _check_utf8_bytes(value: str, label: str, limit: int) -> None:
+    if len(value.encode("utf-8")) > limit:
+        raise ManifestError(f"{label} exceeds {limit} UTF-8 bytes")

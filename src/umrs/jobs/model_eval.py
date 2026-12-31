@@ -74,12 +74,17 @@ class EvalTaskContext:
     progress: dict[str, Any] = field(default_factory=dict)
 
 
-def _normalize_metric(name: Any, default: str) -> str:
+def _normalize_metric(name: Any, default: str, expected: str | None = None) -> str:
     candidate = str(name or "").strip().lower() or default
     if candidate not in _VALID_METRICS:
         raise ValueError(
             f"unknown metric {candidate!r}; valid: {', '.join(_VALID_METRICS)}"
         )
+    if candidate == "regex" and expected is not None:
+        try:
+            re.compile(expected.strip())
+        except re.error as exc:
+            raise ValueError(f"invalid regex pattern {expected!r}: {exc}") from exc
     return candidate
 
 
@@ -143,7 +148,9 @@ def _validate_input(
     return bench_file, _validate_inline_bench(bench)
 
 
-def _load_bench_file(bench_file: str, client: Any) -> list[dict[str, str]]:
+def _load_bench_file(
+    bench_file: str, client: Any, metric_default: str = "exact_trim"
+) -> list[dict[str, str]]:
     """Read complete model-eval rows instead of BatchInfer's prompt-only rows."""
     if not bench_file.startswith("s3://"):
         raise ValueError("bench_file must be an s3:// URI")
@@ -165,7 +172,9 @@ def _load_bench_file(bench_file: str, client: Any) -> list[dict[str, str]]:
             parsed = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"bench file row not json: {exc}") from exc
-        rows.append(_validate_bench_row(parsed))
+        row = _validate_bench_row(parsed)
+        _normalize_metric(row["metric"], metric_default, row["expected"])
+        rows.append(row)
     if not rows:
         raise ValueError("bench_file contains no usable rows")
     return rows
@@ -178,7 +187,12 @@ def _load_bench_inline(ctx: EvalTaskContext) -> list[dict[str, str]]:
     bucket, _sep, _key = ctx.bench_file.removeprefix("s3://").partition("/")
     default = get_s3_config()
     store = resolve_bucket_store(bucket, ctx.project_id or None, default=default)
-    return _load_bench_file(ctx.bench_file, store.get_client())
+    return _load_bench_file(ctx.bench_file, store.get_client(), ctx.metric_default)
+
+
+def _validate_regex_metrics(bench: list[dict[str, str]], metric_default: str) -> None:
+    for row in bench:
+        _normalize_metric(row["metric"], metric_default, row["expected"])
 
 
 def _resolve_ready_endpoint(project_id: str, target_model: str) -> Any:
@@ -210,6 +224,7 @@ def _build_context(job: Job, attempt: JobAttempt) -> EvalTaskContext:
     project_id = job.project_id or spec.get("project_id") or ""
     bench_file, bench = _validate_input(spec)
     metric_default = _normalize_metric(spec.get("metric_default") or "", "exact_trim")
+    _validate_regex_metrics(bench, metric_default)
     endpoint = _resolve_ready_endpoint(project_id, target_model)
     return EvalTaskContext(
         job_id=job.job_id,
@@ -387,10 +402,9 @@ class ModelEvalBackend:
     async def _upload_final_results(
         self, ctx: EvalTaskContext, rows: list[dict[str, Any]]
     ) -> str:
-        """Preserve a cancellation that arrives while the final upload is running."""
-        cancelled_before_upload = ctx.attempt_id in self._cancelled
+        """Preserve a cancellation that arrives before or during the final upload."""
         s3_key = await _upload_eval_results(ctx, rows)
-        if not cancelled_before_upload and ctx.attempt_id in self._cancelled:
+        if ctx.attempt_id in self._cancelled:
             raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
         return s3_key
 

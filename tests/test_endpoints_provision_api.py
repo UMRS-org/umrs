@@ -1,6 +1,7 @@
 """Route-level tests for UMRS endpoint provisioning path resolution."""
 
-from fastapi import FastAPI
+import pytest
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from umrs.api import endpoints as endpoints_api
 from umrs.api.endpoints import router
@@ -38,6 +39,10 @@ class _ReadyPoller:
 
 def _new_registry():
     return EndpointRegistry()
+
+
+def _raise_user_store_io_error(self, identity):
+    raise OSError("account store read failed")
 
 
 def test_provision_endpoint_resolves_model_path_from_catalog(monkeypatch):
@@ -623,3 +628,54 @@ def test_provision_endpoint_refuses_egress_without_declared_proxy_image(monkeypa
     assert "refusing per ADR-040 D4" in detail
     assert "egress_domains=api.example.com" in detail
     assert service.requests == []  # refused before any provisioning work
+
+
+def test_user_store_io_failure_is_not_provisioning_permission(monkeypatch):
+    monkeypatch.setattr(
+        "umrs.admin.user_store.UserStore.resolve_user",
+        _raise_user_store_io_error,
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        endpoints_api._check_requesting_user_gate("alice")
+
+    assert caught.value.status_code == 503
+    assert caught.value.headers["x-platform-error-code"] == "endpoints.unavailable"
+
+
+def test_provision_endpoint_user_store_io_failure_does_not_orchestrate(monkeypatch):
+    service = _StubOrchestrationService()
+    monkeypatch.setattr(
+        "umrs.admin.user_store.UserStore.resolve_user",
+        _raise_user_store_io_error,
+    )
+    monkeypatch.setattr(
+        endpoints_api,
+        "_resolve_registered_model_entry",
+        lambda _model_name: {
+            "storage_ref": "/shared/models/qwen3-8b",
+            "huggingface_id": "Qwen/Qwen3-8B",
+            "model_type": "llm",
+        },
+    )
+    monkeypatch.setattr(
+        "umrs.orchestrator.service.get_orchestration_service",
+        lambda: service,
+    )
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_registry] = _new_registry
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/umrs/endpoints/provision",
+            json={"project_id": "project-a", "model": "qwen3-8b"},
+            headers={"X-User-ID": "alice"},
+        )
+
+    app.dependency_overrides.clear()
+
+    assert response.status_code == 503
+    assert response.headers["x-platform-error-code"] == "endpoints.unavailable"
+    assert service.requests == []

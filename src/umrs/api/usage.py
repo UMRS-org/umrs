@@ -467,7 +467,7 @@ def _query_records(
                is_streaming, duration_ms, status_code
         FROM llm_usage_log
         {where_clause}
-        ORDER BY event_time DESC
+        ORDER BY event_time DESC, id DESC
         LIMIT %s OFFSET %s
     """
 

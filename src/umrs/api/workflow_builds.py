@@ -445,17 +445,25 @@ def _existing_job(store: Any, project: str, plan_id: str, principal: str) -> str
     return str(job.job_id)
 
 
-def _commit(body: BuildCommitRequest, target: bp.BuildTarget) -> dict[str, Any]:
-    from ..workflow_plans import plan_id_for
-
+def _job_store() -> Any:
+    """The durable job store a build commit needs."""
     wf = _wf()
-    signed = _signed_build(body, target)
     store = wf.get_optional_job_store()
     if store is None:
         wf._plan_refusal(
             "commit_unavailable", 503, "a build commit needs the durable job store"
         )
-    plan_id = plan_id_for(body.digest)
+    return store
+
+
+def _start_build(
+    digest: str, signed: bp.SignedBuild, target: bp.BuildTarget, store: Any
+) -> dict[str, Any]:
+    """Queue the checked build of the plan *digest*, or answer the job the
+    plan already started. A sweep's commit starts each member here too."""
+    from ..workflow_plans import plan_id_for
+
+    plan_id = plan_id_for(digest)
     job_id = _existing_job(store, target.project, plan_id, target.principal)
     existing = job_id is not None
     if job_id is None:
@@ -476,6 +484,11 @@ def _commit(body: BuildCommitRequest, target: bp.BuildTarget) -> dict[str, Any]:
         "run_id": signed.body["run_id"],
         "existing_build": existing,
     }
+
+
+def _commit(body: BuildCommitRequest, target: bp.BuildTarget) -> dict[str, Any]:
+    signed = _signed_build(body, target)
+    return _start_build(body.digest, signed, target, _job_store())
 
 
 # ── routes ───────────────────────────────────────────────────────────────────

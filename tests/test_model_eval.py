@@ -154,6 +154,47 @@ class TestBuildContext:
             )
 
 
+@pytest.mark.parametrize("lane", ["default", "inline", "file"])
+def test_rejects_invalid_regex_metric_before_model_calls(lane):
+    row = {"prompt": "question", "expected": "("}
+    run_one_row = AsyncMock(return_value={"ok": True, "output": "anything", "usage": {}})
+    upload = AsyncMock(return_value="jobs/job-e1/attempt_1/eval_results.jsonl")
+
+    if lane == "file":
+        row["metric"] = "regex"
+        ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+        config = MagicMock(bucket="test-results")
+        client = config.get_client.return_value
+        body = MagicMock()
+        body.read.return_value = (json.dumps(row) + "\n").encode("utf-8")
+        client.get_object.return_value = {"Body": body}
+        with (
+            patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+            patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+            patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+            pytest.raises(ValueError, match="invalid regex pattern"),
+        ):
+            asyncio.run(ModelEvalBackend()._drive_rows(ctx))
+    else:
+        if lane == "default":
+            spec = {"target_model": "m", "bench": [row], "metric_default": "regex"}
+        else:
+            row["metric"] = "regex"
+            spec = {"target_model": "m", "bench": [row]}
+        registry = MagicMock()
+        registry.list_all.return_value = [_endpoint(model="m")]
+        with (
+            patch("umrs.jobs.model_eval.get_registry", return_value=registry),
+            patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+            patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+            pytest.raises(ValueError, match="invalid regex pattern"),
+        ):
+            _build_context(_job(spec), _attempt())
+
+    run_one_row.assert_not_awaited()
+    upload.assert_not_awaited()
+
+
 def _ctx(**kw) -> __import__("umrs.jobs.model_eval", fromlist=["EvalTaskContext"]).EvalTaskContext:
     from umrs.jobs.model_eval import EvalTaskContext
 
@@ -268,7 +309,7 @@ def test_cancelled_eval_releases_only_its_own_cancellation_marker():
     assert len(upload.await_args.args[1]) == 1
 
 
-def test_successful_eval_releases_only_its_own_cancellation_marker():
+def test_cancel_marker_during_final_upload_is_not_overwritten():
     backend = ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())
     ctx = _ctx()
     ctx.bench = [{"prompt": "capital", "expected": "Paris"}]
@@ -281,19 +322,35 @@ def test_successful_eval_releases_only_its_own_cancellation_marker():
 
     result_key = "jobs/job-e1/attempt_1/eval_results.jsonl"
     upload = AsyncMock(return_value=result_key)
+    upload_partial = AsyncMock(return_value=result_key)
     with (
         patch("umrs.jobs.model_eval._run_one_row", new=complete_row),
         patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+        patch("umrs.jobs.model_eval._upload_partial_eval_results", new=upload_partial),
     ):
+        assert ctx.attempt_id not in backend._handles
         asyncio.run(backend._execute(ctx))
 
     assert ctx.attempt_id not in backend._cancelled
     assert other_attempt_id in backend._cancelled
-    assert ctx.progress["status"] == "completed"
-    assert ctx.progress["rows_done"] == 1
-    assert ctx.progress["pass_count"] == 1
-    assert ctx.progress["s3_key"] == result_key
-    upload.assert_awaited_once()
+    partial_rows = upload_partial.await_args.args[1]
+    payload = "\n".join(json.dumps(row, ensure_ascii=False) for row in partial_rows) + "\n"
+    payload_bytes = payload.encode("utf-8")
+    assert ctx.progress == {
+        "rows_total": 1,
+        "rows_done": 1,
+        "rows_ok": 1,
+        "rows_failed": 0,
+        "pass_count": 1,
+        "fail_count": 0,
+        "s3_key": result_key,
+        "size_bytes": len(payload_bytes),
+        "content_hash": hashlib.sha256(payload_bytes).hexdigest(),
+        "status": "cancelled",
+        "cancel_reason": f"attempt {ctx.attempt_id} cancelled",
+    }
+    assert upload.await_count == 1
+    assert upload_partial.await_count == 1
 
 
 def test_failed_eval_releases_only_its_own_cancellation_marker():

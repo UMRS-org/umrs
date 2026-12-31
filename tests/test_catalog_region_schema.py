@@ -106,9 +106,9 @@ def test_rejects_non_finite_or_inverted_anchors() -> None:
         ({"bbox": [float("nan"), 0.0, 1.0, 1.0]}, "bbox"),
         ({"bbox": [0.0, float("inf"), 1.0, 1.0]}, "bbox"),
         ({"bbox": [0.0, 0.0, float("-inf"), 1.0]}, "bbox"),
-        ({"polygon": [[float("nan"), 0.0]]}, "polygon"),
-        ({"polygon": [[0.0, float("inf")]]}, "polygon"),
-        ({"polygon": [[0.0, float("-inf")]]}, "polygon"),
+        ({"polygon": [[float("nan"), 0.0], [1.0, 1.0], [2.0, 2.0]]}, "polygon"),
+        ({"polygon": [[0.0, float("inf")], [1.0, 1.0], [2.0, 2.0]]}, "polygon"),
+        ({"polygon": [[0.0, float("-inf")], [1.0, 1.0], [2.0, 2.0]]}, "polygon"),
         *(({"confidence": value}, "confidence") for value in non_finite),
         ({"time_start_s": 5.0, "time_end_s": 1.0}, "time_start_s"),
         ({"bbox": [2.0, 3.0, 1.0, 4.0]}, "bbox"),
@@ -117,6 +117,46 @@ def test_rejects_non_finite_or_inverted_anchors() -> None:
 
     for anchor, field_name in invalid_anchors:
         with pytest.raises(ValueError, match=field_name):
+            CatalogRegion.from_dict(payload | anchor)
+
+
+def test_region_rejects_malformed_polygon_shapes() -> None:
+    payload = {
+        "region_id": "region-0001",
+        "node_id": "node-media",
+        "content_sha256": "a" * 64,
+        "region_kind": "media",
+        "region_index": 2,
+    }
+    invalid_anchors = [
+        {"polygon": []},
+        {"polygon": [[0.0, 0.0], [1.0, 1.0]]},
+        {"polygon": [[0.0], [1.0, 1.0], [2.0, 2.0]]},
+        {"polygon": [[0.0, 0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]},
+        {"polygon": [[0.0, 0.0], [1.0, "1.0"], [2.0, 2.0]]},
+    ]
+
+    for anchor in invalid_anchors:
+        with pytest.raises(ValueError, match="polygon"):
+            CatalogRegion.from_dict(payload | anchor)
+
+
+def test_region_rejects_malformed_bbox_shapes() -> None:
+    payload = {
+        "region_id": "region-0001",
+        "node_id": "node-media",
+        "content_sha256": "a" * 64,
+        "region_kind": "media",
+        "region_index": 2,
+    }
+    invalid_anchors = [
+        {"bbox": [0.0, 1.0, 2.0]},
+        {"bbox": [0.0, 1.0, 2.0, 3.0, 4.0]},
+        {"bbox": [0.0, "1.0", 2.0, 3.0]},
+    ]
+
+    for anchor in invalid_anchors:
+        with pytest.raises(ValueError, match="bbox"):
             CatalogRegion.from_dict(payload | anchor)
 
 

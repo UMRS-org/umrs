@@ -3,6 +3,8 @@
 import hashlib
 import io
 import json
+import os
+import signal
 import subprocess
 import sys
 from dataclasses import replace
@@ -942,9 +944,83 @@ def _assert_offline_process_call(processes, expected_argv):
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": False,
+        "start_new_session": True,
     }
     assert process.timeout == 7.5
     assert not process.killed
+
+
+def test_offline_timeout_kills_converter_process_group(tmp_path, monkeypatch):
+    class TimeoutProcess(_FakeOfflineProcess):
+        def __init__(self):
+            super().__init__()
+            self.pid = 4242
+            self.wait_calls = []
+            self.reaped = False
+
+        def wait(self, *, timeout=None):
+            self.wait_calls.append(timeout)
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("model-converter", timeout)
+            self.reaped = True
+            return -signal.SIGKILL
+
+    process = TimeoutProcess()
+    killed_groups = []
+
+    def fake_popen(argv, **kwargs):
+        process.argv = argv
+        process.kwargs = kwargs
+        return process
+
+    monkeypatch.setattr(conversion_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        os,
+        "killpg",
+        lambda pid, sig: killed_groups.append((pid, sig)),
+    )
+    execute = _offline_executor(_config(), tmp_path / "source", tmp_path / "output")
+
+    error = _assert_offline_execution_error(execute, "timeout", timeout_seconds=7.5)
+
+    assert "exceeded 7.5 seconds" in str(error)
+    assert killed_groups == [(process.pid, signal.SIGKILL)]
+    assert process.kwargs["start_new_session"] is True
+    assert process.wait_calls == [7.5, None]
+    assert process.reaped
+    assert not process.killed
+
+
+def test_offline_timeout_without_process_groups_uses_direct_kill(tmp_path, monkeypatch):
+    class TimeoutProcess(_FakeOfflineProcess):
+        def __init__(self):
+            super().__init__()
+            self.pid = 4242
+            self.reaped = False
+
+        def wait(self, *, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("model-converter", timeout)
+            self.reaped = True
+            return self.returncode
+
+    process = TimeoutProcess()
+
+    def fake_popen(_argv, **_kwargs):
+        return process
+
+    def unsupported_killpg(_pid, _sig):
+        raise NotImplementedError
+
+    monkeypatch.setattr(conversion_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(os, "killpg", unsupported_killpg)
+    execute = _offline_executor(_config(), tmp_path / "source", tmp_path / "output")
+
+    error = _assert_offline_execution_error(execute, "timeout", timeout_seconds=7.5)
+
+    assert isinstance(error.__cause__, subprocess.TimeoutExpired)
+    assert process.killed
+    assert process.reaped
 
 
 def test_offline_conversion_backend_writes_verified_manifest(tmp_path, monkeypatch):

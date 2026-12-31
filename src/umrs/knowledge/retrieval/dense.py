@@ -32,6 +32,8 @@ from umrs.knowledge.embedding_spaces import (
     CODE_MODALITY,
     EmbeddingSpace,
     EmbeddingSpaceError,
+    space_filter_sql,
+    vector_cast_sql,
 )
 from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.text_embedder import embedding_space
@@ -393,17 +395,18 @@ def cosines_for(
     over the query variants, in the same space as the dense lane."""
     if not node_ids or not vectors:
         return {}
-    nearest = ", ".join(["e.embedding <=> %s::vector"] * len(vectors))
+    space = ann.query_space(pool, model)
+    query_vector = vector_cast_sql(space, "%s::vector")
+    stored_vector = vector_cast_sql(space, "e.embedding")
+    nearest = ", ".join([f"{stored_vector} <=> {query_vector}"] * len(vectors))
     sql = (
         f"SELECT e.node_id, LEAST({nearest}) FROM knowledge_node_embeddings e "
-        "WHERE e.node_id = ANY(%s) AND (e.model_name = %s OR e.model_name LIKE %s)"
+        f"WHERE e.node_id = ANY(%s) AND {space_filter_sql(space)}"
         " AND e.modality = %s"
     )
     params = [
         *(vector_literal(v) for v in vectors),
         list(node_ids),
-        model,
-        same_space_pattern(model),
         modality,
     ]
     return {

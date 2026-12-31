@@ -381,6 +381,32 @@ def test_an_address_other_than_loopback_is_not_recorded(site, tmp_path) -> None:
     assert runtime.mcp_state("job-1", "att-1") == McpInstanceState("running")
 
 
+@pytest.mark.parametrize(
+    "container",
+    [
+        [],
+        {"Config": []},
+        {
+            "Config": {"Labels": {"umrs.mcp.attempt": "att-1"}},
+            "State": {"Running": True, "ExitCode": 0},
+            "NetworkSettings": [],
+        },
+    ],
+    ids=["container", "config", "network-settings"],
+)
+def test_malformed_container_inspection_is_unknown(site, tmp_path, container) -> None:
+    podman = FakePodman()
+    runtime = InlineMcpRuntime(podman, tmp_path)
+    runtime.launch_mcp(_config(site(_manifest())))
+    assert runtime.mcp_state("job-1", "att-1") == McpInstanceState(
+        "running", address="127.0.0.1:41231"
+    )
+
+    podman.containers["mcp-job-1"] = container
+
+    assert runtime.mcp_state("job-1", "att-1") == McpInstanceState("unknown")
+
+
 # ── the address rule ───────────────────────────────────────────────────────
 
 

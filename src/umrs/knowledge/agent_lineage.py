@@ -105,6 +105,7 @@ class LineageResult:
     missing: bool = False
     depth_limit_reached: bool = False
     truncated: bool = False
+    omitted: int = 0
 
 
 def _record_hop(
@@ -140,6 +141,7 @@ def _record_hop(
         if len(following) >= FRONTIER_MAX:
             result.truncated = True
             result.truncated |= consumed + 1 < len(rows)
+            result.omitted += len(rows) - consumed - 1
             break
     return following
 
@@ -251,7 +253,7 @@ def lineage_page(
     kept, _consumed = fit_items(items[1:], room, _short_item)
     page["tree"].extend(kept)
     page["shown"] = len(kept)
-    page["omitted"] = len(entries) - len(kept)
+    page["omitted"] = result.omitted + len(entries) - len(kept)
     page["depth"] = max((item["depth"] for item in page["tree"]), default=0)
     page["truncated"] |= bool(page["omitted"])
     while len(page["tree"]) > 1 and json_size(page) > LINEAGE_CAP_BYTES:

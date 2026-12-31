@@ -21,6 +21,7 @@ from pathlib import Path
 import httpx
 import pytest
 from space_registry_fake import REGISTRY_MARKER, registry_row
+from umrs.knowledge import embedding_spaces as es
 from umrs.knowledge import llm_chat
 from umrs.knowledge.retrieval import calibrate, dense, pipeline
 from umrs.knowledge.retrieval import hydrate as hydrate_mod
@@ -284,16 +285,17 @@ def test_modality_scopes_cosine_backfill():
     run.fill_cosines([LaneResult(name="lex", candidates=[candidate])], {})
 
     [(sql, params)] = [call for call in pool.calls if "LEAST(" in call[0]]
-    assert "LEAST(e.embedding <=> %s::vector, e.embedding <=> %s::vector)" in sql
+    assert (
+        "LEAST((e.embedding)::vector(768) <=> (%s::vector)::vector(768), "
+        "(e.embedding)::vector(768) <=> (%s::vector)::vector(768))" in sql
+    )
     assert "e.node_id = ANY(%s)" in sql
-    assert "(e.model_name = %s OR e.model_name LIKE %s)" in sql
+    assert es.space_filter_sql(es.BUNDLED_SPACE) in sql
     assert "e.modality = %s" in sql
     assert params == (
         "[1.0,0.0]",
         "[0.0,1.0]",
         ["image-only"],
-        model,
-        "%/e5-base-v2",
         "image",
     )
     assert candidate.cosine is None

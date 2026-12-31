@@ -57,18 +57,33 @@ class _FakeModelStore:
         self.certification_reads += 1
         return self.certifications.get((model_id, cert_id))
 
-    def list_certifications(self, model_id, limit=100, offset=0, active_only=False):
+    def list_certifications(
+        self,
+        model_id,
+        limit=100,
+        offset=0,
+        active_only=False,
+        launcher_fingerprint=None,
+    ):
         self.certification_list_reads += 1
-        self.certification_list_calls.append((model_id, limit, offset, active_only))
+        self.certification_list_calls.append(
+            (model_id, limit, offset, active_only, launcher_fingerprint)
+        )
         records = sorted(
             (
                 result
                 for (record_model_id, _), result in self.certifications.items()
                 if record_model_id == model_id
+                and (
+                    launcher_fingerprint is None
+                    or result.launcher_fingerprint == launcher_fingerprint
+                )
             ),
             key=lambda result: (result.certified_at, result.cert_id),
             reverse=True,
         )
+        if active_only:
+            records = [result for result in records if result.is_active]
         return records[offset : offset + limit]
 
     def invalidate_certification(self, model_id, cert_id, reason):
@@ -503,14 +518,74 @@ def test_certification_list_can_request_only_active_evidence():
             },
         )
         assert response.status_code == 200, response.text
-        assert store.certification_list_calls == [("mdl-alice", 2, 1, True)]
+        assert store.certification_list_calls == [("mdl-alice", 2, 1, True, None)]
 
         denied = client.get(
             "/umrs/models/mdl-alice/certifications",
             params={"user_id": "bob", "active_only": "true"},
         )
         assert denied.status_code == 404
-        assert store.certification_list_calls == [("mdl-alice", 2, 1, True)]
+        assert store.certification_list_calls == [("mdl-alice", 2, 1, True, None)]
+
+
+def _seed_launcher_certification_history(store):
+    now = datetime.now(timezone.utc)
+    records = (
+        ("cert-other-active", "launcher-other", 0, False),
+        ("cert-target-active-new", "launcher-target", 1, False),
+        ("cert-target-invalidated", "launcher-target", 2, True),
+        ("cert-target-active-old", "launcher-target", 3, False),
+    )
+    for cert_id, fingerprint, days_old, invalidated in records:
+        result = CertificationResult(
+            cert_id=cert_id,
+            model_id="mdl-alice",
+            model_name="alice-model",
+            launcher_fingerprint=fingerprint,
+            certified_at=(now - timedelta(days=days_old)).isoformat(),
+            smoke_test_passed=True,
+            invalidated_at=now.isoformat() if invalidated else None,
+        )
+        store.certifications[(result.model_id, result.cert_id)] = result
+
+
+def test_certification_list_filters_by_launcher_fingerprint():
+    store = _FakeModelStore()
+    _seed_launcher_certification_history(store)
+    with _client(store) as client:
+        history = client.get(
+            "/umrs/models/mdl-alice/certifications",
+            params={
+                "user_id": "alice",
+                "launcher_fingerprint": "launcher-target",
+                "limit": 1,
+                "offset": 1,
+            },
+        )
+        assert history.status_code == 200, history.text
+        assert [result["cert_id"] for result in history.json()] == [
+            "cert-target-invalidated"
+        ]
+
+        active = client.get(
+            "/umrs/models/mdl-alice/certifications",
+            params={
+                "user_id": "alice",
+                "launcher_fingerprint": "launcher-target",
+                "active_only": "true",
+                "limit": 1,
+                "offset": 1,
+            },
+        )
+        assert active.status_code == 200, active.text
+        assert [result["cert_id"] for result in active.json()] == [
+            "cert-target-active-old"
+        ]
+
+    assert store.certification_list_calls == [
+        ("mdl-alice", 1, 1, False, "launcher-target"),
+        ("mdl-alice", 1, 1, True, "launcher-target"),
+    ]
 
 
 def test_non_admin_cannot_record_and_inaccessible_model_is_not_a_certification_oracle():

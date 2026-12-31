@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -64,14 +65,29 @@ def sandbox_opted_in() -> bool:
 
 
 def _default_runner(argv: list[str], *, input_text: str, timeout: float) -> Any:
-    return subprocess.run(  # argv list, no shell
+    with subprocess.Popen(  # argv list, no shell
         argv,
-        input=input_text,
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
-        check=False,
-    )
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(input=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+        return subprocess.CompletedProcess(
+            argv,
+            process.returncode,
+            stdout=stdout,
+            stderr=stderr,
+        )
 
 
 @dataclass(frozen=True)

@@ -366,6 +366,37 @@ def test_non_finite_time_anchor_is_rejected_before_write() -> None:
     assert pool.rows == {}
 
 
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        [0.0, 1.0, 2.0],
+        [0.0, 1.0, 2.0, 3.0, 4.0],
+        [0.0, "1.0", 2.0, 3.0],
+    ],
+)
+def test_upsert_region_rejects_malformed_bbox_before_insert(bbox: list[object]) -> None:
+    pool = _RegionPool()
+    store = CatalogMetaStore(pool)
+    region = CatalogRegion(
+        region_id="region-malformed",
+        node_id="node-existing",
+        content_sha256="a" * 64,
+        region_kind="media",
+        region_index=2,
+        bbox=bbox,
+        derived_from_key=_OBJECT_KEY,
+    )
+
+    with pytest.raises(ValueError, match="bbox"):
+        store.upsert_region(region, _PROJECT)
+
+    assert not any(
+        statement.startswith("INSERT INTO catalog_regions")
+        for statement, _params in pool.statements
+    )
+    assert pool.rows == {}
+
+
 def test_list_regions_applies_time_and_bbox_overlap_filters() -> None:
     pool = _RegionPool()
     store = CatalogMetaStore(pool)
@@ -406,11 +437,11 @@ def test_list_regions_applies_time_and_bbox_overlap_filters() -> None:
             bbox=[0.2, 0.2, 0.3, 0.3],
         ),
         _region(
-            "incomplete-bbox",
+            "second-time-only",
             region_index=6,
             time_start_s=12.0,
             time_end_s=18.0,
-            bbox=[0.1, 0.2, 0.3],
+            bbox=[0.6, 0.6, 0.9, 0.9],
         ),
         _region(
             "null-anchors",
@@ -434,7 +465,7 @@ def test_list_regions_applies_time_and_bbox_overlap_filters() -> None:
     _assert_region_ids(
         store,
         regions,
-        ["both", "time-only", "incomplete-bbox"],
+        ["both", "time-only", "second-time-only"],
         time_start_s=12.0,
         time_end_s=22.0,
     )

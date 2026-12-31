@@ -91,6 +91,11 @@ class FederatedSearcher:
                 None = unbounded.
             filters: Source-specific filters forwarded to each selected source.
         """
+        if limit < 0:
+            raise ValueError("limit must be non-negative")
+        if total_max_results is not None and total_max_results < 0:
+            raise ValueError("total_max_results must be non-negative")
+
         target_sources = sources if sources is not None else list(self._sources.keys())
         all_results: list[FederatedResult] = []
 

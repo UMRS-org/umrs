@@ -311,14 +311,35 @@ def concepts(entities: Sequence[LinkedEntity]) -> list[LinkedEntity]:
     """The named concepts among linked labels: a label whose terms hold
     another linked label's terms is a variant of it ("ZSM-5 zeolite
     adsorption" of "ZSM-5 zeolite") and joins it, documents included.
+    Overlapping variants form one connected concept, documents included.
     Copies; ranked like :func:`link`."""
+    ordered = sorted(entities, key=lambda e: (len(e.key), e.key))
+    parent = list(range(len(ordered)))
+
+    def root(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for i, entity in enumerate(ordered):
+        for j in range(i):
+            if set(ordered[j].key) <= set(entity.key):
+                left, right = root(i), root(j)
+                if left != right:
+                    # Keep the first sorted label as the representative.
+                    parent[max(left, right)] = min(left, right)
+
+    components: dict[int, list[LinkedEntity]] = {}
+    for i, entity in enumerate(ordered):
+        components.setdefault(root(i), []).append(entity)
+
     found: list[LinkedEntity] = []
-    for entity in sorted(entities, key=lambda e: (len(e.key), e.key)):
-        general = next((c for c in found if set(c.key) <= set(entity.key)), None)
-        if general is None:
-            found.append(dataclasses.replace(entity, artifacts=set(entity.artifacts)))
-        else:
-            _merge(general, entity)
+    for members in components.values():
+        concept = dataclasses.replace(members[0], artifacts=set(members[0].artifacts))
+        for variant in members[1:]:
+            _merge(concept, variant)
+        found.append(concept)
     return sorted(found, key=lambda e: (-e.score, -e.matched, e.key))
 
 
