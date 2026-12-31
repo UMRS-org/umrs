@@ -424,6 +424,27 @@ def test_model_eval_receipt_contains_native_result_manifest(
     assert "rows_total" not in output
 
 
+@pytest.mark.parametrize(
+    ("metrics", "expected_size"),
+    [
+        ({"size_bytes": 42}, 42),
+        ({}, None),
+        ({"size_bytes": "42"}, None),
+    ],
+)
+def test_model_eval_receipt_includes_result_size_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    metrics: dict[str, Any],
+    expected_size: int | None,
+) -> None:
+    body = _model_eval_receipt(
+        monkeypatch,
+        {"s3_key": "jobs/job/attempt_2/eval_results.jsonl", **metrics},
+    )
+
+    assert body["result_manifest"]["outputs"][0]["size_bytes"] == expected_size
+
+
 def test_model_eval_receipt_manifest_carries_result_checksum(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

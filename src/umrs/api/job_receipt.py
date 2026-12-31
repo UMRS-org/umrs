@@ -501,6 +501,7 @@ def _model_eval_result_manifest(
         return None
     metrics = attempt.metrics or {}
     key = metrics.get("s3_key")
+    size = metrics.get("size_bytes")
     if not isinstance(key, str) or not key:
         return None
     output = rm.OutputEntry(
@@ -509,6 +510,7 @@ def _model_eval_result_manifest(
         role=rm.ROLE_FINAL,
         partial=False,
         storage=rm.STORAGE_OBJECT_STORE,
+        size_bytes=size if isinstance(size, int) else None,
         media_type="application/x-ndjson",
         checksum=_native_result_checksum(metrics),
     )
