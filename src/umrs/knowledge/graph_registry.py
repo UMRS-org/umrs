@@ -424,7 +424,7 @@ class GraphRegistryStore(_SyncPoolStore):
         with self._cursor() as cur:
             cur.execute(
                 f"SELECT {_GRAPH_COLUMNS} FROM knowledge_graphs "
-                f"WHERE {where} ORDER BY created_at LIMIT %s",
+                f"WHERE {where} ORDER BY created_at, graph_id LIMIT %s",
                 (*params, limit),
             )
             rows = cur.fetchall()

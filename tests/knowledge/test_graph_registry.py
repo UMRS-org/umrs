@@ -53,6 +53,22 @@ def _proposal_row(**overrides):
     return row
 
 
+def test_list_graphs_orders_ties_by_graph_id():
+    created_at = "2026-01-01T00:00:00Z"
+    rows = [
+        _graph_row(graph_id="g-a", created_at=created_at),
+        _graph_row(graph_id="g-b", created_at=created_at),
+    ]
+    pool = FakePool(script=[rows])
+
+    graphs = GraphRegistryStore(pool).list_graphs(limit=2)
+
+    sql, params = pool.record[0]
+    assert "ORDER BY created_at, graph_id LIMIT %s" in sql
+    assert params == (2,)
+    assert [graph.graph_id for graph in graphs] == ["g-a", "g-b"]
+
+
 class TestDefaultGraphId:
     def test_deterministic_and_project_scoped(self):
         assert default_graph_id("proj-a") == default_graph_id("proj-a")
