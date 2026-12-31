@@ -20,8 +20,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import ipaddress
+import json
 import logging
 import os
+import re
 import urllib.parse
 import uuid
 from typing import Any, NoReturn
@@ -1155,6 +1157,47 @@ class _MCPProxyError(Exception):
     """Error proxying request to MCP server."""
 
 
+_MCP_DISCOVERY_MAX_BYTES = 1024 * 1024
+_JSON_CONTENT_TYPE = re.compile(r"^application/(?:[\w.+-]+?\+)?json")
+
+
+async def _read_discovery_json(response: aiohttp.ClientResponse) -> Any:
+    """Read a bounded discovery body, preserving ``response.json`` semantics."""
+    content_type = response.headers.get("Content-Type", "").lower()
+    if not _JSON_CONTENT_TYPE.match(content_type):
+        raise aiohttp.ContentTypeError(
+            response.request_info,
+            response.history,
+            status=response.status,
+            message=(
+                f"Attempt to decode JSON with unexpected mimetype: {content_type}"
+            ),
+            headers=response.headers,
+        )
+
+    body = bytearray()
+    while len(body) <= _MCP_DISCOVERY_MAX_BYTES:
+        chunk = await response.content.read(
+            min(65_536, _MCP_DISCOVERY_MAX_BYTES + 1 - len(body))
+        )
+        if not chunk:
+            break
+        body.extend(chunk)
+    if len(body) > _MCP_DISCOVERY_MAX_BYTES:
+        response.close()
+        raise ValueError("MCP tool discovery response is too large")
+
+    stripped = bytes(body).strip()
+    if not stripped:
+        return None
+    try:
+        encoding = response.get_encoding()
+    except RuntimeError:
+        # Structured JSON suffixes default to UTF-8, just like application/json.
+        encoding = "utf-8"
+    return json.loads(stripped.decode(encoding))
+
+
 async def _discover_server_tools(
     url: str, use_allowlist: bool = False
 ) -> list[dict[str, Any]]:
@@ -1172,7 +1215,7 @@ async def _discover_server_tools(
             async with session.get(tools_url, allow_redirects=False) as response:
                 if response.status != 200:
                     return []
-                payload = await response.json()
+                payload = await _read_discovery_json(response)
     except Exception:  # noqa: BLE001 — proxy/route degradation is named in the response
         return []
 
