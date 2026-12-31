@@ -19,7 +19,8 @@ from umrs.model_registry.conversion import (
     ConversionType,
 )
 
-SOURCE_SHA256 = "a" * 64
+SOURCE_BYTES = b"source model bytes"
+SOURCE_SHA256 = hashlib.sha256(SOURCE_BYTES).hexdigest()
 OUTPUT_SHA256 = "b" * 64
 OTHER_SHA256 = "c" * 64
 
@@ -813,6 +814,8 @@ def _write_valid_offline_result(config, source_sha256, argv, files):
 
 
 def _offline_executor(config, source_path, output_dir):
+    Path(source_path).write_bytes(SOURCE_BYTES)
+
     def execute(**overrides):
         options = {
             "source_path": source_path,
@@ -825,6 +828,48 @@ def _offline_executor(config, source_path, output_dir):
         return ConversionPipeline.execute_offline(config, **options)
 
     return execute
+
+
+def test_offline_conversion_rejects_source_digest_mismatch_before_execution(tmp_path):
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    execute = _offline_executor(_config(), source, output_dir)
+    source.write_bytes(SOURCE_BYTES + b" tampered")
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    error = _assert_offline_execution_error(
+        execute, "source_verification", runner=forbidden_runner
+    )
+
+    assert "source_sha256" in str(error)
+    assert calls == []
+
+
+def test_offline_conversion_accepts_matching_source_digest(tmp_path):
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    execute = _offline_executor(_config(), source, output_dir)
+    calls = []
+    manifests = []
+
+    def fake_runner(argv, *, timeout):
+        calls.append((argv, timeout))
+        manifests.append(
+            _write_valid_offline_result(
+                _config(), SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    result = execute(runner=fake_runner)
+
+    assert result == manifests[0]
+    assert result["source_sha256"] == SOURCE_SHA256
+    assert len(calls) == 1
+    assert calls[0][1] == 12.5
 
 
 class _FakeOfflineProcess:
@@ -867,6 +912,7 @@ def _assert_offline_process_call(processes, expected_argv):
 def test_offline_conversion_backend_writes_verified_manifest(tmp_path, monkeypatch):
     config = _config()
     source = tmp_path / "source model;not-a-shell"
+    source.write_bytes(SOURCE_BYTES)
     output_dir = tmp_path / "converted model;not-a-shell"
     expected_argv = ConversionPipeline.generate_offline_command(
         config,
@@ -984,25 +1030,35 @@ def test_offline_converter_output_is_bounded(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     converter.chmod(0o755)
+    execute = _offline_executor(config, source, output_dir)
+    source_contents = f"{limit},{limit},0".encode()
+    source.write_bytes(source_contents)
+    source_sha256 = hashlib.sha256(source_contents).hexdigest()
     argv = ConversionPipeline.generate_offline_command(
         config,
         source_path=source,
         output_dir=output_dir,
-        source_sha256=SOURCE_SHA256,
+        source_sha256=source_sha256,
         converter_executable=converter,
     )
     manifest = _write_valid_offline_result(
-        config, SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+        config, source_sha256, argv, {"model.bin": b"converted weights"}
     )
-    execute = _offline_executor(config, source, output_dir)
-
-    source.write_text(f"{limit},{limit},0", encoding="utf-8")
-    assert execute(converter_executable=converter, timeout_seconds=5) == manifest
+    assert execute(
+        converter_executable=converter,
+        timeout_seconds=5,
+        source_sha256=source_sha256,
+    ) == manifest
 
     for stream_name, sizes in (("stdout", (limit + 1, 0)), ("stderr", (0, limit + 1))):
-        source.write_text(f"{sizes[0]},{sizes[1]},5", encoding="utf-8")
+        source_contents = f"{sizes[0]},{sizes[1]},5".encode()
+        source.write_bytes(source_contents)
         error = _assert_offline_execution_error(
-            execute, "execution", converter_executable=converter, timeout_seconds=2
+            execute,
+            "execution",
+            converter_executable=converter,
+            timeout_seconds=2,
+            source_sha256=hashlib.sha256(source_contents).hexdigest(),
         )
         assert f"converter {stream_name} exceeds {limit} bytes" in str(error)
 

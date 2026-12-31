@@ -1012,6 +1012,7 @@ class ConversionPipeline:
             )
         except (AttributeError, TypeError, ValueError) as exc:
             raise ConversionExecutionError("validation", str(exc)) from exc
+        cls._verify_source_digest(source_path, source_sha256)
         run = runner if runner is not None else cls._run_offline_converter
         try:
             completed = run(command, timeout=timeout_seconds)
@@ -1035,6 +1036,24 @@ class ConversionPipeline:
         return cls._read_verified_offline_manifest(
             manifest_path, output_dir, config, source_sha256
         )
+
+    @staticmethod
+    def _verify_source_digest(source_path: str | Path, expected_sha256: str) -> None:
+        """Verify the source bytes before allowing a converter to consume them."""
+        digest = hashlib.sha256()
+        try:
+            with Path(source_path).open("rb") as source_file:
+                for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        except (OSError, ValueError) as exc:
+            raise ConversionExecutionError(
+                "source_verification", f"source file is unreadable: {exc}"
+            ) from exc
+        if digest.hexdigest() != expected_sha256:
+            raise ConversionExecutionError(
+                "source_verification",
+                "source_sha256 does not match the source file contents",
+            )
 
     @classmethod
     def _read_verified_offline_manifest(
