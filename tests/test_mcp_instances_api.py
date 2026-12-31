@@ -320,6 +320,51 @@ def test_repeated_restart_uses_the_store_contract_without_a_duplicate_attempt(
     assert store.retried == []
 
 
+@pytest.mark.parametrize(
+    ("job_status", "reason", "old_attempt_is_detached"),
+    [
+        (JobStatus.RUNNING, "running", False),
+        (JobStatus.FAILED, "restart_pending", True),
+    ],
+    ids=("active", "teardown-pending"),
+)
+def test_restart_pending_returns_typed_conflict_without_requeue(
+    client,
+    store,
+    monkeypatch,
+    job_status,
+    reason,
+    old_attempt_is_detached,
+) -> None:
+    job = store.add("proj-a", user="alice")
+    attempt_id = job.active_attempt_id
+    old_attempt = store.get_attempt(attempt_id)
+    job.status = job_status
+    if old_attempt_is_detached:
+        job.active_attempt_id = None
+    active_attempt_id = job.active_attempt_id
+
+    def refuse_restart(job_id: str) -> None:
+        raise instances.InstanceRestartPending(reason)
+
+    monkeypatch.setattr(store, "restart_mcp_job", refuse_restart)
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=ALICE)
+
+    assert (code(answer), answer.json()) == (
+        (409, "mcp.restart_pending"),
+        {
+            "detail": "MCP instance restart is already pending; wait for the current "
+            "restart to finish before retrying."
+        },
+    )
+    assert all(
+        value not in answer.text for value in (reason, job.job_id, attempt_id)
+    )
+    assert (store.restarted, store.retried, store.cancelled) == ([], [], [])
+    assert (job.status, job.active_attempt_id) == (job_status, active_attempt_id)
+    assert (old_attempt.status, old_attempt.exit_reason) == (AttemptStatus.RUNNING, None)
+
+
 def test_restart_hides_unknown_foreign_site_and_non_mcp_ids(client, store) -> None:
     other_project = store.add("proj-b")
     other_site = store.add("proj-a", venue="site-b", port=None)

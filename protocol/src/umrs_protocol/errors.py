@@ -317,6 +317,8 @@ MCP_ERRORS = {
     # instance of the caller's project; without one the call is refused
     # (the registry row's URL is never used for it).
     "mcp.instance_not_running": 409,
+    # D-22: an active restart or unfinished old-attempt teardown.
+    "mcp.restart_pending": 409,
 }
 
 KNOWLEDGE2_ERRORS = {
