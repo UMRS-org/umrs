@@ -286,7 +286,12 @@ def test_a_table_without_a_job_store_is_a_typed_refusal(sweep, monkeypatch):  # 
     from umrs.api import workflows
 
     _body, answer = _committed(sweep)
+    from unittest.mock import patch
+
     monkeypatch.setattr(sweeps, "_table_jobs", sweep.real_table_jobs)
-    monkeypatch.setattr(workflows, "get_optional_job_store", lambda: None)
     words = {"detail": "the job store cannot be read now; try again later"}
-    assert _answer(get(sweep.reader, "/" + answer["sweep_id"])) == (503, "jobs.unavailable", words)
+    # A nested patch: the ``wf`` fixture patches this name too, and a
+    # monkeypatch would be undone after it and leave its double installed.
+    with patch.object(workflows, "get_optional_job_store", return_value=None):
+        served = _answer(get(sweep.reader, "/" + answer["sweep_id"]))
+    assert served == (503, "jobs.unavailable", words)
