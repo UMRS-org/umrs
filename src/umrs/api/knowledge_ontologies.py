@@ -2,7 +2,7 @@
 
 Routes (mounted next to the knowledge graph routes):
 
-  POST /umrs/knowledge/ontologies                         — register (LinkML YAML or ontology JSON)
+  POST /umrs/knowledge/ontologies                         — register (LinkML, OBO, or JSON)
   GET  /umrs/knowledge/ontologies                         — list (built-ins included)
   GET  /umrs/knowledge/ontologies/{ontology_id}/{version} — one ontology with its source text
   POST /umrs/knowledge/ontologies/{ontology_id}/{version}/retire — tombstone (owner or admin)
@@ -44,6 +44,7 @@ from umrs.knowledge.linkml_import import (
     linkml_to_ontology,
     validate_coordinate,
 )
+from umrs.knowledge.obo_import import ontology_from_obo, parse_obo
 from umrs.knowledge.ontology import (
     BUILTIN_ONTOLOGY_IDS,
     Ontology,
@@ -113,7 +114,7 @@ def open_ontology_registry(request: Request) -> Iterator[OntologyRegistryStore]:
 
 class RegisterOntologyRequest(BaseModel):
     source: str
-    format: Literal["linkml", "json"] = "linkml"
+    format: Literal["linkml", "json", "obo"] = "linkml"
     scope: Literal["project", "global"] = "project"
 
 
@@ -170,11 +171,13 @@ def _json_ontology(source: str) -> Ontology:
 
 
 def _parse_source(source: str, source_format: str) -> Ontology:
-    """The registered ontology, or ``ontology.invalid``. Blocking (YAML and
-    JSON parsing of up to MAX_SOURCE_BYTES): the route runs it in a thread."""
+    """The registered ontology, or ``ontology.invalid``. Blocking (YAML, OBO
+    and JSON parsing of up to MAX_SOURCE_BYTES): the route runs it in a thread."""
     try:
         if source_format == "json":
             ontology = _json_ontology(source)
+        elif source_format == "obo":
+            ontology = ontology_from_obo(parse_obo(source))
         else:
             ontology = linkml_to_ontology(source)
     except ValueError as exc:  # json.JSONDecodeError is a ValueError
@@ -218,7 +221,7 @@ async def register_ontology(
     request: Request,
     identity: CallerIdentity = Depends(get_caller_identity),
 ) -> dict[str, Any]:
-    """Register an ontology from LinkML YAML or the ontology JSON (humans only).
+    """Register an ontology from LinkML YAML, OBO, or ontology JSON (humans only).
     # auth: verified
     """
     _refuse_agent(request)
