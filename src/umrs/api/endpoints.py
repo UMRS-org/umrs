@@ -3619,14 +3619,21 @@ def _check_requesting_user_gate(requesting_user: str) -> None:
             ),
             cause=_down,
         )
-    except Exception:
-        # User store infrastructure failure (I/O error, corrupt file, etc.).
-        # Log and proceed to avoid blocking provisioning when the store is
-        # temporarily unreachable (e.g. NFS hiccup in development).
+    except Exception as _down:
+        # Unexpected account-store failures must not become provisioning
+        # permission: use the same fail-closed response as an unavailable store.
         logger.warning(
-            "User store unavailable while verifying user %s; proceeding without validation",
+            "User store unavailable while verifying user %s; refusing provisioning",
             requesting_user,
             exc_info=True,
+        )
+        raise_typed(
+            PlatformError.endpoints(
+                "unavailable",
+                "The user accounts cannot be read at the moment; nothing is "
+                "provisioned. Try again shortly.",
+            ),
+            cause=_down,
         )
 
 
