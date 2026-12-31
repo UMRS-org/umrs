@@ -25,6 +25,7 @@ import logging
 import math
 import re
 import subprocess
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -37,6 +38,8 @@ logger = logging.getLogger(__name__)
 
 #: Converter-supplied JSON must stay small enough to parse in memory safely.
 MAX_RESULT_MANIFEST_BYTES = 1024 * 1024
+#: Each converter output stream is drained concurrently and retained up to this cap.
+MAX_OFFLINE_CONVERTER_OUTPUT_BYTES = 1024 * 1024
 
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _GIB = 1024**3
@@ -84,6 +87,38 @@ class ConversionExecutionError(RuntimeError):
     def __init__(self, stage: str, message: str) -> None:
         self.stage = stage
         super().__init__(f"offline conversion {stage} failed: {message}")
+
+
+class _BoundedConverterOutput(threading.Thread):
+    """Drain one converter pipe while retaining at most ``limit`` bytes."""
+
+    def __init__(self, pipe: Any, process: Any, stream_name: str, limit: int) -> None:
+        super().__init__(name=f"offline-converter-{stream_name}", daemon=True)
+        self._pipe = pipe
+        self._process = process
+        self.stream_name = stream_name
+        self.limit = limit
+        self._data = bytearray()
+        self.overflow = False
+        self.error: OSError | None = None
+
+    def run(self) -> None:
+        try:
+            while chunk := self._pipe.read1(65536):
+                remaining = self.limit - len(self._data)
+                if remaining > 0:
+                    self._data.extend(chunk[:remaining])
+                if len(chunk) > remaining and not self.overflow:
+                    self.overflow = True
+                    try:
+                        self._process.kill()
+                    except ProcessLookupError:
+                        pass
+        except OSError as exc:
+            self.error = exc
+
+    def text(self) -> str:
+        return bytes(self._data).decode("utf-8", errors="replace")
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -1062,11 +1097,45 @@ class ConversionPipeline:
 
     @staticmethod
     def _run_offline_converter(command: list[str], *, timeout: float) -> Any:
-        return subprocess.run(
+        with subprocess.Popen(
             command,
             shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+        ) as process:
+            readers = [
+                _BoundedConverterOutput(
+                    getattr(process, name), process, name, MAX_OFFLINE_CONVERTER_OUTPUT_BYTES
+                )
+                for name in ("stdout", "stderr")
+            ]
+            for reader in readers:
+                reader.start()
+            try:
+                returncode = process.wait(timeout=timeout)
+            except BaseException:
+                process.kill()
+                process.wait()
+                raise
+            finally:
+                for reader in readers:
+                    reader.join()
+                process.stdout.close()
+                process.stderr.close()
+            for reader in readers:
+                if reader.overflow:
+                    raise ConversionExecutionError(
+                        "execution",
+                        f"converter {reader.stream_name} exceeds {reader.limit} bytes",
+                    )
+                if reader.error is not None:
+                    raise ConversionExecutionError(
+                        "execution", f"converter {reader.stream_name} capture failed: {reader.error}"
+                    )
+        return subprocess.CompletedProcess(
+            command,
+            returncode,
+            stdout=readers[0].text(),
+            stderr=readers[1].text(),
         )
