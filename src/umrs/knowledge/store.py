@@ -25,7 +25,10 @@ from typing import Any
 from umrs.scopes.visibility import ReadScope
 
 from .actors import keep_established_sql, row_written
+from .embedding_space_guard import read_spaces
+from .embedding_spaces import require_space, space_filter_sql, vector_cast_sql
 from .graph_registry import default_graph_id
+from .retrieval.ann import covering
 from .term_registry import SnapshotCache
 from .typed_write import (
     TYPED_COLUMNS_PROBE_SQL,
@@ -1967,15 +1970,31 @@ class KnowledgeStore:
             """
         graphs = None if graph_id is None else graph_members(project_id, graph_id)
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                sql,
-                model_name,
-                project_id,
-                limit,
-                self._vector_literal(embedding),
-                graphs,
-                modality,
-            )
+            space = None
+            # Label vectors belong to entity resolution, not a dense space.
+            if not model_name.endswith("#label"):
+                registry = await read_spaces(conn)
+                if registry:
+                    space = covering(require_space(model_name, registry), model_name)
+            vector = self._vector_literal(embedding)
+            if space is None:
+                params = (model_name, project_id, limit, vector, graphs, modality)
+            else:
+                sql = f"""
+                    SELECT e.node_id,
+                           {vector_cast_sql(space, "e.embedding")}
+                           <=> {vector_cast_sql(space, "$3::vector")} AS distance
+                      FROM knowledge_node_embeddings e
+                      JOIN knowledge_nodes n ON n.node_id = e.node_id
+                     WHERE {space_filter_sql(space)}
+                       AND n.project_id = $1
+                       AND ($4::text[] IS NULL OR n.graph_id = ANY($4::text[]))
+                       AND e.modality = $5
+                     ORDER BY distance ASC
+                     LIMIT $2
+                    """
+                params = (project_id, limit, vector, graphs, modality)
+            rows = await conn.fetch(sql, *params)
             return [(str(r["node_id"]), float(r["distance"])) for r in rows]
 
     async def nearest_label_neighbours(
