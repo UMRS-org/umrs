@@ -102,7 +102,25 @@ def test_the_overfetch_and_its_settings():
     assert [ann.overfetch(k) for k in (1, 100, 250)] == [100, 100, 250]
     assert ann.settings_sql(5000) == (
         "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.ef_search = 1000; "
+        "SET LOCAL statement_timeout = 1500; "
     )
+
+
+def test_ann_settings_include_statement_timeout():
+    timeout = "SET LOCAL statement_timeout = 1500; "
+    settings = ann.settings_sql(100)
+    assert timeout in settings
+
+    sql, _params = ann.ann_query(
+        SPACE,
+        columns=(("e.node_id", "node_id"),),
+        where="TRUE",
+        where_params=(),
+        vector=[1.0, 0.0],
+        k=1,
+    )
+    assert sql.startswith(settings)
+    assert sql.index(timeout) < sql.index("SELECT ")
 
 
 def test_an_ann_query_of_another_dimension_is_refused_before_sql():

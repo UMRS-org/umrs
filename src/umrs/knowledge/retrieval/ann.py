@@ -18,7 +18,8 @@ dense lane and the K3 similarity lane of ``api/knowledge_query.py``):
 
 Without a built index the same statement is an exact scan: correct, slower.
 The settings travel in the same ``execute`` as the SELECT (``SET LOCAL``
-inside the caller's transaction), so a pooled connection never keeps them.
+inside the caller's transaction), so a pooled connection never keeps them;
+``statement_timeout`` bounds the read at 1500 ms as in the graph lane.
 
 Composition-layer code: nothing here imports ``umrs.api``.
 """
@@ -46,6 +47,8 @@ from umrs.knowledge.embedding_spaces import (
 OVERFETCH_FLOOR = 100
 #: pgvector's ceiling for ``hnsw.ef_search``.
 EF_SEARCH_MAX = 1000
+#: Each ANN read's statement budget, matching the graph lane.
+STATEMENT_TIMEOUT_MS = 1500
 CODE_DIMENSION = "knowledge.embedding_dimension_mismatch"
 
 _FROM = (
@@ -72,6 +75,7 @@ def settings_sql(pool_size: int) -> str:
     return (
         "SET LOCAL hnsw.iterative_scan = relaxed_order; "
         f"SET LOCAL hnsw.ef_search = {ef_search}; "
+        f"SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}; "
     )
 
 
