@@ -248,6 +248,111 @@ def test_gdrive_default_pagination_is_bounded(monkeypatch):
     assert listings[-1]["pageToken"] == "token-100"
 
 
+def test_gdrive_default_page_cap_resumes_initial_listing(monkeypatch):
+    monkeypatch.setattr("umrs.connectors.gdrive._DEFAULT_MAX_API_PAGES", 1)
+    newer = _file("newer", _FRESH)
+    older = _file("older", _BOUNDARY)
+    calls = _install_http(
+        monkeypatch,
+        [
+            {"files": [newer], "nextPageToken": "pending-page"},
+            {"files": [older]},
+            {"files": []},
+        ],
+    )
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    connector = GoogleDriveConnector()
+    config = _config()
+    ingested = []
+
+    first = runner.run(connector, config, ingest=ingested.append)
+
+    state = store.get("gdrive-test")
+    assert (
+        first.status,
+        [doc.source_id for doc in ingested],
+        state.checkpoint_json["next_page_token"],
+    ) == ("ok", ["gdrive:newer"], "pending-page")
+
+    second = runner.run(connector, config, ingest=ingested.append)
+
+    resumed = _listing_params(calls)[1]
+    assert (
+        second.status,
+        [doc.source_id for doc in ingested],
+        resumed["pageToken"],
+        resumed["q"],
+        "orderBy" in resumed,
+        store.get("gdrive-test").checkpoint_json["next_page_token"],
+    ) == ("ok", ["gdrive:newer", "gdrive:older"], "pending-page", _BASE_QUERY, False, None)
+
+    third = runner.run(connector, config, ingest=ingested.append)
+
+    incremental = _listing_params(calls)[2]
+    source_ids = [doc.source_id for doc in ingested]
+    assert (
+        third.status,
+        source_ids,
+        source_ids.count("gdrive:older"),
+        "pageToken" in incremental,
+        incremental["q"],
+    ) == (
+        "ok",
+        ["gdrive:newer", "gdrive:older"],
+        1,
+        False,
+        f"{_BASE_QUERY} and modifiedTime >= '{_FRESH}'",
+    )
+
+
+def test_gdrive_default_page_cap_keeps_incremental_listing_filtered(monkeypatch):
+    monkeypatch.setattr("umrs.connectors.gdrive._DEFAULT_MAX_API_PAGES", 1)
+    calls = _install_http(
+        monkeypatch,
+        [
+            {"files": [_file("initial", _BOUNDARY)]},
+            {
+                "files": [_file("incremental", _FRESH)],
+                "nextPageToken": "incremental-page",
+            },
+            {"files": []},
+        ],
+    )
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    connector = GoogleDriveConnector()
+    config = _config()
+    ingested = []
+
+    first = runner.run(connector, config, ingest=ingested.append)
+    second = runner.run(connector, config, ingest=ingested.append)
+    capped_checkpoint = store.get("gdrive-test").checkpoint_json.copy()
+    third = runner.run(connector, config, ingest=ingested.append)
+
+    listings = _listing_params(calls)
+    assert (
+        first.status,
+        second.status,
+        third.status,
+        [doc.source_id for doc in ingested],
+        capped_checkpoint["next_page_token"],
+    ) == ("ok", "ok", "ok", ["gdrive:initial", "gdrive:incremental"], None)
+    assert (
+        listings[1]["q"],
+        listings[1]["orderBy"],
+        "pageToken" in listings[2],
+        listings[2]["q"],
+        listings[2]["orderBy"],
+    ) == (
+        f"{_BASE_QUERY} and modifiedTime >= '{_BOUNDARY}'",
+        "modifiedTime asc",
+        False,
+        f"{_BASE_QUERY} and modifiedTime >= '{_FRESH}'",
+        "modifiedTime asc",
+    )
+
+
 def test_gdrive_max_files_stops_pagination(monkeypatch):
     connector = GoogleDriveConnector()
     config = _config()
