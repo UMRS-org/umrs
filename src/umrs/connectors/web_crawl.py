@@ -35,6 +35,7 @@ _MAX_PAGE_SIZE = 5_000_000  # 5 MB
 _DEFAULT_MAX_PAGES = 100
 _DEFAULT_MAX_DEPTH = 2
 _MAX_DISCOVERED_URLS = 10_000
+_WEB_CRAWL_CHECKPOINT_KEY = "web_crawl"
 
 
 class _NotModified:
@@ -120,6 +121,76 @@ def _enqueue_links(
             continue
         visited.add(link)
         queue.append((link, depth + 1))
+
+
+def _pending_entry(entry: object) -> tuple[str, int] | None:
+    """Validate one JSON-compatible pending queue entry."""
+    if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+        return None
+    url, depth = entry
+    if not isinstance(url, str) or not isinstance(depth, int) or depth < 0:
+        return None
+    return url, depth
+
+
+def _restore_pending(
+    pending: list[object], visited: set[str]
+) -> deque[tuple[str, int]]:
+    """Restore valid pending entries without exceeding the discovery bound."""
+    queue: deque[tuple[str, int]] = deque()
+    for entry in pending[:_MAX_DISCOVERED_URLS]:
+        parsed = _pending_entry(entry)
+        if parsed is None:
+            continue
+        url, depth = parsed
+        if url not in visited and len(visited) >= _MAX_DISCOVERED_URLS:
+            continue
+        visited.add(url)
+        queue.append((url, depth))
+    return queue
+
+
+def _resume_state(
+    checkpoint: SyncCheckpoint | None, start_url: str
+) -> tuple[deque[tuple[str, int]], set[str], bool]:
+    """Restore a capped crawl, or initialize a new breadth-first traversal."""
+    fresh = deque([(start_url, 0)]), {start_url}, False
+    if checkpoint is None:
+        return fresh
+    state = checkpoint.metadata.get(_WEB_CRAWL_CHECKPOINT_KEY)
+    if not isinstance(state, dict):
+        return fresh
+    pending = state.get("pending")
+    saved_visited = state.get("visited")
+    if not isinstance(pending, list) or not isinstance(saved_visited, list):
+        return fresh
+
+    visited = {
+        url for url in saved_visited[:_MAX_DISCOVERED_URLS] if isinstance(url, str)
+    }
+    queue = _restore_pending(pending, visited)
+    if not queue:
+        return fresh
+    return queue, visited, True
+
+
+def _save_resume_state(
+    checkpoint: SyncCheckpoint | None,
+    queue: deque[tuple[str, int]],
+    visited: set[str],
+) -> None:
+    """Persist pending work, or clear it when the traversal has completed."""
+    if checkpoint is None:
+        return
+    if not queue:
+        # ``None`` survives ConnectorSyncRunner's metadata merge and clears the
+        # previous value instead of leaving a completed crawl resumable.
+        checkpoint.metadata[_WEB_CRAWL_CHECKPOINT_KEY] = None
+        return
+    checkpoint.metadata[_WEB_CRAWL_CHECKPOINT_KEY] = {
+        "pending": [list(entry) for entry in list(queue)[:_MAX_DISCOVERED_URLS]],
+        "visited": sorted(visited)[:_MAX_DISCOVERED_URLS],
+    }
 
 
 def _download_page(
@@ -209,9 +280,9 @@ class WebCrawlConnector(Connector):
         )
 
         # Mark URLs when discovered so both the set and queue stay bounded.
-        visited: set[str] = {start_url}
+        queue, visited, resuming = _resume_state(checkpoint, start_url)
         accepted_pages = 0
-        queue: deque[tuple[str, int]] = deque([(start_url, 0)])
+        last_sync = checkpoint.last_sync if checkpoint and not resuming else None
 
         while queue and accepted_pages < max_pages:
             url, depth = queue.popleft()
@@ -223,7 +294,7 @@ class WebCrawlConnector(Connector):
 
             raw, links_only = _download_for_fetch(
                 url,
-                checkpoint.last_sync if checkpoint else None,
+                last_sync,
                 allowed_domain,
                 depth,
                 max_depth,
@@ -254,6 +325,8 @@ class WebCrawlConnector(Connector):
             )
 
             _enqueue_links(queue, raw, url, depth, max_depth, visited)
+
+        _save_resume_state(checkpoint, queue, visited)
 
     def health_check(self, config: ConnectorConfig) -> bool:
         url = config.settings.get("start_url", "")

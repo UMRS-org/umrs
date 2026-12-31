@@ -12,6 +12,8 @@ from email.message import Message
 import pytest
 import umrs.connectors.web_crawl as web_crawl
 from umrs.connectors import ConnectorConfig, ConnectorType, Document, SyncCheckpoint
+from umrs.connectors.sync_runner import ConnectorSyncRunner
+from umrs.connectors.sync_state import InMemorySyncStateStore
 from umrs.connectors.web_crawl import WebCrawlConnector
 
 _START_URL = "https://example.test/"
@@ -325,10 +327,103 @@ def test_max_pages_counts_only_allowed_domain_documents(
         first_url,
         second_url,
     ]
+
+
+def test_capped_crawl_resumes_pending_pages_without_restarting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_url = "https://example.test/first"
+    second_url = "https://example.test/second"
+    pages = {
+        _START_URL: (
+            "<html><title>Home</title><p>Home</p>"
+            '<a href="/first">First</a><a href="/second">Second</a></html>'
+        ),
+        first_url: "<html><title>First</title><p>First page</p></html>",
+        second_url: "<html><title>Second</title><p>Second page</p></html>",
+    }
+    requests = []
+    not_modified = False
+
+    def urlopen(request: urllib.request.Request, timeout: int) -> _Response:
+        assert timeout == 15
+        requests.append(request)
+        response = _Response(pages[request.full_url], request.full_url)
+        if not_modified:
+            response.status = response.code = 304
+            response.msg = "Not Modified"
+        return response
+
+    _install_transport(monkeypatch, urlopen)
+    connector = WebCrawlConnector()
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    config = _config()
+    config.settings["max_pages"] = 1
+    ingested = []
+
+    first = runner.run(connector, config, ingest=ingested.append)
+
+    state = store.get(config.name)
+    assert state is not None
+    _assert_initial_capped_state(first, state, ingested, first_url, second_url)
+
+    config.settings["max_pages"] = 2
+    second = runner.run(connector, config, ingest=ingested.append)
+
+    state = store.get(config.name)
+    assert state is not None
+    _assert_drained_resume(second, state, ingested, requests, first_url, second_url)
+
+    # Once the pending queue is drained, a new incremental crawl is conditional
+    # again and retains the existing 304 behavior.
+    config.settings["max_depth"] = 0
+    not_modified = True
+    third = runner.run(connector, config, ingest=ingested.append)
+
+    _assert_fresh_incremental_after_resume(third, ingested, requests, first_url, second_url)
+
+
+def _assert_initial_capped_state(
+    report, state, ingested, first_url: str, second_url: str
+) -> None:
+    assert report.status == "ok"
+    assert [document.url for document in ingested] == [_START_URL]
+    assert state.checkpoint_json["web_crawl"] == {
+        "pending": [[first_url, 1], [second_url, 1]],
+        "visited": [_START_URL, first_url, second_url],
+    }
+
+
+def _assert_drained_resume(
+    report, state, ingested, requests, first_url: str, second_url: str
+) -> None:
+    assert report.status == "ok"
+    assert [document.url for document in ingested] == [
+        _START_URL,
+        first_url,
+        second_url,
+    ]
     assert [request.full_url for request in requests] == [
         _START_URL,
         first_url,
         second_url,
+    ]
+    assert all(_header(request, "If-Modified-Since") is None for request in requests)
+    assert state.checkpoint_json["web_crawl"] is None
+
+
+def _assert_fresh_incremental_after_resume(
+    report, ingested, requests, first_url: str, second_url: str
+) -> None:
+    assert report.status == "ok"
+    assert len(ingested) == 3
+    assert _header(requests[-1], "If-Modified-Since") is not None
+    assert [request.full_url for request in requests] == [
+        _START_URL,
+        first_url,
+        second_url,
+        _START_URL,
     ]
 
 
