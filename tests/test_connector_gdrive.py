@@ -218,6 +218,36 @@ def test_gdrive_repeated_page_token_stops_pagination(monkeypatch):
     assert listings[1]["pageToken"] == "repeated-page-token"
 
 
+def test_gdrive_default_pagination_is_bounded(monkeypatch):
+    def run_sync(max_files: int | None) -> tuple[list[object], list[dict[str, str]]]:
+        pages = [
+            {
+                "files": [_file(f"page-{page}", _FRESH)],
+                "nextPageToken": f"token-{page + 1}",
+            }
+            for page in range(102)
+        ]
+        calls = _install_http(monkeypatch, pages)
+        config = _config()
+        if max_files is not None:
+            config.settings["max_files"] = max_files
+
+        documents = list(GoogleDriveConnector().fetch(config))
+        return documents, _listing_params(calls)
+
+    documents, listings = run_sync(None)
+
+    assert len(documents) == 100
+    assert len(listings) == 100
+    assert listings[-1]["pageToken"] == "token-99"
+
+    documents, listings = run_sync(101)
+
+    assert len(documents) == 101
+    assert len(listings) == 101
+    assert listings[-1]["pageToken"] == "token-100"
+
+
 def test_gdrive_max_files_stops_pagination(monkeypatch):
     connector = GoogleDriveConnector()
     config = _config()

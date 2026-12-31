@@ -25,6 +25,8 @@ from . import (
 
 _DRIVE_API = "https://www.googleapis.com/drive/v3"
 _MAX_FILE_SIZE = 10_000_000  # 10 MB media response limit
+# A sync without max_files still gets a finite number of Drive API pages.
+_DEFAULT_MAX_API_PAGES = 100
 _RFC3339_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt](?P<time>\d{2}:\d{2}:\d{2})"
     r"(?P<fraction>\.\d+)?(?P<zone>[Zz]|[+-]\d{2}:\d{2})$"
@@ -133,7 +135,9 @@ class GoogleDriveConnector(Connector):
       - ``folder_id``: Restrict sync to a specific folder
       - ``mime_types``: List of MIME types to include
       - ``include_shared``: Include shared drives (default: false)
-      - ``max_files``: Maximum documents emitted per sync (default: unbounded)
+      - ``max_files``: Maximum documents emitted per sync (default: unbounded).
+        Without it, at most 100 API pages are fetched per sync; API pages are
+        distinct from emitted documents.
     """
 
     @property
@@ -194,8 +198,10 @@ class GoogleDriveConnector(Connector):
         # A page token is valid only for this listing, never across sync runs.
         page_token = None
         seen_page_tokens = set()
+        fetched_pages = 0
+        page_budget = None if max_files is not None else _DEFAULT_MAX_API_PAGES
 
-        while True:
+        while page_budget is None or fetched_pages < page_budget:
             params = _list_request_params(
                 query, checkpoint_time, page_token, include_shared
             )
@@ -203,6 +209,7 @@ class GoogleDriveConnector(Connector):
                 params["orderBy"] = "modifiedTime asc"
 
             data = self._api_get(f"{_DRIVE_API}/files", token, params)
+            fetched_pages += 1
             files = data.get("files", [])
             yield from files
 
