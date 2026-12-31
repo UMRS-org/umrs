@@ -326,6 +326,72 @@ def test_the_cache_separates_resolved_spaces_with_the_same_model_basename():
     assert any("unnest(" in sql for sql, _params in second_pool.calls)
 
 
+def test_a_changed_encoder_revision_recomputes_the_null():
+    first_space = replace(BUNDLED_SPACE, revision="revision-a")
+    second_space = replace(first_space, revision="revision-b")
+    encode = _Encoder(model=first_space.model_name)
+
+    first = null_for(
+        _Pool(spaces=[first_space]),
+        _spec(),
+        encode,
+        first_space.model_name,
+        vectors=500,
+        stamp="t1",
+    )
+    changed_cosines = [value + 0.01 for value in _COSINES]
+    second = null_for(
+        _Pool(spaces=[second_space], cosines=changed_cosines),
+        _spec(),
+        encode,
+        second_space.model_name,
+        vectors=500,
+        stamp="t1",
+    )
+
+    assert second is not first and encode.computed == 2
+    assert second.mu == pytest.approx(statistics.fmean(changed_cosines))
+    again = null_for(
+        _Pool(spaces=[second_space]),
+        _spec(),
+        encode,
+        second_space.model_name,
+        vectors=500,
+        stamp="t1",
+    )
+    assert again is second and encode.computed == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "changed"),
+    [
+        ("model_ref", "org/another-encoder"),
+        ("dimension", BUNDLED_SPACE.dimension + 1),
+        ("query_prefix", "another query: "),
+        ("document_prefix", "another passage: "),
+    ],
+)
+def test_a_changed_registry_encoder_identity_recomputes_the_null(field, changed):
+    changed_space = replace(BUNDLED_SPACE, **{field: changed})
+    encode = _Encoder(model=BUNDLED_SPACE.model_name)
+
+    first = null_for(
+        _Pool(), _spec(), encode, BUNDLED_SPACE.model_name, vectors=500, stamp="t1"
+    )
+    changed_cosines = [value + 0.01 for value in _COSINES]
+    second = null_for(
+        _Pool(spaces=[changed_space], cosines=changed_cosines),
+        _spec(),
+        encode,
+        changed_space.model_name,
+        vectors=500,
+        stamp="t1",
+    )
+
+    assert second is not first and encode.computed == 2
+    assert second.mu == pytest.approx(statistics.fmean(changed_cosines))
+
+
 def test_the_lru_holds_at_most_its_size(monkeypatch):
     monkeypatch.setattr(calibrate, "CACHE_SIZE", 2)
     pool, encode = _Pool(), _Encoder()
