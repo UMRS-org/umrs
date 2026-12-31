@@ -152,6 +152,18 @@ def test_mark_stale_scoped_to_other_models():
     assert params[1] == "bge-m3"
 
 
+def test_mark_stale_includes_unstamped_rows():
+    cur = _FakeCursor(rowcount=2)
+    conn = _FakeConn(cur)
+    assert mark_embeddings_stale(conn, previous_model="bge-m3") == 2
+    query, params = cur.statements[0]
+    assert (
+        "WHERE status = 'active' AND "
+        "(embedding_model IS NULL OR embedding_model <> %s)" in query
+    )
+    assert params[1] == "bge-m3"
+
+
 def test_mark_stale_full_reindex():
     cur = _FakeCursor(rowcount=12)
     conn = _FakeConn(cur)

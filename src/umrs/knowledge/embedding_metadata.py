@@ -357,16 +357,18 @@ def stamp_embeddings_current(
 def mark_embeddings_stale(conn, *, previous_model: str | None = None) -> int:
     """Flag embeddings as stale after a model change.
 
-    With ``previous_model`` set, only rows embedding under OTHER models are
-    flagged (the just-bumped-away-from model's rows stay current); without
-    it, every active current row is flagged (full re-index).
+    With ``previous_model`` set, only unstamped rows and rows embedding
+    under OTHER models are flagged (the just-bumped-away-from model's rows
+    stay current); without it, every active current row is flagged (full
+    re-index).
     """
     ts = datetime.now(timezone.utc).isoformat()
     cur = conn.cursor()
     if previous_model is not None:
         cur.execute(
             "UPDATE knowledge_artifacts SET embedding_status = 'stale', updated_at = %s "
-            "WHERE status = 'active' AND embedding_model <> %s",
+            "WHERE status = 'active' AND "
+            "(embedding_model IS NULL OR embedding_model <> %s)",
             (ts, previous_model),
         )
     else:
