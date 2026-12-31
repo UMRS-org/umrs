@@ -4258,3 +4258,10 @@ _register_manifest_route(router)
 from .workflow_builds import register as _register_build_routes
 
 _register_build_routes(router)
+
+# ADR-141 slice 5 (D-6): POST /{workflow_name}/build/sweep/plan and /commit,
+# several toolchain variants of one build planned and committed together, and
+# GET /{workflow_name}/build/sweeps[/{sweep_id}], their record and table.
+from .workflow_build_sweeps import register as _register_sweep_routes
+
+_register_sweep_routes(router)
