@@ -514,6 +514,7 @@ class BatchInferBackend:
                 "error": str(exc),
             }
         finally:
+            self._cancelled.discard(ctx.attempt_id)
             self._handles.pop(ctx.attempt_id, None)
 
 
