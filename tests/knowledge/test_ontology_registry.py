@@ -55,6 +55,7 @@ class _FakeCursor:
         ]
 
     def execute(self, sql, params):
+        self._conn.queries.append((sql, params))
         self._sql = sql
         self._params = params
         if sql.lstrip().upper().startswith("INSERT"):
@@ -76,6 +77,7 @@ class _FakeConn:
 
     def __init__(self):
         self.rows: dict[str, dict] = {}
+        self.queries = []
 
     def cursor(self):
         return _FakeCursor(self)
@@ -148,6 +150,13 @@ class _FakeConn:
     def _handle_all(self, sql, params):
         active = _where_terms(sql, params)
         rows = [r for r in self.rows.values() if all(r[column] == want for column, want in active)]
+        if "ORDER BY ontology_id, version, created_at, record_id" in sql:
+            rows.sort(key=lambda row: row["record_id"])
+            rows.sort(key=lambda row: row["created_at"])
+            rows.sort(key=lambda row: (row["ontology_id"], row["version"]))
+        elif "ORDER BY created_at DESC, record_id" in sql:
+            rows.sort(key=lambda row: row["record_id"])
+            rows.sort(key=lambda row: row["created_at"], reverse=True)
         return [tuple(r[c[0]] for c in _FakeCursor(self).description) for r in rows]
 
     def handle_patch(self, record_id, retired_at, updated_at):
@@ -169,7 +178,55 @@ def _conn() -> _FakeConn:
     return _FakeConn()
 
 
+def _tied_coordinate_rows() -> dict[str, dict]:
+    created_at = "2026-01-01T00:00:00+00:00"
+    base_row = {
+        "ontology_id": "lab-onto",
+        "entity_types": ["concept"],
+        "relation_types": ["cites"],
+        "transitive_relations": ["cites"],
+        "description": "pin fixture",
+        "owner_id": "alice",
+        "status": "active",
+        "retired_at": None,
+        "created_at": created_at,
+        "updated_at": created_at,
+    }
+    return {
+        record_id: {
+            **base_row,
+            "record_id": record_id,
+            "version": version,
+            "project_id": project_id,
+        }
+        for record_id, version, project_id in (
+            ("r-z", "01", None),
+            ("r-c", "1", "proj-a"),
+            ("r-a", "1", None),
+        )
+    }
+
+
 class TestRegistryLifecycle:
+    def test_coordinate_reads_break_timestamp_ties_by_record_id(self) -> None:
+        conn = _conn()
+        store = OntologyRegistryStore(conn)
+        conn.rows = _tied_coordinate_rows()
+
+        listed = store.list()
+        latest = store.latest_live_version("lab-onto", "proj-a")
+        assert [record.record_id for record in listed] == ["r-z", "r-a", "r-c"]
+        # 01 and 1 compare equally numerically; record_id order picks the first.
+        assert latest == "1"
+
+        list_sql, list_params = conn.queries[0]
+        latest_sql, latest_params = conn.queries[1]
+        assert "ORDER BY ontology_id, version, created_at, record_id" in list_sql
+        assert "ORDER BY created_at DESC, record_id" in latest_sql
+        assert "record_id" in latest_sql.split(" FROM ", 1)[0]
+        assert list_params == ()
+        assert latest_params == ("lab-onto",)
+
     def test_register_and_live_coordinate(self) -> None:
         store = OntologyRegistryStore(_conn())
         onto = _onto()

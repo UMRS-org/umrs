@@ -204,8 +204,9 @@ class OntologyRegistryStore:
         """
         cur = _execute(
             self._conn,
-            "SELECT version, project_id, created_at FROM knowledge_ontologies "
-            "WHERE ontology_id = %s AND retired_at IS NULL",
+            "SELECT version, project_id, created_at, record_id FROM knowledge_ontologies "
+            "WHERE ontology_id = %s AND retired_at IS NULL "
+            "ORDER BY created_at DESC, record_id",
             (ontology_id,),
         )
         scope = project_id or None
@@ -235,7 +236,7 @@ class OntologyRegistryStore:
         if owner_id is not None:
             sql += " AND owner_id = %s"
             params.append(owner_id)
-        sql += " ORDER BY ontology_id, version, created_at"
+        sql += " ORDER BY ontology_id, version, created_at, record_id"
         cur = _execute(self._conn, sql, tuple(params))
         return [_row_to_record(_row_mapping(cur, row)) for row in cur.fetchall()]
 
