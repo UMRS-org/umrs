@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+
+import jwt
 import pytest
 from fastapi import HTTPException
 
@@ -64,6 +67,34 @@ def test_files_project_id_rejects_bearer_default_in_strict_mode(monkeypatch):
     assert "fallbacks are disabled" in exc_info.value.detail
 
 
+def test_files_project_id_uses_jwt_claims_and_memberships(monkeypatch):
+    """A signed JWT selects its project and cannot switch to a foreign one."""
+    from umrs.api import files
+
+    monkeypatch.setenv("UMRS_AUTH_MODE", "strict")
+    secret = "test-secret-for-files-jwt-signing"
+    monkeypatch.setenv("JWT_SECRET", secret)
+    token = jwt.encode(
+        {
+            "sub": "alice",
+            "project_id": "project-a",
+            "project_memberships": ["project-a"],
+            "exp": int(time.time()) + 300,
+        },
+        secret,
+        algorithm="HS256",
+    )
+    authorization = f"Bearer {token}"
+
+    assert files.get_project_id(authorization=authorization) == "project-a"
+
+    with pytest.raises(HTTPException) as exc_info:
+        files.get_project_id(authorization=authorization, x_project_id="project-b")
+
+    assert exc_info.value.status_code == 403
+    assert "not allowed by JWT project memberships" in exc_info.value.detail
+
+
 def test_files_project_id_accepts_verified_header_in_strict_mode(monkeypatch):
     """Strict mode accepts verified project context for file APIs."""
     from umrs.api import files
@@ -75,6 +106,55 @@ def test_files_project_id_accepts_verified_header_in_strict_mode(monkeypatch):
 
     assert (
         files.get_project_id(
+            x_user_id="gateway",
+            x_verified_project_id="project-a",
+            x_verified_hmac=sign_claims("test-secret", "gateway", "project-a", False),
+        )
+        == "project-a"
+    )
+
+
+def test_files_project_id_verified_header_supports_projectless_jwt(monkeypatch):
+    """A projectless JWT does not displace a signed gateway project claim."""
+    from umrs.api import files
+
+    from umrs_protocol.handshake_hmac import sign_claims
+
+    monkeypatch.setenv("UMRS_AUTH_MODE", "strict")
+    monkeypatch.setenv("UMRS_HANDSHAKE_HMAC_SECRET", "test-secret")
+    secret = "test-secret-for-files-jwt-signing"
+    monkeypatch.setenv("JWT_SECRET", secret)
+    token = jwt.encode({"sub": "gateway", "exp": int(time.time()) + 300}, secret, algorithm="HS256")
+
+    assert (
+        files.get_project_id(
+            authorization=f"Bearer {token}",
+            x_user_id="gateway",
+            x_verified_project_id="project-a",
+            x_verified_hmac=sign_claims("test-secret", "gateway", "project-a", False),
+        )
+        == "project-a"
+    )
+
+
+def test_files_project_id_verified_header_ignores_invalid_jwt(monkeypatch):
+    """An invalid bearer token cannot displace a signed gateway identity."""
+    from umrs.api import files
+
+    from umrs_protocol.handshake_hmac import sign_claims
+
+    monkeypatch.setenv("UMRS_AUTH_MODE", "strict")
+    monkeypatch.setenv("UMRS_HANDSHAKE_HMAC_SECRET", "test-secret")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-for-files-jwt-signing")
+    token = jwt.encode(
+        {"sub": "attacker", "project_id": "project-b", "exp": int(time.time()) + 300},
+        "wrong-secret-for-files-jwt-signing",
+        algorithm="HS256",
+    )
+
+    assert (
+        files.get_project_id(
+            authorization=f"Bearer {token}",
             x_user_id="gateway",
             x_verified_project_id="project-a",
             x_verified_hmac=sign_claims("test-secret", "gateway", "project-a", False),
@@ -105,3 +185,71 @@ def test_mvp_project_id_header_supported_when_explicitly_enabled(monkeypatch):
 
     assert endpoints.get_project_id(x_project_id="project-a") == "project-a"
     assert files.get_project_id(x_project_id="project-a") == "project-a"
+
+
+def test_mvp_files_project_id_invalid_bearer_uses_legacy_fallbacks(monkeypatch):
+    """MVP keeps its explicit development fallbacks for unusable JWTs."""
+    from umrs.api import files
+
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    monkeypatch.setenv("JWT_SECRET", "test-secret-for-files-jwt-signing")
+    token = jwt.encode(
+        {"sub": "user-1", "project_id": "project-b", "exp": int(time.time()) + 300},
+        "wrong-secret-for-files-jwt-signing",
+        algorithm="HS256",
+    )
+    authorization = f"Bearer {token}"
+
+    assert (
+        files.get_project_id(authorization=authorization, x_project_id="project-a") == "project-a"
+    )
+    assert files.get_project_id(authorization=authorization) == "default-project"
+
+
+def test_mvp_files_project_id_projectless_bearer_uses_legacy_fallbacks(monkeypatch):
+    """A valid JWT without a project claim does not disable MVP fallbacks."""
+    from umrs.api import files
+
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    secret = "test-secret-for-files-jwt-signing"
+    monkeypatch.setenv("JWT_SECRET", secret)
+    token = jwt.encode(
+        {"sub": "user-1", "exp": int(time.time()) + 300},
+        secret,
+        algorithm="HS256",
+    )
+    authorization = f"Bearer {token}"
+
+    assert (
+        files.get_project_id(authorization=authorization, x_project_id="project-a") == "project-a"
+    )
+    assert files.get_project_id(authorization=authorization) == "default-project"
+
+
+def test_mvp_files_project_id_membership_only_bearer_cannot_switch_project(monkeypatch):
+    """MVP still enforces memberships when a JWT has no singular project claim."""
+    from umrs.api import files
+
+    monkeypatch.setenv("UMRS_AUTH_MODE", "mvp")
+    secret = "test-secret-for-files-jwt-signing"
+    monkeypatch.setenv("JWT_SECRET", secret)
+    token = jwt.encode(
+        {
+            "sub": "user-1",
+            "project_memberships": ["project-a"],
+            "exp": int(time.time()) + 300,
+        },
+        secret,
+        algorithm="HS256",
+    )
+    authorization = f"Bearer {token}"
+
+    assert (
+        files.get_project_id(authorization=authorization, x_project_id="project-a") == "project-a"
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        files.get_project_id(authorization=authorization, x_project_id="project-b")
+
+    assert exc_info.value.status_code == 403
+    assert "not allowed by JWT project memberships" in exc_info.value.detail
