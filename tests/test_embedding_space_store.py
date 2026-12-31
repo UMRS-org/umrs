@@ -244,6 +244,23 @@ def test_seed_identical_existing_space_is_idempotent():
     assert all("UPDATE" not in sql.upper() for sql in db.writes())
 
 
+def test_seed_rejects_conflicting_duplicate_ids_within_a_batch():
+    db = _Db()
+    changed = dataclasses.replace(ME5B, dimension=1024, revision="revision-2")
+    with pytest.raises(EmbeddingSpaceError) as err:
+        store.seed_spaces(db, [CLIP, ME5B, changed])
+    assert err.value.code == CODE_EXISTS
+    assert "me5b" in str(err.value)
+    assert db.writes() == []
+
+
+def test_seed_identical_duplicate_within_a_batch_is_idempotent():
+    db = _Db()
+    assert store.seed_spaces(db, [ME5B, ME5B]) == ["me5b"]
+    assert db.space("me5b") == ME5B
+    assert all("UPDATE" not in sql.upper() for sql in db.writes())
+
+
 def test_seed_refuses_a_space_reusing_another_rows_name():
     # Review KN-S5: seed-site inserted a space whose legacy name another row
     # owns; every later lookup of that name then failed as ambiguous.

@@ -124,9 +124,10 @@ def seed_spaces(conn: Any, spaces: Sequence[EmbeddingSpace]) -> list[str]:
     """Insert each space that is absent; return the inserted ``space_id``s
     in input order.
 
-    An existing id with a different encoder definition raises
-    ``EmbeddingSpaceError(CODE_EXISTS, ...)`` before any write. Status and
-    source are metadata, not part of that definition. Per absent space:
+    An existing id or a conflicting duplicate id within the input batch with
+    a different encoder definition raises ``EmbeddingSpaceError(CODE_EXISTS,
+    ...)`` before any write. Status and source are metadata, not part of that
+    definition. Per absent space:
     ``validate_space``; one ``INSERT INTO <TABLE> (<COLUMNS>) VALUES (%s, ...)
     ON CONFLICT DO NOTHING`` with ``space_to_row(space)``; it counts as
     inserted when ``cursor.rowcount == 1``. Never updates an existing row (a
@@ -139,8 +140,17 @@ def seed_spaces(conn: Any, spaces: Sequence[EmbeddingSpace]) -> list[str]:
     writer, or brought a retired space's model back under a new id)."""
     rows = list_spaces(conn, include_retired=True)
     existing_by_id = {space.space_id: space for space in rows}
+    batch_by_id: dict[str, EmbeddingSpace] = {}
     for space in spaces:
         validate_space(space)
+        previous = batch_by_id.get(space.space_id)
+        if previous is not None and not _same_encoder_definition(previous, space):
+            raise EmbeddingSpaceError(
+                CODE_EXISTS,
+                f"embedding space {space.space_id!r} has conflicting duplicate "
+                "definitions in the seed batch",
+            )
+        batch_by_id[space.space_id] = space
         require_names_free(space, rows)
         existing = existing_by_id.get(space.space_id)
         if existing is not None and not _same_encoder_definition(existing, space):
