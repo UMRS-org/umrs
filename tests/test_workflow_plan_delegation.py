@@ -288,13 +288,15 @@ def test_only_a_signed_delegation_is_compared(signed, fresh, stale):
 
 
 def test_every_other_stale_field_is_still_compared_when_absent():
-    """The exemption is the delegation's alone: a plan that lacks another
-    field is compared as before (None against the fresh value)."""
+    """The exemption is for the keys signed later (the delegation, the step
+    images): a plan that lacks another field is compared as before (None
+    against the fresh value)."""
     fresh = dict.fromkeys(workflow_plans.STALE_FIELDS, "x")
+    later = ("delegation", "step_images")
 
     changed = workflow_plans.stale_fields({}, fresh)
 
-    assert changed == [n for n in workflow_plans.STALE_FIELDS if n != "delegation"]
+    assert changed == [n for n in workflow_plans.STALE_FIELDS if n not in later]
 
 
 # ── a second commit of a plan that already started its run ─────────────────

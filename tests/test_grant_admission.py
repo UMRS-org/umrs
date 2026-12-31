@@ -185,6 +185,21 @@ def test_a_grant_id_on_a_service_account_run_is_not_covered(gated):
     assert admission is None and "hpcaccess.grant_invalid" in refused and "not_covered" in refused
 
 
+def test_a_grant_run_is_priced_once_whatever_retries_its_step_declares(gated, _ledger):
+    """A run under the person's own account takes one attempt of each step
+    (the gate's nonce refuses a second submit), so the retries a step
+    declares are not counted: half a GPU hour fits a cap of half an hour."""
+    client, store, tmp, _gate = gated
+    path = tmp / "relax" / "workflow.json"
+    document = json.loads(path.read_text())
+    document["steps"][0]["max_retries"] = 2
+    path.write_text(json.dumps(document))
+    _ledger.tables["budgets"]["proj-a"] = 0.5
+    _store_grant(_grant())
+    r = _trigger(client)
+    assert (r.status_code, len(store.jobs)) == (200, 1), r.text
+
+
 def test_the_run_budget_is_checked_at_admission(gated, _ledger):
     """D3 (advisory): the whole run's estimate against the project's budget."""
     client, store, _tmp, _gate = gated

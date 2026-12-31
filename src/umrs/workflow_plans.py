@@ -104,6 +104,10 @@ SIGNED_FIELDS: tuple[str, ...] = (
     # Slurm account it is charged to and the one standing grant that covers
     # it. A person who approves the digest approves this identity too.
     "delegation",
+    # ADR-139 D-3: the container image of each step that runs in one, by
+    # step name (None when no step does): the reference as resolved and the
+    # digests this site records for it (``digest`` null: none is known).
+    "step_images",
     "expires_at",
 )
 #: A commit re-resolves these; any change refuses it as stale.
@@ -125,10 +129,16 @@ STALE_FIELDS: tuple[str, ...] = (
     # ADR-139 D-4: a plan made under one grant, without one, or for another
     # login or account does not start a run under what covers it later.
     "delegation",
+    # ADR-139 D-3: the commit resolves each step's image reference and the
+    # digest the site records for it again; either one differing refuses
+    # the plan. Nothing after the commit compares the signed digest: the
+    # step lane loads the image by its own rule when the run starts.
+    "step_images",
 )
-#: Signed since 2026-12-30. A plan signed before carries no such key and is
-#: not compared on it (see :func:`stale_fields`).
-_DELEGATION = "delegation"
+#: Keys signed later than the others (the delegation since 2026-12-30, the
+#: step images since 2026-12-31). A plan signed before carries no such key
+#: and is not compared on it (see :func:`stale_fields`).
+_ADDED_KEYS = frozenset({"delegation", "step_images"})
 
 _process_key: bytes | None = None
 _process_key_lock = threading.Lock()
@@ -333,11 +343,12 @@ def plan_expired(signed: dict[str, Any], *, now: float | None = None) -> bool:
 def stale_fields(signed: dict[str, Any], fresh: dict[str, Any]) -> list[str]:
     """The :data:`STALE_FIELDS` whose re-resolved value differs.
 
-    A plan signed before the delegation was (no such key at all; a plan
-    lives 15 minutes) is not compared on it, so it commits as it did. A plan
-    that has the key cannot lose it without breaking its digest.
+    A plan signed before a later key was (:data:`_ADDED_KEYS`: no such key
+    at all; a plan lives 15 minutes) is not compared on it, so it commits as
+    it did. A plan that has the key cannot lose it without breaking its
+    digest.
     """
-    compared = (name for name in STALE_FIELDS if name != _DELEGATION or name in signed)
+    compared = (n for n in STALE_FIELDS if n not in _ADDED_KEYS or n in signed)
     return [name for name in compared if signed.get(name) != fresh.get(name)]
 
 
@@ -358,6 +369,9 @@ class StepQuote:
     #: The step's typed topology with the totals UMRS calculated (ADR-139
     #: D-3); None for the untyped single-node request.
     topology: dict[str, Any] | None = None
+    #: The container image the step runs in, as a plan signs it (ADR-139
+    #: D-3): ``{"ref", "digest"}``; None for a step that runs in none.
+    image: dict[str, Any] | None = None
 
     @property
     def max_wall_seconds(self) -> int:
@@ -371,6 +385,8 @@ class StepQuote:
         row = asdict(self)
         if self.topology is None:  # an untyped step keeps its row's shape
             del row["topology"]
+        if self.image is None:  # so does a step that runs in no image
+            del row["image"]
         row["max_wall_seconds"] = self.max_wall_seconds
         return row
 
@@ -384,6 +400,10 @@ class WorkflowQuote:
     account: str | None
     steps: tuple[StepQuote, ...]
     refusal: str = ""
+    #: The step-refusal audit reason of *refusal* when it is not the lane's
+    #: own (``""``: lane_unavailable), e.g. ``image_not_allowed``: the reason
+    #: the run would record for the same step.
+    refusal_reason: str = ""
     #: The endpoints the run would start (per-step endpoint policy): a
     #: listing of key, window, keep and start, not a price (the quote does
     #: not count serving GPU hours yet).
@@ -420,6 +440,17 @@ class WorkflowQuote:
             if step.topology is not None
         }
         return typed or None
+
+    @property
+    def step_images(self) -> dict[str, dict[str, Any]] | None:
+        """The image of each step that runs in one, by step name, as a plan
+        signs it (ADR-139 D-3). A step that is not named runs in no image (a
+        manual gate, a step in the server's own process); None when no step
+        runs in one, so such a plan names no image at all."""
+        images = {
+            step.name: dict(step.image) for step in self.steps if step.image is not None
+        }
+        return images or None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -541,8 +572,147 @@ def _gpu_request(
     return gpu, max(1, _env_int("UMRS_SLURM_GPUS", 1)) if gpu else 0
 
 
+def step_attempts(spec: Mapping[str, Any]) -> int:
+    """How many times the run may start *spec*: once, and once more for each
+    retry its policy allows (``max_retries``). A manual gate runs no code and
+    is never retried. On an HPC lane every attempt is its own allocation, so
+    the quote and the budget check both count this many (ADR-139 D-4)."""
+    from umrs.pipeline_sdk.step import StepPolicy
+
+    if is_gate_step(spec):
+        return 1
+    return 1 + StepPolicy.from_mapping(spec).max_retries
+
+
+def _known_image_digests() -> dict[str, Any]:
+    """The step image digests this site records, by image reference: the
+    server-local file the site's ``step_executor.image_digests`` names
+    (``{ref: {arch: {"image_id", "archive_sha256"}}}``). Empty when the site
+    names none or it cannot be read: a plan then signs that no digest is
+    known. Nothing is asked of a registry or a cluster.
+
+    An unreadable file does not refuse the plan: it is logged, the plan
+    signs a null digest, and once the file reads again a commit of that
+    plan is stale, since the digest it resolves is no longer null."""
+    from umrs.shared.hpc_user_work_access import current_site
+
+    executor = getattr(current_site(), "step_executor", None)
+    path = getattr(executor, "image_digests", "")
+    if not isinstance(path, str) or not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        logger.warning("step image digests %r are unreadable: %s", path, exc)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+#: What a plan signs of one architecture's entry in the site's digest file.
+_DIGEST_KEYS = ("image_id", "archive_sha256")
+
+
+def _arch_digest(entry: Any) -> dict[str, str]:
+    """The digests of one architecture's *entry*: its non-empty text values
+    under :data:`_DIGEST_KEYS` and nothing else. An empty value identifies
+    no image, so it is not a digest."""
+    if not isinstance(entry, dict):
+        return {}
+    found = {key: entry.get(key) for key in _DIGEST_KEYS}
+    return {key: value for key, value in found.items() if _is_text(value)}
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _recorded_digest(recorded: Any) -> dict[str, dict[str, str]] | None:
+    """What the site's file records for one image reference, by node
+    architecture, reduced to the digests. The file is the server's own: a
+    plan is returned to its caller, so no other key of it is signed. None
+    when it records no digest for the reference."""
+    if not isinstance(recorded, dict):
+        return None
+    by_arch = {str(arch): _arch_digest(entry) for arch, entry in recorded.items()}
+    return {arch: kept for arch, kept in by_arch.items() if kept} or None
+
+
+#: Lanes whose workers were started before the run and run what they were
+#: started with (``RemotePoolExecutor``, ``RouterPoolExecutor``): the server
+#: resolves no image for a step there.
+_STARTED_WORKER_LANES = frozenset({"remote", "router"})
+
+
+def _takes_image(lane: str) -> bool:
+    """Whether the server resolves a container image for a step on *lane*."""
+    from umrs.server.step_trust import IMAGELESS_LANES
+
+    return lane not in IMAGELESS_LANES and lane not in _STARTED_WORKER_LANES
+
+
+def _routed_image(spec: dict[str, Any]) -> tuple[Any, str]:
+    """``(hint, reference)`` of *spec* by the runner's own resolution
+    (``workflow_runner._apply_routing_overrides``): the step's
+    ``routing_hints.image`` as written (None: absent) and the image the run
+    records for the step, the hint else the site's platform step image. One
+    function decides it for the run and for the plan."""
+    from umrs.server.workflow_runner import _apply_routing_overrides
+
+    decision: dict[str, Any] = {}
+    hint, _gpu = _apply_routing_overrides(spec, decision)
+    resolved = decision.get("image")
+    return hint, resolved.strip() if isinstance(resolved, str) else ""
+
+
+def _step_image(
+    spec: dict[str, Any], lane: str, known: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """The image *spec* runs in on *lane*, as a plan signs it: the reference
+    the runner resolves (the step's ``routing_hints.image``, else the site's
+    platform step image) and what the site records for that reference, by
+    node architecture. ``digest`` is null when the site records nothing for
+    it, so the plan says that the image is bound by its name only.
+
+    None when the server resolves no image for the step, so that a plan
+    never signs an empty reference: a lane that runs no image, a lane whose
+    workers run the image they were started with
+    (:data:`_STARTED_WORKER_LANES`; an image hint is still checked there, by
+    :func:`_image_refusal`, but it selects nothing), and a step without a
+    hint on a site that names no platform step image. A hint the site does
+    not allow never reaches a plan: :func:`_image_refusal` refuses the quote
+    first, so a signed reference is a non-empty one the site allows."""
+    if not _takes_image(lane):
+        return None
+    _hint, ref = _routed_image(spec)
+    if not ref:
+        return None
+    return {"ref": ref, "digest": _recorded_digest(known.get(ref))}
+
+
+def _image_refusal(specs: list[dict[str, Any]], steps: tuple[StepQuote, ...]) -> str:
+    """The first step whose ``routing_hints.image`` the run would refuse, in
+    the run's own words, or "". It is the runner's rule
+    (``step_trust.step_image_refusal`` over the hint as the runner reads
+    it), so a disallowed, empty or non-text hint is refused when planned and
+    nobody approves a plan whose first step then fails. A manual gate runs
+    no step code and is not checked, as in the run."""
+    from umrs.server.step_trust import step_image_refusal
+
+    pairs = zip(specs, steps, strict=True)
+    refusals = (
+        step_image_refusal(_routed_image(spec)[0], step.lane)
+        for spec, step in pairs
+        if not step.gate
+    )
+    return next((refusal for refusal in refusals if refusal), "")
+
+
 def _step_quote(
-    spec: dict[str, Any], lane: str, topology: StepTopology | None = None
+    spec: dict[str, Any],
+    lane: str,
+    topology: StepTopology | None = None,
+    known: Mapping[str, Any] | None = None,
 ) -> StepQuote:
     from umrs.pipeline_sdk.step import StepPolicy
 
@@ -558,8 +728,9 @@ def _step_quote(
         gpu=gpu,
         gpus=gpus,
         attempt_seconds=_attempt_seconds(policy.timeout_seconds, lane),
-        attempts=1 + policy.max_retries,
+        attempts=step_attempts(spec),
         topology=None if topology is None else topology.resolved(),
+        image=_step_image(spec, lane, known or {}),
     )
 
 
@@ -569,12 +740,15 @@ def _step_quotes(
     lanes: tuple[str, str, str],
 ) -> tuple[StepQuote, ...]:
     """Each step on its lane (*lanes*: source path, uploaded-code lane,
-    template lane) with its resolved topology."""
+    template lane) with its resolved topology and its image. The site's
+    digest file is read once, and only when some step's lane takes an image:
+    a workflow of in-process steps does not load the site for it."""
+    placed = [(spec, _step_lane(spec, *lanes)) for spec in specs]
+    wanted = any(_takes_image(lane) for _spec, lane in placed)
+    known = _known_image_digests() if wanted else {}
     return tuple(
-        _step_quote(
-            spec, _step_lane(spec, *lanes), topologies.get(str(spec.get("name") or ""))
-        )
-        for spec in specs
+        _step_quote(spec, lane, topologies.get(str(spec.get("name") or "")), known)
+        for spec, lane in placed
     )
 
 
@@ -624,12 +798,32 @@ def quote_workflow(workflow_json: dict[str, Any], source_path: str) -> WorkflowQ
     if refusal or uploaded is None:
         return WorkflowQuote(None, None, None, (), refusal or "no lane")
     steps = _step_quotes(specs, topologies, (source_path, uploaded, template))
-    refusal = _topology_refusal(steps)
-    if refusal:
-        return WorkflowQuote(None, None, None, (), refusal)
+    refused = _refused_steps(specs, steps)
+    if refused is not None:
+        return refused
     partition, account = _scheduler_target(steps)
     return WorkflowQuote(
         uploaded, partition, account, steps, endpoints=_endpoint_listing(specs)
+    )
+
+
+def _refused_steps(
+    specs: list[dict[str, Any]], steps: tuple[StepQuote, ...]
+) -> WorkflowQuote | None:
+    """The refused quote of a workflow one of whose steps its lane would not
+    run (typed resources the lane does not render, then an image the site
+    does not allow), or None. An image refusal carries the audit reason the
+    run records for it."""
+    from umrs.audit.step_events import IMAGE_NOT_ALLOWED
+
+    refusal = _topology_refusal(steps)
+    if refusal:
+        return WorkflowQuote(None, None, None, (), refusal)
+    refusal = _image_refusal(specs, steps)
+    if not refusal:
+        return None
+    return WorkflowQuote(
+        None, None, None, (), refusal, refusal_reason=IMAGE_NOT_ALLOWED
     )
 
 
@@ -728,5 +922,6 @@ __all__ = [
     "read_project_plan_policy",
     "sign_plan",
     "stale_fields",
+    "step_attempts",
     "verify_plan",
 ]

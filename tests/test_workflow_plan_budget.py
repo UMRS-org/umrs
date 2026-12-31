@@ -12,6 +12,8 @@ step lane's ledger writes charge.
 - A step with typed resources is priced for its whole allocation, on the
   partition the topology lane takes, and every node of an exclusive
   partition is reserved by the binding write too.
+- A step is counted once for each attempt its retry policy allows: a retry
+  is a new allocation. The plan and the dispatch count the same.
 
 Nothing here reaches a cluster.
 """
@@ -336,6 +338,94 @@ def test_the_dispatch_check_does_not_count_a_step_off_the_hpc_lane(priced, monke
         grant_admission.check_service_run_budget(None, None, run, {})
 
 
+# ── retries: every attempt is a new allocation ────────────────────────────
+
+
+def _retry_s1(tmp_path: Any, retries: int) -> None:
+    """Step s1 (one GPU for 1800 s, half a GPU hour) may be retried."""
+    _rewrite(tmp_path, lambda doc: doc["steps"][0].update(max_retries=retries))
+
+
+def _trigger(client: Any) -> Any:
+    return client.post(
+        "/umrs/workflows/relax/trigger",
+        json={"parameters": {"steps": 3}},
+        headers=_h(project=LISTED),
+    )
+
+
+def test_a_step_whose_attempts_exceed_the_budget_is_refused_when_planned(priced):
+    """One pass of half a GPU hour fits a cap of one hour; the three
+    attempts the step's policy allows are an hour and a half."""
+    client, store, tmp_path = priced
+    _cap(1.0)
+    once = _plan(client)
+    _retry_s1(tmp_path, 2)
+    r = _plan(client)
+    assert (once.status_code, _code(r), store.jobs) == (200, OVER, {})
+    assert "this 1.50" in r.json()["detail"]
+
+
+def test_the_plan_and_the_dispatch_count_the_same_attempts(priced):
+    """Both make one check over the same rows: what the plan refuses the
+    trigger refuses, and what the plan admits the trigger starts."""
+    client, store, tmp_path = priced
+    _retry_s1(tmp_path, 2)
+    _cap(1.4)
+    refused = (_code(_plan(client)), _code(_trigger(client)), len(store.jobs))
+    _cap(1.5)
+    plan = _plan(client)
+    admitted = (plan.status_code, _trigger(client).status_code, len(store.jobs))
+    assert (refused, admitted) == ((OVER, OVER, 0), (200, 200, 1))
+    assert plan.json()["steps"][0]["attempts"] == 3  # the quote names the multiplier
+
+
+def test_a_plan_that_counted_its_retries_commits(priced):
+    client, store, tmp_path = priced
+    _retry_s1(tmp_path, 2)
+    _cap(1.5)
+    r = _commit(client, _plan(client).json(), project=LISTED)
+    assert (r.status_code, len(store.jobs)) == (200, 1), r.text
+
+
+def _priced_rows(monkeypatch, tmp_path: Any, extra: dict[str, Any]) -> tuple[int, int]:
+    """(attempts of the one row, the run's K4 GPU seconds) for step s1."""
+    step = {"name": "s1", "entrypoint": "m:S1", "timeout_seconds": 1800}
+    steps = [{**step, "routing_hints": {"gpu": True}, **extra}]
+    req = _request(monkeypatch, tmp_path, steps)
+    (row,) = intent_proposal.resource_estimates(req)
+    body = {"project": LISTED, "steps": [row]}
+    return row["attempts"], grant_admission.run_estimate_seconds(body, req.profile)
+
+
+def test_a_step_without_retries_is_priced_once_and_a_retried_one_per_attempt(priced, monkeypatch):
+    _client, _store, tmp_path = priced
+    found = (
+        _priced_rows(monkeypatch, tmp_path, {}),
+        _priced_rows(monkeypatch, tmp_path, {"max_retries": 2}),
+    )
+    assert found == ((1, 1800), (3, 3 * 1800))
+
+
+def test_a_row_without_attempts_is_priced_once(priced, monkeypatch):
+    """A signed intent's or a grant's step has no such key."""
+    _client, _store, tmp_path = priced
+    step = {"name": "s1", "entrypoint": "m:S1", "timeout_seconds": 1800}
+    req = _request(monkeypatch, tmp_path, [{**step, "routing_hints": {"gpu": True}}])
+    (row,) = intent_proposal.resource_estimates(req)
+    row.pop("attempts")
+    body = {"project": LISTED, "steps": [row]}
+    assert grant_admission.run_estimate_seconds(body, req.profile) == 1800
+
+
+def test_the_attempts_of_a_step_are_one_more_than_its_retries():
+    from umrs.workflow_plans import step_attempts
+
+    gate = {"gate": True, "max_retries": 5}
+    found = (step_attempts({}), step_attempts({"max_retries": 2}), step_attempts(gate))
+    assert found == (1, 3, 1)
+
+
 def _refused_quote(*_args: Any) -> Any:
     from umrs.workflow_plans import WorkflowQuote
 
@@ -413,3 +503,46 @@ def test_one_node_and_a_shared_partition_keep_their_price():
         whole_allocation(whole, 3),
     )
     assert found == (whole, shared, {"exclusive": True, "max_cpus": 24, "max_gpus": 12})
+
+
+def test_without_a_quote_the_retries_are_still_counted(priced, monkeypatch):
+    """Two attempts of the uploaded step and one of the platform step, half
+    a GPU hour each."""
+    from umrs import workflow_plans
+
+    _client, _store, tmp_path = priced
+    step = {"name": "s1", "entrypoint": "m:S1", "timeout_seconds": 1800}
+    steps = [{**step, "routing_hints": {"gpu": True}, "max_retries": 1}, TEMPLATE]
+    req = _request(monkeypatch, tmp_path, steps)
+    monkeypatch.setattr(grant_admission, "_proposal_request", lambda *_a, **_k: req)
+    monkeypatch.setattr(workflow_plans, "quote_workflow", _refused_quote)
+    _cap(0.6)
+    with pytest.raises(ul.BudgetExceeded, match="this 1.50"):
+        grant_admission.check_service_run_budget(None, None, {"project": LISTED}, {})
+
+
+def test_every_chunk_and_every_attempt_are_priced_together(priced, monkeypatch):
+    """Three chunks, three attempts of half a GPU hour each: four and a half."""
+    from umrs.api import workflow_selection
+
+    client, _store, tmp_path = priced
+    _retry_s1(tmp_path, 2)
+    manifest = {"digest": "d" * 64, "chunks": [1, 1, 1], "items": []}
+    monkeypatch.setattr(workflow_selection, "frozen_manifest", lambda *_a, **_k: manifest)
+    _cap(4.4)
+    over = _plan(client)
+    _cap(4.5)
+    fits = _plan(client)
+    assert (_code(over), fits.status_code) == (OVER, 200), fits.text
+    assert "this 4.50" in over.json()["detail"]
+
+
+@pytest.mark.parametrize("attempts", [-1, 0, "x", "3", True, 2.9, None, [1]])
+def test_a_malformed_attempts_value_prices_the_step_once(priced, monkeypatch, attempts):
+    """Never at nothing, at less than nothing, and never a crash."""
+    _client, _store, tmp_path = priced
+    step = {"name": "s1", "entrypoint": "m:S1", "timeout_seconds": 1800}
+    req = _request(monkeypatch, tmp_path, [{**step, "routing_hints": {"gpu": True}}])
+    (row,) = intent_proposal.resource_estimates(req)
+    body = {"project": LISTED, "steps": [{**row, "attempts": attempts}]}
+    assert grant_admission.run_estimate_seconds(body, req.profile) == 1800

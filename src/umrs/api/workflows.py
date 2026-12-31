@@ -2963,7 +2963,8 @@ def _quote_resolved(
         from ..audit.step_events import LANE_UNAVAILABLE, emit_step_refusal
 
         emit_step_refusal(
-            reason=LANE_UNAVAILABLE,
+            # The run's own reason when the quote names one (an image).
+            reason=getattr(quote, "refusal_reason", "") or LANE_UNAVAILABLE,
             stage="plan",
             actor=resolved.user_id,
             project_id=resolved.verified_project,
@@ -3145,6 +3146,7 @@ def _plan_fields(
         "max_gpu_hours": quote.max_gpu_hours,
         "step_topology": quote.step_topology,
         "delegation": quote.delegation,
+        "step_images": quote.step_images,
     }
 
 
@@ -3342,6 +3344,11 @@ def _plan_has_run(project_id: str, plan_id: str) -> bool:
     return finder is not None and finder(project_id, plan_id) is not None
 
 
+#: Signed values that may differ at a repeated commit of a plan that already
+#: has its run: they describe what the first commit used, not that run.
+_REPLAY_EXEMPT = frozenset({"delegation", "step_images"})
+
+
 def _refuse_stale_plan(
     signed: dict[str, Any], fresh: dict[str, Any], project_id: str, plan_id: str
 ) -> None:
@@ -3352,11 +3359,17 @@ def _refuse_stale_plan(
     original job): a grant ends or is replaced after the run started, and
     the commit below starts nothing for that plan id. The run handler then
     answers as it always did: the run when its grant still admits it, else
-    that admission's refusal; another grant is never that run."""
+    that admission's refusal; another grant is never that run.
+
+    The step images are treated the same (ADR-105 D-4): the site's digest
+    file is rewritten when an image is rolled, which changes nothing about
+    a run that already started, so a repeated commit still answers it. A
+    first commit after the rewrite stays stale."""
     from ..workflow_plans import stale_fields
 
     changed = stale_fields(signed, fresh)
-    if changed == ["delegation"] and _plan_has_run(project_id, plan_id):
+    replayable = bool(changed) and set(changed) <= _REPLAY_EXEMPT
+    if replayable and _plan_has_run(project_id, plan_id):
         return
     if changed:
         _plan_refusal(

@@ -358,16 +358,20 @@ def _typed_resources(
     }
 
 
-def _ledgered_steps(
-    req: ProposalRequest,
-) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+#: A step the budget counts: its spec, its resolved topology (None: untyped)
+#: and the attempts its retry policy allows.
+_Ledgered = tuple[dict[str, Any], dict[str, Any] | None, int]
+
+
+def _ledgered_steps(req: ProposalRequest) -> list[_Ledgered]:
     """The steps a connected-HPC lane runs, each with its resolved topology
-    (None: untyped). Only those lanes write the usage ledger: a platform
-    step that runs in the server's own process reserves nothing, so it is
-    not GPU work of the budget. The lanes are read from the quote, the same
-    answer a plan signs. A workflow the quote refuses or cannot read is not
-    split by lane: every step is counted, as before, and the refusal stays
-    with the code that names it."""
+    (None: untyped) and the attempts its policy allows. Only those lanes
+    write the usage ledger: a platform step that runs in the server's own
+    process reserves nothing, so it is not GPU work of the budget. The lanes
+    and the attempts are read from the quote, the same answer a plan signs.
+    A workflow the quote refuses or cannot read is not split by lane: every
+    step is counted, as before, and the refusal stays with the code that
+    names it."""
     from umrs.workflow_plans import quote_workflow
 
     specs = [s for s in req.workflow_json.get("steps") or [] if isinstance(s, dict)]
@@ -379,18 +383,36 @@ def _ledgered_steps(
     return _on_hpc_lane(specs, None if refused else quote.steps)
 
 
-def _on_hpc_lane(
-    specs: list[dict[str, Any]], quoted: Any
-) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+def _on_hpc_lane(specs: list[dict[str, Any]], quoted: Any) -> list[_Ledgered]:
     """The steps whose quoted lane is an HPC lane (the quote keeps the
     document's order, one row per step); every step, untyped, without a
-    quote (None)."""
+    quote (None). The attempts are the quote's own, or the same rule over
+    the step's spec without one."""
     from umrs.server.step_trust import HPC_LANES
+    from umrs.workflow_plans import step_attempts
 
     if quoted is None:
-        return [(spec, None) for spec in specs]
+        return [(spec, None, step_attempts(spec)) for spec in specs]
     rows = zip(specs, quoted, strict=True)
-    return [(spec, row.topology) for spec, row in rows if row.lane in HPC_LANES]
+    return [
+        (spec, row.topology, row.attempts)
+        for spec, row in rows
+        if row.lane in HPC_LANES
+    ]
+
+
+def _estimate(
+    req: ProposalRequest,
+    step: dict[str, Any],
+    topology: dict[str, Any] | None,
+    attempts: int,
+) -> dict[str, Any]:
+    """One step's routed resources and how often the run may ask for them."""
+    if topology is None:
+        resources = _resources(req, step)
+    else:
+        resources = _typed_resources(req, step, topology)
+    return {**resources, "attempts": attempts}
 
 
 def resource_estimates(req: ProposalRequest) -> list[dict[str, Any]]:
@@ -400,13 +422,14 @@ def resource_estimates(req: ProposalRequest) -> list[dict[str, Any]]:
     The service-account admission budget uses the same K4 choices as an
     intent/grant estimate, but must not inherit the gated lane's restrictions.
     A typed step carries ``nodes`` beside them: its whole allocation.
+
+    Each row also carries ``attempts``, one more than the retries the step's
+    policy allows: a retried step is submitted again and reserves a new
+    allocation each time, so the budget counts the row that many times
+    (ADR-139 D-4). The plan route and the dispatch both price a run from
+    these rows, so they cannot count differently.
     """
-    return [
-        _resources(req, step)
-        if topology is None
-        else _typed_resources(req, step, topology)
-        for step, topology in _ledgered_steps(req)
-    ]
+    return [_estimate(req, *row) for row in _ledgered_steps(req)]
 
 
 # ── inputs ───────────────────────────────────────────────────────────────────

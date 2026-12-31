@@ -4449,7 +4449,7 @@
             "type": "integer"
           },
           "attempts": {
-            "description": "1 + the step's max_retries",
+            "description": "1 + the step's max_retries. On an HPC lane each attempt is a new allocation: the bounds below and the project budget check count the step this many times",
             "title": "Attempts",
             "type": "integer"
           },
@@ -4467,6 +4467,19 @@
             "description": "GPUs per attempt (0 without a GPU)",
             "title": "Gpus",
             "type": "integer"
+          },
+          "image": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The container image the step runs in (ADR-139 D-3): `ref`, the reference as resolved (the step's routing_hints.image, else the site's platform step image), and `digest`, what the site records for it by node architecture ({arch: {image_id, archive_sha256}}), null when it records none; absent for a step the server resolves no image for. Signed in `signed.step_images`: a commit resolves both again and is refused as stale when either differs; the run itself does not check the signed digest again",
+            "title": "Image"
           },
           "lane": {
             "description": "Executor lane the step runs on",
