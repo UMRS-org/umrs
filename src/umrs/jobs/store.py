@@ -2357,7 +2357,9 @@ class JobStore:
         Gives the job its whole budget of tries again (``jobs.tries``) and
         requeues immediately. A fan-out parent requeues its failed and
         cancelled children instead; a child also requeues the children that
-        were cancelled for want of it.
+        were cancelled for want of it. Every requeued row that carries a plan
+        commit's approval is marked as started again in the same transaction
+        (``fan_out.RESTARTED_AT_KEY``): the approval covered its first start.
         Holds advisory lock to prevent races with create_attempt.
         """
         self.get_job(job_id)  # JobNotFoundError
