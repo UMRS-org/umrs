@@ -363,6 +363,34 @@ def test_source_pull_queues_import(umrs, gateway):
     assert reply["files"] == 1
 
 
+def test_source_pull_forwards_recursive_flag(umrs, gateway):
+    gateway.answer = HTTPResult(
+        200, {"status": "queued", "job_id": "job-recursive", "files": 2}
+    )
+
+    _run_success(
+        umrs,
+        "source",
+        "pull",
+        "src-1",
+        "/images",
+        "--bucket",
+        "alice-data",
+        "--recursive",
+    )
+
+    method, url, request = gateway.sent[0]
+    assert method == "POST"
+    assert url == f"{_GATEWAY}/gw/sources/src-1/import"
+    assert json.loads(request.data) == {
+        "paths": ["/images"],
+        "bucket": "alice-data",
+        "prefix": "",
+        "batch_id": None,
+        "recursive": True,
+    }
+
+
 def test_source_pull_reports_import_errors(umrs, gateway):
     gateway.answer = HTTPResult(400, {"detail": "invalid import"})
 
