@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
 from umrs.knowledge.artifact_storage import ArtifactStorage
 
 # ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -87,6 +88,13 @@ class PaginatedFakeS3Client(FakeS3Client):
     def list_objects_v2(self, Bucket: str, Prefix: str, **kwargs) -> dict:
         self.list_calls.append({"Bucket": Bucket, "Prefix": Prefix, **kwargs})
         return self._pages[len(self.list_calls) - 1]
+
+
+class FailingListFakeS3Client(FakeS3Client):
+    """S3 client fake whose listing operation is denied."""
+
+    def list_objects_v2(self, **_kwargs) -> dict:
+        raise self.exceptions.ClientError({"Code": "AccessDenied"}, "ListObjectsV2")
 
 
 PROJECT_ID = "test-project"
@@ -237,6 +245,14 @@ class TestListArtifacts:
         storage = _storage()
         result = storage.get_all_artifacts(PROJECT_ID)
         assert result == []
+
+    def test_list_propagates_store_errors(self) -> None:
+        storage = ArtifactStorage(FailingListFakeS3Client(), "test-bucket")
+
+        with pytest.raises(FakeS3Client.exceptions.ClientError) as exc_info:
+            storage.get_all_artifacts(PROJECT_ID)
+
+        assert exc_info.value.response["Error"]["Code"] == "AccessDenied"
 
     def test_list_returns_hashes_and_sizes(self) -> None:
         storage = _storage()
