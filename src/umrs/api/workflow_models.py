@@ -316,7 +316,14 @@ class WorkflowPlanStep(_OpenModel):
         ...,
         description="Wall bound of one attempt (the HPC --time, else the step timeout)",
     )
-    attempts: int = Field(..., description="1 + the step's max_retries")
+    attempts: int = Field(
+        ...,
+        description=(
+            "1 + the step's max_retries. On an HPC lane each attempt is a new "
+            "allocation: the bounds below and the project budget check count "
+            "the step this many times"
+        ),
+    )
     max_wall_seconds: int = Field(..., description="attempt_seconds x attempts")
     topology: dict[str, Any] | None = Field(
         default=None,
@@ -325,6 +332,19 @@ class WorkflowPlanStep(_OpenModel):
             "gpus_per_node, ranks_per_node, cpus_per_task, launcher, parallelism "
             "and the calculated total_gpus and world_size; absent for a "
             "single-node request. Signed in `signed.step_topology`"
+        ),
+    )
+    image: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The container image the step runs in (ADR-139 D-3): `ref`, the "
+            "reference as resolved (the step's routing_hints.image, else the "
+            "site's platform step image), and `digest`, what the site records "
+            "for it by node architecture ({arch: {image_id, archive_sha256}}), "
+            "null when it records none; absent for a step the server resolves "
+            "no image for. Signed in `signed.step_images`: a commit resolves "
+            "both again and is refused as stale when either differs; the run "
+            "itself does not check the signed digest again"
         ),
     )
 

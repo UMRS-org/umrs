@@ -334,7 +334,12 @@ def run_estimate_seconds(body: dict[str, Any], profile: dict[str, Any]) -> int:
 
     A service step with typed resources names its ``nodes``: on an exclusive
     partition it is charged for every node it holds, as the step lane's
-    ledger write is. A signed intent or grant step has no such key."""
+    ledger write is. A service step also names its ``attempts``: each retry
+    its policy allows is a new allocation, so the step is counted that many
+    times, the most the run may reserve for it. A signed intent or grant
+    step has neither key: a run under the person's own account takes one
+    attempt. A run the server dispatches again after it crashed is not
+    counted."""
     from umrs.hpc_accounts.usage_ledger import LedgerUnavailable, estimate
     from umrs.server.step_ledger import whole_allocation
 
@@ -350,8 +355,19 @@ def run_estimate_seconds(body: dict[str, Any], profile: dict[str, Any]) -> int:
             raise LedgerUnavailable(
                 f"site profile partition {step.get('partition')!r} is unavailable or invalid"
             ) from exc
-        total += res.gpus * res.time_s
+        total += res.gpus * res.time_s * _row_attempts(step)
     return total
+
+
+def _row_attempts(step: dict[str, Any]) -> int:
+    """How often the budget counts *step*: its ``attempts`` when that is a
+    whole number of at least one, else once. A missing or malformed value
+    never prices a step at nothing, at less than nothing, or fails the
+    check."""
+    attempts = step.get("attempts")
+    if isinstance(attempts, bool) or not isinstance(attempts, int):
+        return 1
+    return max(1, attempts)
 
 
 def check_run_budget(body: dict[str, Any], profile: dict[str, Any]) -> None:
@@ -369,6 +385,12 @@ def check_service_run_budget(
 
     Legacy uncapped projects do not need a pricing context. Capped projects
     use the service site's K4 resources, never gated-user requirements.
+
+    The estimate is the worst case the workflow allows: every step times the
+    attempts of its retry policy, every chunk of a chunked selection. A plan
+    and the dispatch both call this, so a plan that passes is not refused at
+    its commit for retries it already counted. The check stays advisory:
+    each attempt's own ledger write is the binding one.
     """
     from umrs.hpc_accounts.usage_ledger import (
         LedgerUnavailable,
