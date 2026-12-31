@@ -11,8 +11,10 @@ import asyncio
 
 import pytest
 from umrs.knowledge.embedding_spaces import (
+    CODE_MODALITY,
     COLUMNS,
     EmbeddingSpace,
+    EmbeddingSpaceError,
     UnregisteredEmbeddingModel,
     space_to_row,
 )
@@ -68,8 +70,18 @@ def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
+def _registered_space(model_name="test-encoder", *, modalities=("text",), dimension=2):
+    space = EmbeddingSpace(
+        space_id="canonical_test",
+        model_name=model_name,
+        dimension=dimension,
+        modalities=modalities,
+    )
+    return dict(zip(COLUMNS, space_to_row(space), strict=True))
+
+
 def test_upsert_node_embedding_emits_cast_and_conflict():
-    conn = _Conn()
+    conn = _Conn([_registered_space("e5-large", dimension=3)])
     store = KnowledgeStore(_Pool(conn))
     _run(
         store.upsert_node_embedding(
@@ -101,7 +113,12 @@ def test_node_embedding_modality_migration():
 
 
 def test_upsert_node_embedding_records_modality():
-    conn = _Conn()
+    conn = _Conn(
+        [
+            _registered_space("image-encoder", modalities=("image",), dimension=3),
+            _registered_space("text-encoder"),
+        ]
+    )
     store = KnowledgeStore(_Pool(conn))
     _run(
         store.upsert_node_embedding(
@@ -130,6 +147,43 @@ def test_upsert_node_embedding_records_modality():
     _run(store.upsert_node_embedding("node-text-1", "text-encoder", [1.0, 0.0]))
     _, default_params = conn.executed[1]
     assert default_params[-1] == "text"
+
+
+def test_upsert_node_embedding_refuses_unregistered_model(monkeypatch):
+    monkeypatch.setattr("umrs.knowledge.store.site_embedding_spaces", lambda: [])
+    conn = _Conn()
+    store = KnowledgeStore(_Pool(conn))
+
+    with pytest.raises(UnregisteredEmbeddingModel):
+        _run(store.upsert_node_embedding("node-1", "unknown-encoder", [1.0, 0.0]))
+
+    assert conn.executed == []
+
+
+def test_upsert_node_embedding_refuses_cross_modality_vector():
+    conn = _Conn([_registered_space()])
+    store = KnowledgeStore(_Pool(conn))
+
+    with pytest.raises(EmbeddingSpaceError) as caught:
+        _run(
+            store.upsert_node_embedding(
+                "node-1", "test-encoder", [1.0, 0.0], modality="image"
+            )
+        )
+
+    assert caught.value.code == CODE_MODALITY
+    assert conn.executed == []
+
+
+def test_upsert_node_embedding_label_vector_bypasses_dense_space_registry(monkeypatch):
+    monkeypatch.setattr("umrs.knowledge.store.site_embedding_spaces", lambda: [])
+    conn = _Conn()
+    store = KnowledgeStore(_Pool(conn))
+
+    _run(store.upsert_node_embedding("node-label-1", "test-encoder#label", [1.0, 0.0]))
+
+    assert len(conn.executed) == 1
+    assert conn.registry_fetched == []
 
 
 def test_nearest_node_ids_scopes_by_project_and_model():

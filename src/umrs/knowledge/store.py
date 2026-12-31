@@ -25,7 +25,8 @@ from typing import Any
 from umrs.scopes.visibility import ReadScope
 
 from .actors import keep_established_sql, row_written
-from .embedding_space_guard import read_spaces
+from .embedding_space_guard import read_spaces, require_writer_space
+from .embedding_space_site import site_embedding_spaces
 from .embedding_spaces import require_space, space_filter_sql, vector_cast_sql
 from .graph_registry import default_graph_id
 from .retrieval.ann import covering
@@ -1927,6 +1928,11 @@ class KnowledgeStore:
                 updated_at   = now()
             """
         async with self._using(conn) as db:
+            # Label vectors belong to entity resolution, not a dense space.
+            if not model_name.endswith("#label"):
+                await require_writer_space(
+                    db, model_name, site_spaces=site_embedding_spaces, modality=modality
+                )
             await db.execute(
                 sql,
                 node_id,
