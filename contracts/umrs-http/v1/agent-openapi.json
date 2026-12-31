@@ -1475,6 +1475,14 @@
             "title": "Status",
             "type": "string"
           },
+          "step_cancellations": {
+            "description": "Only for a cancelled workflow run: the cancel record of each Slurm job of a step the step lane sent a scancel for, at most 50; a warning under cancellation says when they cannot be read",
+            "items": {
+              "$ref": "#/components/schemas/ReceiptStepCancellation"
+            },
+            "title": "Step Cancellations",
+            "type": "array"
+          },
           "warnings": {
             "items": {
               "$ref": "#/components/schemas/ReceiptWarning"
@@ -2664,6 +2672,99 @@
           }
         },
         "title": "ReceiptOutput",
+        "type": "object"
+      },
+      "ReceiptStepCancellation": {
+        "description": "The cancel record of one Slurm job of a run's step (ADR-139 D-5).",
+        "properties": {
+          "acknowledged_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledged At"
+          },
+          "cause": {
+            "anyOf": [
+              {
+                "enum": [
+                  "run_cancelled",
+                  "lane"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "run_cancelled: the scancel was sent for the run's cancel. lane: the step lane sent it on its own (a step deadline, a newer attempt). null: not recorded",
+            "title": "Cause"
+          },
+          "confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed At"
+          },
+          "requested_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested At"
+          },
+          "scheduler_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scheduler Job Id"
+          },
+          "state": {
+            "description": "cancel_requested, cancel_acknowledged or cancelled",
+            "title": "State",
+            "type": "string"
+          },
+          "step": {
+            "description": "The step's name, at most 200 characters",
+            "title": "Step",
+            "type": "string"
+          },
+          "witness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The scheduler state that confirmed the end; null while nothing has",
+            "title": "Witness"
+          }
+        },
+        "required": [
+          "step",
+          "state"
+        ],
+        "title": "ReceiptStepCancellation",
         "type": "object"
       },
       "ReceiptWarning": {
@@ -5688,7 +5789,7 @@
     },
     "/umrs/jobs/{job_id}/receipt": {
       "get": {
-        "description": "ADR-105 D-10: the job, its commit attempt's stored outputs (and whether each is ingested), its artifact-registry and a2l rows, and the knowledge ingest and understand jobs it chained, joined at read time. References only (ids, URIs, hashes), never content; a section that cannot be read is named in warnings. A native build adds `build`: what was signed, what UMRS recorded and what the job itself reported, kept apart; the last is the job's own word. ADR-139 D-6: who started the job (an approver and plan id only for a job a plan commit provably started and no retry or reproduce started again; a warning says why one is not shown) and the stored cancel record. Another user's job answers 404 like an unknown id.",
+        "description": "ADR-105 D-10: the job, its commit attempt's stored outputs (and whether each is ingested), its artifact-registry and a2l rows, and the knowledge ingest and understand jobs it chained, joined at read time. References only (ids, URIs, hashes), never content; a section that cannot be read is named in warnings. A native build adds `build`: what was signed, what UMRS recorded and what the job itself reported, kept apart; the last is the job's own word. ADR-139 D-6: who started the job (an approver and plan id only for a job a plan commit provably started and no retry or reproduce started again; a warning says why one is not shown) and the stored cancel record; a cancelled workflow run adds `step_cancellations`, the cancel record of each Slurm job of its steps. Another user's job answers 404 like an unknown id.",
         "operationId": "job_receipt",
         "parameters": [
           {

@@ -57,6 +57,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, BinaryIO, ClassVar
 
 from umrs.jobs.cancel_record import (
@@ -65,8 +66,10 @@ from umrs.jobs.cancel_record import (
     CAUSE_LANE,
     CAUSE_RUN_CANCELLED,
     advance,
+    awaits_witness,
     opened,
 )
+from umrs.jobs.hpc_script_cancel import FOLLOW_UP_MAX_AGE
 from umrs.orchestrator import partition_choice as pc
 from umrs.orchestrator.ssh_control import SSHControlConfig, SSHControlManager
 from umrs.pipeline_sdk.step import StepContext, StepResult
@@ -1824,6 +1827,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         step: str,
         *facts: dict[str, Any],
         for_retry: bool = False,
+        ended: dict[str, str] | None = None,
     ) -> bool:
         """End what an ended (or refused) run left of one step on the
         cluster: every recorded job of the step still queued or running is
@@ -1834,18 +1838,26 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
         jobs (one per workdir). Works with the lane switched off: a kill
         switch must still kill. True when nothing is left. A gated job
         (ADR-112 B2: its ``transport`` is ``gated:*``) is reaped through that
-        person's gate."""
+        person's gate. *ended*, when given, receives the final state of the
+        helper lane's jobs whose cancel record still waits for its witness
+        (:meth:`_note_ends`)."""
         gated = [f for f in facts if _is_gated(f)]
         helper = [f for f in facts if not _is_gated(f)]
         done = _reap_gated(gated, for_retry) if gated else True
         if gated and not helper:
             return done
-        return (
-            self._reap_helper_step(run_id, step, *helper, for_retry=for_retry) and done
+        reaped = self._reap_helper_step(
+            run_id, step, *helper, for_retry=for_retry, ended=ended
         )
+        return reaped and done
 
     def _reap_helper_step(
-        self, run_id: str, step: str, *facts: dict[str, Any], for_retry: bool = False
+        self,
+        run_id: str,
+        step: str,
+        *facts: dict[str, Any],
+        for_retry: bool = False,
+        ended: dict[str, str] | None = None,
     ) -> bool:
         """:meth:`reap_step` for the helper lane's jobs."""
         jobs = [_recorded_job(run_id, step, f) for f in facts]
@@ -1862,7 +1874,42 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             complete = len(targets) == len(jobs)
         # every one: no short circuit
         done = [self._reap_found(f, for_retry) for f in targets]
+        self._note_ends(targets, facts, ended)
         return complete and all(done)
+
+    def _note_ends(
+        self,
+        targets: list[_FoundJob],
+        facts: tuple[dict[str, Any], ...],
+        ended: dict[str, str] | None,
+    ) -> None:
+        """Into *ended*, by job id, the final state of each recorded job
+        whose cancel Slurm accepted and whose end nobody recorded (ADR-139
+        D-5): the settle thread that would have recorded it gave up or died
+        with its process, and this reap is the next that sees the job. Only
+        a record acknowledged within the follow-up's bound is asked about. A
+        job this process still chases is left to that thread, which records
+        the end itself."""
+        if ended is None:
+            return
+        since = datetime.now(timezone.utc) - FOLLOW_UP_MAX_AGE
+        waiting = {
+            str(f.get("job_id") or "")
+            for f in facts
+            if awaits_witness(f.get(CANCEL_KEY), since)
+        }
+        for found in targets:
+            if found.job_id in waiting and not _settling(found.job_id):
+                ended.update(self._final_state(found))
+
+    def _final_state(self, found: _FoundJob) -> dict[str, str]:
+        """The final state of *found* under its job id, empty while it has
+        none: the state the reap's listing gave, else (a job the reap just
+        chased) one status read. An unreadable state is no end."""
+        state = found.state
+        if state not in TERMINAL_STATES:
+            state = self._job_state(found.job_id)
+        return {found.job_id: state} if state in TERMINAL_STATES else {}
 
     def _reap_targets(self, jobs: list[_StepJob]) -> list[_FoundJob]:
         """The listed jobs (find-jobs) whose workdir or id the record names,
