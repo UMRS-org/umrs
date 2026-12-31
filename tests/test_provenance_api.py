@@ -195,3 +195,26 @@ def test_list_provenance_total_fallback_counts_beyond_returned_page() -> None:
             for offset in (0, 100, 200)
         ],
     ]
+
+
+def test_list_provenance_total_rejects_repeated_full_page() -> None:
+    full_page = [_job(f"job-{index}", minutes=index) for index in range(100)]
+    store = _Store(full_page)
+    store.count_jobs = None
+    fallback_offsets = []
+    list_jobs = store.list_jobs
+
+    def repeating_list_jobs(**kwargs):
+        if kwargs["limit"] != 100:
+            return list_jobs(**kwargs)
+        if len(fallback_offsets) == 2:
+            raise AssertionError("a third fallback page must not be requested")
+        fallback_offsets.append(kwargs["offset"])
+        return full_page
+
+    store.list_jobs = repeating_list_jobs
+
+    with pytest.raises(RuntimeError, match="same full page"):
+        _client(store).get("/umrs/provenance")
+
+    assert fallback_offsets == [0, 100]
