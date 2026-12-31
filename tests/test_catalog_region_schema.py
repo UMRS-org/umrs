@@ -176,3 +176,60 @@ def test_zero_length_and_negative_anchors_remain_valid() -> None:
     for anchor in valid_anchors:
         region = CatalogRegion.from_dict(payload | anchor)
         assert CatalogRegion.from_dict(region.to_dict()) == region
+
+
+def test_region_addressing_vocabularies_round_trip() -> None:
+    payload = {
+        "region_id": "region-0001",
+        "node_id": "node-media",
+        "content_sha256": "a" * 64,
+        "region_kind": "media",
+        "region_index": 2,
+    }
+    region_kinds = (
+        "interval",
+        "frame",
+        "bbox",
+        "interval_bbox",
+        "polygon",
+        "mask",
+        "slice_range",
+        "tile",
+        "voxel_box",
+        "rows",
+        "text_span",
+        "media",
+    )
+    for region_kind in region_kinds:
+        region = CatalogRegion.from_dict(payload | {"region_kind": region_kind})
+        assert CatalogRegion.from_dict(region.to_dict()) == region
+
+    for role in ("observation", "annotation", "prediction", "ground_truth"):
+        region = CatalogRegion.from_dict(payload | {"attrs": {"role": role}})
+        assert CatalogRegion.from_dict(region.to_dict()) == region
+
+    for time_basis in ("seconds", "media_seconds"):
+        region = CatalogRegion.from_dict(payload | {"time_basis": time_basis})
+        assert CatalogRegion.from_dict(region.to_dict()) == region
+
+
+def test_region_rejects_unknown_addressing_vocabularies() -> None:
+    payload = {
+        "region_id": "region-0001",
+        "node_id": "node-media",
+        "content_sha256": "a" * 64,
+        "region_kind": "media",
+        "region_index": 2,
+    }
+    invalid_values = (
+        ("region_kind", {"region_kind": "unknown-kind"}),
+        ("region_kind", {"region_kind": None}),
+        ("role", {"attrs": {"role": "unknown-role"}}),
+        ("time_basis", {"time_basis": "unknown-basis"}),
+    )
+
+    for field_name, override in invalid_values:
+        with pytest.raises(ValueError, match=field_name):
+            CatalogRegion.from_dict(payload | override)
+        with pytest.raises(ValueError, match=field_name):
+            CatalogRegion(**(payload | override))
