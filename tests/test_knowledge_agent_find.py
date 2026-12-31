@@ -1032,6 +1032,26 @@ def test_find_filters_sorts_and_relates_pg(seeded: Seeded, monkeypatch: Any) -> 
     assert got == [expected for _, expected in _FIND_CASES]
 
 
+@needs_pg
+def test_numeric_attribute_sort_orders_values_and_cursor_pages_pg(
+    seeded: Seeded, monkeypatch: Any
+) -> None:
+    seeded.insert(
+        [
+            seeded.node("n2", "r4:Video", attrs={"r4:frameRate": 2}),
+            seeded.node("n10", "r4:Video", attrs={"r4:frameRate": 10}),
+        ],
+        [],
+    )
+    client = seeded.client(monkeypatch)
+    body = {"class": "r4:Asset", "sort": "r4:frameRate", "limit": 1}
+    # d1 has no frameRate and i1 has legacy text: both sort last without a cast error.
+    ascending = _walk_pages(seeded, client, body)
+    descending = _walk_pages(seeded, client, {**body, "sort": "-r4:frameRate"})
+    assert ascending["ids"] == ["n2", "n10", "v1", "v2", "d1", "i1"]
+    assert descending["ids"] == ["v2", "v1", "n10", "n2", "d1", "i1"]
+
+
 async def _seed_near_regions(conn: Any, seed: Seeded) -> None:
     mirror_key = f"projects/{seed.project}/near-mirror"
     await conn.execute(
