@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import statistics
 import zlib
+from dataclasses import replace
 
 import pytest
 from umrs.knowledge.embedding_spaces import BUNDLED_SPACE, EmbeddingSpace, space_to_row
@@ -174,7 +175,10 @@ def test_probes_from_a_different_registered_space_with_the_same_basename_are_ref
     probe = EmbeddingSpace(space_id="probe_space", model_name="/models/probe/shared", dimension=2)
     pool = _Pool(spaces=[query, probe])
 
-    assert null_for(pool, _spec(), _Encoder(model=probe.model_name), query.model_name, vectors=500) is None
+    assert (
+        null_for(pool, _spec(), _Encoder(model=probe.model_name), query.model_name, vectors=500)
+        is None
+    )
     assert not any("unnest(" in sql for sql, _params in pool.calls)
 
 
@@ -209,7 +213,7 @@ def test_null_reads_use_registered_space_predicate():
     assert "e.model_name = %s" not in count[0] + probe[0]
     assert "(e.embedding)::vector(3)" in probe[0]
     assert "(t.v::vector)::vector(3)" in probe[0]
-    assert count[1] == probe[1][:-2]
+    assert count[1] == probe[1][1:-2]
     assert (probe[1][-2], len(probe[1][-1])) == (list(range(30)), 30)
 
 
@@ -222,20 +226,15 @@ def _assert_modality_count_reads(pools):
     ]
     scope_params = ("p1", "", [])
     assert [params for _sql, params in calls] == [
-        ("text", *scope_params),
-        ("text", *scope_params),
+        scope_params,
+        scope_params,
         ("image", *scope_params),
     ]
-    assert all("e.modality = %s" in sql for sql, _params in calls)
+    assert ["e.modality = %s" in sql for sql, _params in calls] == [False, False, True]
 
 
 def _assert_modality_probe_reads(pools):
-    calls = [
-        (sql, params)
-        for pool in pools
-        for sql, params in pool.calls
-        if "unnest(" in sql
-    ]
+    calls = [(sql, params) for pool in pools for sql, params in pool.calls if "unnest(" in sql]
     assert len(calls) == 2
     literals = ["[1.0," + repr(float(i)) + "]" for i in range(30)]
     scope_params = ("p1", "", [])
@@ -248,7 +247,10 @@ def test_modality_scopes_null_calibration():
     model = "/models/e5-base-v2"
     text_spec, image_spec = _spec(modality="text"), _spec(modality="image")
     text_pool = _Pool()
-    image_pool = _Pool(cosines=_other_cosines())
+    image_pool = _Pool(
+        spaces=[replace(BUNDLED_SPACE, modalities=("text", "image"))],
+        cosines=_other_cosines(),
+    )
     encode = _Encoder(model=model)
 
     text_null = null_for(text_pool, text_spec, encode, model)
@@ -274,7 +276,11 @@ def test_the_cache_separates_resolved_spaces_with_the_same_model_basename():
     second_pool = _Pool(spaces=[second_space], cosines=[value + 0.01 for value in _COSINES])
 
     first = null_for(
-        first_pool, _spec(), _Encoder(model=first_space.model_name), first_space.model_name, vectors=500
+        first_pool,
+        _spec(),
+        _Encoder(model=first_space.model_name),
+        first_space.model_name,
+        vectors=500,
     )
     second = null_for(
         second_pool,
@@ -310,10 +316,8 @@ def test_the_cli_prints_the_null_of_a_project(capsys):
 
 
 def test_cli_forwards_requested_modality(capsys):
-    pool = _Pool()
-    code = calibrate.main(
-        ["--project", "p1", "--modality", "image"], pool=pool, encode=_Encoder()
-    )
+    pool = _Pool(spaces=[replace(BUNDLED_SPACE, modalities=("text", "image"))])
+    code = calibrate.main(["--project", "p1", "--modality", "image"], pool=pool, encode=_Encoder())
     out = json.loads(capsys.readouterr().out)
 
     assert code == 0 and out["modality"] == "image"

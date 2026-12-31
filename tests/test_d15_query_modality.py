@@ -16,9 +16,7 @@ def _run_text_query(monkeypatch, space):
 
     monkeypatch.setattr(dense.ann, "query_space", lambda _pool, _model: space)
     monkeypatch.setattr(dense, "query_rows", query_rows)
-    spec = RetrieveSpec(
-        queries=("q",), project_id="p1", graph_ids=("g1",), modality="text"
-    )
+    spec = RetrieveSpec(queries=("q",), project_id="p1", graph_ids=("g1",), modality="text")
     lane = dense.dense_lane(object(), [[1.0, 0.0]], space.model_name, spec, limit=5)
     return lane, calls
 
@@ -52,5 +50,9 @@ def test_dense_query_allows_declared_modality(monkeypatch):
     assert len(calls) == 2
     count_sql, count_params = calls[0]
     ann_sql, ann_params = calls[1]
-    assert "count(*)" in count_sql and count_params[0] == "text"
-    assert "<=>" in ann_sql and ann_params[1] == "text"
+    # A single-modality space's read names the modality as a literal, the
+    # same predicate as its index, and binds none (task 5512).
+    literal = "e.modality = 'text'"
+    assert "count(*)" in count_sql and literal in count_sql
+    assert "<=>" in ann_sql and literal in ann_sql
+    assert "text" not in [*count_params, *ann_params]
