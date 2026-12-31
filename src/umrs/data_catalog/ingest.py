@@ -112,7 +112,12 @@ def ingest_object(
         and existing.object_etag == object_etag
         and existing.state == CatalogState.READY
     ):
-        return {"action": "skipped", "reason": "already_ready", "s3_key": s3_key}
+        return {
+            "action": "skipped",
+            "reason": "already_ready",
+            "s3_key": s3_key,
+            "content_sha256": existing.content_sha256,
+        }
 
     try:
         live_etag = get_object_etag(s3_client, bucket, s3_key)
@@ -222,6 +227,7 @@ def ingest_object(
         "has_extracted_text": bool(extracted_ref),
         "sampled_bytes": len(content),
         "total_size": total_size,
+        "content_sha256": content_sha256,
     }
 
 

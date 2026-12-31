@@ -44,6 +44,7 @@ class IngestionResult:
     total_size: int = 0
     error: str | None = None
     logical_path: str | None = None
+    content_sha256: str | None = None
 
 
 @dataclass
@@ -372,6 +373,7 @@ def ingest_object(
         "sampled_bytes": result.sampled_bytes,
         "total_size": result.total_size,
         "error": result.error,
+        "content_sha256": result.content_sha256,
     }
 
 
@@ -401,6 +403,7 @@ def _result_from_metrics(
         sampled_bytes=int(metrics.get("sampled_bytes") or 0),
         total_size=int(metrics.get("total_size") or 0),
         logical_path=metrics.get("logical_path"),
+        content_sha256=metrics.get("content_sha256"),
     )
 
 
