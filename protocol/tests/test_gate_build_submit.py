@@ -61,11 +61,16 @@ def test_the_gate_writes_the_checksum_list_and_the_script(world: kit.World) -> N
         listing.decode().splitlines()[0]
         == f"{kit.sha(kit.SRC['CMakeLists.txt'])}  ./CMakeLists.txt"
     )
-    assert hashlib.sha256(listing).hexdigest() in script
     assert script.startswith("#!/bin/bash -p\n#SBATCH --job-name=umrs-gated-")
-    assert not (base / "input.json").exists() and not (base / "in" / "manifest.json").exists()
-    assert '[[ ! -e "${_p}" && ! -L "${_p}" ]] || _no absent' in script
-    assert str(world.home) in script and str(base.parent) in script
+    held = (
+        hashlib.sha256(listing).hexdigest(),
+        '[[ ! -e "${_p}" && ! -L "${_p}" ]] || _no absent',
+        str(world.home),
+        str(base.parent),
+    )
+    assert list(filter(script.__contains__, held)) == list(held)
+    absent = ((base / "input.json").exists(), (base / "in" / "manifest.json").exists())
+    assert absent == (False, False)
 
 
 def test_later_verbs_read_a_build_like_a_run(world: kit.World) -> None:
