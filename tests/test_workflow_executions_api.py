@@ -358,6 +358,37 @@ def test_a_stopped_run_is_as_far_as_its_least_advanced_step_job(
     assert _cancel(client, record.execution_id)["cancel_state"] == cancel_state
 
 
+def _status(client, execution_id: str) -> dict:
+    response = client.get(
+        f"/umrs/workflows/executions/{execution_id}", headers=_auth_headers()
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["execution"]
+
+
+def test_the_status_of_a_run_says_how_far_its_cancel_got(client):
+    """The status read follows the same records as the cancel answer, so a
+    step job confirmed after the answer shows there."""
+    record = _run_record()
+    before = "cancel_state" in _status(client, record.execution_id)
+    _cancel(client, record.execution_id)
+    states = [_status(client, record.execution_id)["cancel_state"]]
+    for state in ("cancel_acknowledged", "cancelled"):
+        job = {"job_id": "41", "cancel": {"state": state}}
+        record.update_step_entry("s1", "slurm_jobs", "/w/a", job)
+        record.update(status="cancelled")
+        states.append(_status(client, record.execution_id)["cancel_state"])
+    assert (before, states) == (
+        False,
+        ["cancel_requested", "cancel_acknowledged", "cancelled"],
+    )
+
+
+def test_the_status_of_a_run_that_ended_on_its_own_has_no_cancel_state(client):
+    record = _run_record("succeeded")
+    assert "cancel_state" not in _status(client, record.execution_id)
+
+
 @pytest.mark.parametrize(
     ("attempts", "cancel_state"),
     [([], "cancelled"), (None, "cancel_requested")],

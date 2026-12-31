@@ -25,11 +25,13 @@ import threading
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple
 
 from umrs.shared.slurm_accounting import TERMINAL_STATES
 
 from .cancel_record import (
+    ACKNOWLEDGED,
     CANCEL_KEY,
     NOT_SUBMITTED,
     Requester,
@@ -47,6 +49,13 @@ _TIMEOUT_S = 20
 #: What accounting may take on top, per cluster: it only adds the witness,
 #: and a slow slurmdbd must not cost the answer scancel already gave.
 _ACCOUNTING_TIMEOUT_S = 5
+#: How long after Slurm accepted a cancel its accounting is still asked for
+#: the end (:func:`follow_up`). A record older than this stays as it is.
+FOLLOW_UP_MAX_AGE = timedelta(hours=24)
+#: How many records one follow-up asks about.
+FOLLOW_UP_BATCH = 50
+#: The whole time one follow-up may wait for the login and for accounting.
+_FOLLOW_UP_TIMEOUT_S = 20
 #: How many jobs the answer names.
 _NAMED = 5
 THREAD_NAME = "hpc-script-cancel"
@@ -397,9 +406,127 @@ def stop_scripts(
     return stop_and_record(store, cancelled, wait=wait, requester=requester).note
 
 
+class _Waiting(NamedTuple):
+    """An attempt whose cancel Slurm accepted and whose end is not known."""
+
+    attempt_id: str
+    record: dict[str, Any]
+    job: SlurmJob
+
+
+def _acknowledged_since(record: dict[str, Any], since: datetime) -> bool:
+    """Slurm accepted the cancel of *record* at or after *since*; a time
+    that cannot be read counts as too old."""
+    try:
+        at = datetime.fromisoformat(str(record.get("acknowledged_at")))
+    except ValueError:
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at >= since
+
+
+def _unconfirmed(attempt: JobAttempt) -> _Waiting | None:
+    """*attempt* as one to ask accounting about: its record is acknowledged,
+    has no witness yet and names the Slurm job the attempt was given. A
+    record whose scancel was refused is only requested and is never asked
+    about: accounting cannot say that this cancel ended the job."""
+    record = (attempt.metrics or {}).get(CANCEL_KEY)
+    slurm_job = slurm_job_of(attempt.backend_ref)
+    if not isinstance(record, dict) or slurm_job is None:
+        return None
+    if record.get("state") != ACKNOWLEDGED or record.get("witness"):
+        return None
+    if record.get("scheduler_job_id") != slurm_job.id:
+        return None
+    return _Waiting(attempt.attempt_id, record, slurm_job)
+
+
+def _waiting(store: Any, now: datetime) -> list[_Waiting]:
+    """The records to ask about now, with two reads: the attempts with an
+    acknowledged record of the scripts cancelled within the bound, and their
+    jobs (a job that ran at another site is not asked about here: the same
+    id names another job on this site's Slurm)."""
+    since = now - FOLLOW_UP_MAX_AGE
+    attempts = store.get_cancel_acknowledged_attempts(since, FOLLOW_UP_BATCH)
+    attempts = list(attempts)[:FOLLOW_UP_BATCH]
+    jobs = store.get_jobs_batch(sorted({attempt.job_id for attempt in attempts}))
+    found = []
+    for attempt in attempts:
+        job, waiting = jobs.get(attempt.job_id), _unconfirmed(attempt)
+        if job is None or waiting is None or _elsewhere(store, job, attempt):
+            continue
+        if _acknowledged_since(waiting.record, since):
+            found.append(waiting)
+    return found
+
+
+async def _ended(jobs: list[SlurmJob]) -> dict[SlurmJob, str]:
+    """The accounting state of those of *jobs* that ended, with one sacct
+    per cluster for all of them."""
+    from . import hpc_script
+
+    ssh = await hpc_script._default_ssh_factory()
+    ended: dict[SlurmJob, str] = {}
+    for cluster in sorted({job.cluster for job in jobs}):
+        ids = sorted({job.id for job in jobs if job.cluster == cluster})
+        states = await _accounting(ssh, ids, cluster)
+        ended.update({SlurmJob(id_, cluster): state for id_, state in states.items()})
+    return ended
+
+
+async def _follow_up(store: Any, now: datetime) -> int:
+    waiting = _waiting(store, now)
+    if not waiting:
+        return 0
+    asked = _ended([found.job for found in waiting])
+    ended = await asyncio.wait_for(asked, _FOLLOW_UP_TIMEOUT_S)
+    moved = 0
+    for found in waiting:
+        witness = ended.get(found.job, "")
+        if witness:
+            note = f"{found.job} ended: accounting reports {witness}"
+            record = advance(found.record, witness=witness, at=now)
+            _keep_one(store, found.attempt_id, note, record)
+            moved += 1
+    return moved
+
+
+async def follow_up(store: Any, *, now: datetime | None = None) -> int:
+    """Ask accounting again about the scripts whose cancel Slurm accepted
+    and whose end it had not reported when the cancel was answered, and move
+    their records on (``cancel_record.advance``); how many got a witness.
+
+    The rule stays the record's: a job that accounting reports ``CANCELLED``
+    becomes ``cancelled``; one that ended in another way gets that state as
+    its witness and stays ``cancel_acknowledged``; one still running is left
+    alone and asked about again. The status detail of the attempt is
+    replaced by what accounting said.
+
+    Bounded: only records acknowledged within :data:`FOLLOW_UP_MAX_AGE`
+    (after it a record stays ``cancel_acknowledged`` for good: accounting is
+    not asked about it any more), at most :data:`FOLLOW_UP_BATCH` records,
+    the newest cancel first, one sacct per cluster for all of them, and
+    :data:`_FOLLOW_UP_TIMEOUT_S` for the whole. Nothing is announced: the
+    job's cancel event was sent when it was cancelled, and a watcher takes
+    every job event for the job's end. Never raises: the caller is a pass
+    that has other work, and what was not learnt now is asked again."""
+    try:
+        moved = await _follow_up(store, now or datetime.now(timezone.utc))
+    except Exception:
+        logger.warning("cancelled scripts not followed up", exc_info=True)
+        return 0
+    if moved:
+        logger.info("cancelled scripts: accounting confirmed the end of %d", moved)
+    return moved
+
+
 __all__ = [
+    "FOLLOW_UP_BATCH",
+    "FOLLOW_UP_MAX_AGE",
     "SlurmJob",
     "Stopped",
+    "follow_up",
     "scancel",
     "slurm_job_of",
     "stop_and_record",

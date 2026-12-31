@@ -1481,6 +1481,18 @@
             ],
             "title": "Attempts"
           },
+          "cancel_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a cancelled job (ADR-139 D-5), how far its cancel got: cancel_requested (the work may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler's accounting reports the job cancelled, or the work never reached a scheduler). Null for a job that was not cancelled and when it is not known. Only the read of one job fills it; the rows of a job list leave it null.",
+            "title": "Cancel State"
+          },
           "commit_attempt_id": {
             "anyOf": [
               {
@@ -3534,7 +3546,7 @@
                 "type": "null"
               }
             ],
-            "description": "In the answer to a cancel (ADR-139 D-5), what is known at answer time: cancel_requested (work of the run may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler reports the jobs cancelled, or none reached a scheduler)",
+            "description": "In the answer to a cancel and in the status of a run whose cancel was requested (ADR-139 D-5), what is known at answer time: cancel_requested (work of the run may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler reports the jobs cancelled, or none reached a scheduler). Absent from the status of a run that only its durable job still describes",
             "title": "Cancel State"
           },
           "chunks": {

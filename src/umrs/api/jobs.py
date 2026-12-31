@@ -562,6 +562,18 @@ class JobResponse(BaseModel):
 
     # Included in detail view
     attempts: list[AttemptResponse] | None = None
+    cancel_state: str | None = Field(
+        default=None,
+        description=(
+            "For a cancelled job (ADR-139 D-5), how far its cancel got: "
+            "cancel_requested (the work may still run), cancel_acknowledged "
+            "(the scheduler accepted the cancel; the end is not confirmed) or "
+            "cancelled (the scheduler's accounting reports the job cancelled, "
+            "or the work never reached a scheduler). Null for a job that was "
+            "not cancelled and when it is not known. Only the read of one job "
+            "fills it; the rows of a job list leave it null."
+        ),
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -717,6 +729,25 @@ def _job_to_response(job: Job, include_attempts: bool = False) -> JobResponse:
         else None,
         attempts=None,  # Set separately if needed
     )
+
+
+def _job_cancel_state(job: Job, attempts: list[JobAttempt]) -> str | None:
+    """How far the cancel of *job* got (ADR-139 D-5), from the cancel record
+    in the metrics of the attempt the cancel ended; None for a job that is
+    not cancelled, and for one whose attempt holds no record (it was
+    cancelled before records were kept, or the record could not be written).
+    A job that had no attempt to end has no stored record: it is what the
+    record rule says of its attempts (``cancel_record.for_job``)."""
+    from ..jobs.cancel_record import CANCEL_KEY, STATES, at_cancel, for_job
+
+    if job.status != JobStatus.CANCELLED:
+        return None
+    seen = at_cancel(job, attempts)
+    record = for_job(job, None, seen)
+    if seen.ended is not None:
+        record = (seen.ended.metrics or {}).get(CANCEL_KEY)
+    state = record.get("state") if isinstance(record, dict) else None
+    return state if state in STATES else None
 
 
 def _attempt_to_response(attempt: JobAttempt) -> AttemptResponse:
@@ -1243,8 +1274,9 @@ def _parse_job_type_filter(job_type: str | None) -> JobType | None:
 
 
 #: ``fields=`` names on ``job_list`` (every ``JobResponse`` key but the
-#: detail-only ``attempts``); ``job_id`` is always kept.
-JOB_LIST_FIELDS = frozenset(JobResponse.model_fields) - {"attempts"}
+#: detail-only ``attempts`` and ``cancel_state``, which is read from the
+#: attempts); ``job_id`` is always kept.
+JOB_LIST_FIELDS = frozenset(JobResponse.model_fields) - {"attempts", "cancel_state"}
 _JOB_LIST_KEY_FIELDS = ("job_id",)
 
 
@@ -1599,8 +1631,13 @@ async def get_job(
 
         response = _job_to_response(job)
 
-        if include_attempts:
+        # A cancelled job's attempts are read also when they are not asked
+        # for: its cancel record is in their metrics.
+        attempts = None
+        if include_attempts or job.status == JobStatus.CANCELLED:
             attempts = store.get_attempts_for_job(job_id)
+            response.cancel_state = _job_cancel_state(job, attempts)
+        if include_attempts:
             response.attempts = [_attempt_to_response(a) for a in attempts]
 
         return response
