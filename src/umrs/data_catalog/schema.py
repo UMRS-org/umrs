@@ -175,6 +175,7 @@ class CatalogRegion:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CatalogRegion:
+        _validate_polygon_shape(data)
         _validate_finite_anchors(data)
         _validate_anchor_order(data)
         return cls(
@@ -199,6 +200,17 @@ class CatalogRegion:
         )
 
 
+def _validate_polygon_shape(data: dict[str, Any]) -> None:
+    polygon = data.get("polygon")
+    if polygon is None:
+        return
+    if len(polygon) < 3:
+        raise ValueError("polygon must contain at least three points")
+    for point in polygon:
+        if len(point) != 2:
+            raise ValueError("polygon points must contain exactly two coordinates")
+
+
 def _validate_finite_anchors(data: dict[str, Any]) -> None:
     for field_name in ("time_start_s", "time_end_s", "confidence"):
         value = data.get(field_name)
@@ -218,7 +230,11 @@ def _validate_finite_anchors(data: dict[str, Any]) -> None:
 
 
 def _require_finite(value: Any, field_name: str) -> None:
-    if not isfinite(value):
+    try:
+        finite = isfinite(value)
+    except TypeError:
+        raise ValueError(f"{field_name} must be numeric") from None
+    if not finite:
         raise ValueError(f"{field_name} must be finite")
 
 
