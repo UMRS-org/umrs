@@ -950,7 +950,7 @@ def _assert_offline_process_call(processes, expected_argv):
     assert not process.killed
 
 
-def test_offline_converter_timeout_kills_descendant_processes(tmp_path, monkeypatch):
+def test_offline_timeout_kills_converter_process_group(tmp_path, monkeypatch):
     class TimeoutProcess(_FakeOfflineProcess):
         def __init__(self):
             super().__init__()
@@ -989,6 +989,38 @@ def test_offline_converter_timeout_kills_descendant_processes(tmp_path, monkeypa
     assert process.wait_calls == [7.5, None]
     assert process.reaped
     assert not process.killed
+
+
+def test_offline_timeout_without_process_groups_uses_direct_kill(tmp_path, monkeypatch):
+    class TimeoutProcess(_FakeOfflineProcess):
+        def __init__(self):
+            super().__init__()
+            self.pid = 4242
+            self.reaped = False
+
+        def wait(self, *, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("model-converter", timeout)
+            self.reaped = True
+            return self.returncode
+
+    process = TimeoutProcess()
+
+    def fake_popen(_argv, **_kwargs):
+        return process
+
+    def unsupported_killpg(_pid, _sig):
+        raise NotImplementedError
+
+    monkeypatch.setattr(conversion_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(os, "killpg", unsupported_killpg)
+    execute = _offline_executor(_config(), tmp_path / "source", tmp_path / "output")
+
+    error = _assert_offline_execution_error(execute, "timeout", timeout_seconds=7.5)
+
+    assert isinstance(error.__cause__, subprocess.TimeoutExpired)
+    assert process.killed
+    assert process.reaped
 
 
 def test_offline_conversion_backend_writes_verified_manifest(tmp_path, monkeypatch):
