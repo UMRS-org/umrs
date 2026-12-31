@@ -19,6 +19,9 @@ _MAGIC = {
 }
 _RIFF_MODALITIES = {b"WEBP": "image", b"WAVE": "audio"}
 _ISO_BMFF_AUDIO_BRANDS = {b"M4A ", b"M4B ", b"M4P "}
+_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+_EBML_DOCTYPE_ID = 0x4282
+_EBML_VIDEO_DOCTYPES = {b"matroska", b"webm"}
 _MP3_FRAME_SYNC_BYTES = {0xE2, 0xE3, 0xF2, 0xF3, 0xFA, 0xFB}
 _TEXT_EXTENSIONS = {".txt", ".md", ".log", ".csv", ".tsv", ".json", ".yaml", ".yml"}
 _STRUCTURED_EXTENSIONS = {".json", ".csv", ".tsv", ".yaml", ".yml"}
@@ -88,6 +91,67 @@ def _is_audio_frame(head: bytes) -> bool:
     return _is_adts_frame(head) or _is_mp3_frame(head)
 
 
+def _read_ebml_vint(
+    data: bytes, offset: int, *, keep_marker: bool
+) -> tuple[int, int] | None:
+    """Read an EBML variable-length integer, returning its value and end offset."""
+    if offset >= len(data):
+        return None
+    first = data[offset]
+    width = 1
+    marker = 0x80
+    while width <= 8 and not first & marker:
+        width += 1
+        marker >>= 1
+    if width > 8 or offset + width > len(data):
+        return None
+    value = first if keep_marker else first & (marker - 1)
+    for byte in data[offset + 1 : offset + width]:
+        value = (value << 8) | byte
+    return value, offset + width
+
+
+def _read_ebml_size(data: bytes, offset: int) -> tuple[int, int] | None:
+    result = _read_ebml_vint(data, offset, keep_marker=False)
+    if result is None:
+        return None
+    size, end = result
+    width = end - offset
+    if size == (1 << (7 * width)) - 1:
+        return None  # Unknown sizes are not valid for an EBML header.
+    return result
+
+
+def _is_ebml_video(head: bytes) -> bool:
+    """Require a complete EBML header containing a Matroska/WebM DocType."""
+    if not head.startswith(_EBML_MAGIC):
+        return False
+    header_size = _read_ebml_size(head, len(_EBML_MAGIC))
+    if header_size is None:
+        return False
+    size, offset = header_size
+    header_end = offset + size
+    if header_end > len(head):
+        return False
+    doctype = b""
+    while offset < header_end:
+        element_id = _read_ebml_vint(head, offset, keep_marker=True)
+        if element_id is None:
+            return False
+        element_id, offset = element_id
+        element_size = _read_ebml_size(head, offset)
+        if element_size is None:
+            return False
+        size, offset = element_size
+        element_end = offset + size
+        if element_end > header_end:
+            return False
+        if element_id == _EBML_DOCTYPE_ID:
+            doctype = head[offset:element_end]
+        offset = element_end
+    return doctype in _EBML_VIDEO_DOCTYPES
+
+
 def _magic_modality(head: bytes) -> str | None:
     for magic, label in _MAGIC.items():
         if head.startswith(magic):
@@ -96,13 +160,22 @@ def _magic_modality(head: bytes) -> str | None:
             return label
     if head.startswith((b"%PDF", b"PK\x03\x04")):
         return "document"
-    if len(head) >= 12 and head[4:8] == b"ftyp":
-        if head[8:12] in _ISO_BMFF_AUDIO_BRANDS:
-            return "audio"
-        return "video"
+    if head.startswith(_EBML_MAGIC):
+        return "video" if _is_ebml_video(head) else "binary"
+    iso_bmff_modality = _iso_bmff_modality(head)
+    if iso_bmff_modality is not None:
+        return iso_bmff_modality
     if _is_audio_frame(head):
         return "audio"
     return None
+
+
+def _iso_bmff_modality(head: bytes) -> str | None:
+    if len(head) < 12 or head[4:8] != b"ftyp":
+        return None
+    if head[8:12] in _ISO_BMFF_AUDIO_BRANDS:
+        return "audio"
+    return "video"
 
 
 def detect_modality(filename: str, content: bytes) -> str:
@@ -120,7 +193,7 @@ def detect_modality(filename: str, content: bytes) -> str:
     if direct_modality is not None:
         return direct_modality
 
-    magic_modality = _magic_modality(content[:16])
+    magic_modality = _magic_modality(content)
     if magic_modality is not None:
         return magic_modality
     try:

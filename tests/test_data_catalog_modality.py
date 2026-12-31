@@ -113,6 +113,78 @@ def test_mp4_and_audio_magic_bytes_without_suffix(content, expected):
     assert detect_modality("payload", content) == expected
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00",
+        bytes.fromhex(
+            "1a45dfa3a3"
+            "42868101"
+            "42f78101"
+            "42f28104"
+            "42f38108"
+            "4282886d6174726f736b61"
+            "42878104"
+            "42858102"
+        ),
+        bytes.fromhex(
+            "1a45dfa39f"
+            "42868101"
+            "42f78101"
+            "42f28104"
+            "42f38108"
+            "4282847765626d"
+            "42878104"
+            "42858102"
+        ),
+    ],
+)
+def test_magic_bytes_detect_video_containers(content):
+    if content.startswith(b"\x1a\x45\xdf\xa3"):
+        assert len(content) == 5 + (content[4] & 0x7F)
+    assert detect_modality("payload", content) == "video"
+    assert detect_modality("payload.bin", content) == "video"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"\x1a\x45\xdf\xa3",
+        bytes.fromhex("1a45dfa38b"),
+        bytes.fromhex("1a45dfa38b4282"),
+        bytes.fromhex("1a45dfa386428283617669"),
+        bytes.fromhex("1a45dfa38c4282886d6174726f736b61"),
+        bytes.fromhex("1a45dfa38b4282896d6174726f736b61"),
+        bytes.fromhex("1a45dfa3ff4282886d6174726f736b61"),
+    ],
+)
+def test_ebml_magic_requires_a_complete_recognized_doctype(content):
+    assert detect_modality("payload", content) == "binary"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        bytes.fromhex("1a45dfa3884282847765626d00"),
+        bytes.fromhex("1a45dfa3884282847765626d42"),
+    ],
+)
+def test_ebml_video_requires_a_valid_complete_header(content):
+    assert detect_modality("payload", content) == "binary"
+
+
+def test_ebml_video_header_beyond_magic_probe():
+    content = (
+        bytes.fromhex("1a45dfa3500e")
+        + bytes.fromhex("428284")
+        + b"webm"
+        + bytes.fromhex("ec5004")
+        + b"\x00" * 4100
+    )
+    assert len(content) == 4116
+    assert detect_modality("payload", content) == "video"
+
+
 def test_filename_signals():
     signals = filename_signals("proj/run_01_results.csv")
     assert "run_01_results.csv" in signals
