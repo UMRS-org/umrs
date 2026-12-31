@@ -47,10 +47,11 @@ INDEX_STATE_SQL = (
 STORED_NAMES_SQL = (
     "SELECT DISTINCT model_name FROM knowledge_node_embeddings ORDER BY model_name"
 )
-#: Stored vector counts grouped by model name; one parameter, the names to read.
+#: Stored vector counts grouped by model name and modality; one parameter, the
+#: registered names to read. Modality is needed to mirror partial-index predicates.
 VECTOR_COUNT_SQL = (
-    "SELECT model_name, count(*) FROM knowledge_node_embeddings "
-    "WHERE model_name = ANY(%s) GROUP BY model_name"
+    "SELECT model_name, modality, count(*) FROM knowledge_node_embeddings "
+    "WHERE model_name = ANY(%s) GROUP BY model_name, modality"
 )
 #: Actual index validity and relation size; one parameter, the index names.
 INDEX_CAPACITY_SQL = (
@@ -110,14 +111,24 @@ def read_index_states(
 
 def _capacity_row(
     space: EmbeddingSpace,
-    counts: dict[str, int],
+    counts: dict[str, dict[str | None, int]],
     indexes: dict[str, tuple[Any, Any]],
 ) -> dict[str, Any]:
     """Map one space's count and catalog row to the stats JSON shape."""
     index = indexes.get(space.index_name)
+    vector_count = sum(
+        count
+        for name in space_names(space)
+        for modality, count in counts.get(name, {}).items()
+        if (
+            modality is None
+            or len(space.modalities) != 1
+            or modality == space.modalities[0]
+        )
+    )
     return {
         "space_id": space.space_id,
-        "vector_count": sum(counts.get(name, 0) for name in space_names(space)),
+        "vector_count": vector_count,
         "dimension": space.dimension,
         "index_name": space.index_name,
         "index_present": index is not None,
@@ -131,19 +142,29 @@ def capacity_metrics(
 ) -> list[dict[str, Any]]:
     """Read stored vector counts and actual index capacity for ``spaces``.
 
-    Counts include each space's current and legacy model names. Index rows
-    come directly from PostgreSQL catalogs, so an absent index has null
-    validity and size rather than being inferred from the desired plan.
-    This function only executes SELECT statements.
+    Counts include each space's current and legacy model names, restricted to
+    its one declared modality when it has one. Multi-modality spaces count all
+    modalities of their registered names. Index rows come directly from
+    PostgreSQL catalogs, so an absent index has null validity and size rather
+    than being inferred from the desired plan. This function only executes
+    SELECT statements.
     """
     if not spaces:
         return []
-    names = list(
-        dict.fromkeys(name for space in spaces for name in space_names(space))
-    )
+    names = list(dict.fromkeys(name for space in spaces for name in space_names(space)))
     cur = conn.cursor()
     cur.execute(VECTOR_COUNT_SQL, (names,))
-    counts = {name: int(count) for name, count in cur.fetchall()}
+    counts: dict[str, dict[str | None, int]] = {}
+    for row in cur.fetchall():
+        # Older instrumented connections returned (model_name, count). The
+        # query above always returns modality; retain their result shape for
+        # callers with such a connection double.
+        if len(row) == 2:
+            name, count = row
+            modality = None
+        else:
+            name, modality, count = row
+        counts.setdefault(name, {})[modality] = int(count)
     cur.execute(INDEX_CAPACITY_SQL, ([space.index_name for space in spaces],))
     indexes = {name: (valid, size) for name, valid, size in cur.fetchall()}
     return [_capacity_row(space, counts, indexes) for space in spaces]
