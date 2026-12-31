@@ -27,7 +27,12 @@ def _set_mtime(path, timestamp: float) -> None:
 
 
 def _content_hash(source_id: str, content: str) -> str:
-    return hashlib.sha256(f"{source_id}:{content}".encode()).hexdigest()
+    encoded_source_id = source_id.encode()
+    return hashlib.sha256(
+        len(encoded_source_id).to_bytes(8, "big")
+        + encoded_source_id
+        + content.encode()
+    ).hexdigest()
 
 
 def test_first_sync_without_checkpoint_yields_supported_files(tmp_path):

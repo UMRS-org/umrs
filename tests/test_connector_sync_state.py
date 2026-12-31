@@ -17,7 +17,7 @@ from umrs.connectors import (
     DocumentStatus,
 )
 from umrs.connectors.intake_gate import IntakePolicy
-from umrs.connectors.sync_runner import ConnectorSyncRunner
+from umrs.connectors.sync_runner import ConnectorSyncRunner, _doc_hash
 from umrs.connectors.sync_state import (
     InMemorySyncStateStore,
     SyncStateRecord,
@@ -414,6 +414,27 @@ def test_runner_advances_last_sync_after_successful_run():
     assert report.docs_failed == 0
     assert datetime.fromisoformat(state.last_sync_at) > datetime.fromisoformat(previous)
     assert state.cursor == "2"
+
+
+def test_dedup_key_distinguishes_source_id_content_boundary():
+    first = _doc("a:b", "c")
+    second = _doc("a", "b:c")
+
+    assert _doc_hash(first) != _doc_hash(second)
+    assert _doc_hash(first) == _doc_hash(_doc("a:b", "c"))
+
+    ingested = []
+    report = _runner(InMemorySyncStateStore()).run(
+        _DummyConnector(),
+        _config(),
+        ingest=ingested.append,
+        docs_iter=iter([first, second]),
+    )
+
+    assert [doc.source_id for doc in ingested] == ["a:b", "a"]
+    assert report.docs_seen == 2
+    assert report.docs_synced == 2
+    assert report.docs_skipped_dup == 0
 
 
 def test_runner_dedup_skips_seen_documents(store):
