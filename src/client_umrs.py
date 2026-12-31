@@ -3847,6 +3847,27 @@ def _is_gateway_model_action(args) -> bool:
     return getattr(args, "model_action", None) in {"list", "register", "delete", "info"}
 
 
+def _is_gateway_model_stage(args) -> bool:
+    return (
+        args.action == "model"
+        and getattr(args, "model_action", None) == "download"
+        and getattr(args, "server_side", False)
+    )
+
+
+def _is_gateway_only_model_stage(args, connection) -> bool:
+    """Use HTTPS for a gateway profile without a remote ZMQ server."""
+    server_host = getattr(connection, "server_host", None)
+    return (
+        _is_gateway_model_stage(args)
+        and not _names_zmq_server(args)
+        and _is_https_gateway(getattr(connection, "gateway_url", None))
+        # Gateway login retains a loopback ZMQ placeholder for client-full use.
+        and (not server_host or is_this_machine(server_host))
+        and not getattr(connection, "tunnel_mode", False)
+    )
+
+
 def _is_caller_project_action(args) -> bool:
     """Project reads without an admin token."""
     return (
@@ -5104,6 +5125,15 @@ def _print_model_info(parsed: dict) -> None:
         print(_kv(label, parsed.get(key) or ""))
 
 
+def _print_model_stage(parsed: dict) -> None:
+    """Print the durable staging job returned by the gateway."""
+    print(_section("Model Staging"))
+    for key in ("job_id", "model_name", "target_scope"):
+        print(_kv(key, parsed.get(key) or ""))
+    if parsed.get("message"):
+        print(parsed["message"])
+
+
 def _print_model_list(parsed: dict) -> None:
     """Pretty-print the model collection returned by either transport."""
     from umrs.shared.model_catalog import entry_location
@@ -5255,6 +5285,40 @@ def _action_model_list(ctx) -> int:
     )
 
 
+def _action_model_stage(ctx) -> int:
+    """Stage a server-side download through the gateway's durable job route."""
+    from umrs.client import model_http
+
+    args = ctx.args
+    if args.staging_dir is not None:
+        return _show_https_reply(
+            ctx,
+            {
+                "status": "error",
+                "message": (
+                    "--staging-dir is not supported for server-side downloads "
+                    "over HTTPS; omit it and let the server choose the staging directory."
+                ),
+                "code": "staging_dir_unsupported",
+            },
+            _print_model_stage,
+        )
+
+    def request(transport):
+        return model_http.stage(
+            transport,
+            huggingface_id=args.repo_id,
+            name=_download_name(args),
+            scope=args.scope,
+            model_type="embedding",
+            project_id=args.project_id,
+            description=f"Downloaded from {args.repo_id}",
+            serving_profile={},
+        )
+
+    return _run_https_command(ctx, request, _print_model_stage)
+
+
 def _action_model_with_files(ctx) -> int:
     """``umrs model run``, and ``umrs model register --from FOLDER``."""
     from umrs.client import run_command
@@ -5281,6 +5345,8 @@ def _action_model_entry(ctx) -> int:
         return _action_model_certification(ctx)
     if _is_model_info(ctx.args):
         return _action_model_info(ctx)
+    if _is_gateway_only_model_stage(ctx.args, ctx.connection):
+        return _action_model_stage(ctx)
     if (
         ctx.args.model_action == "list"
         and ctx.control_mq is None
@@ -10514,7 +10580,9 @@ def main():
 
     # --- Lightweight mode: skip ZMQ for actions with local or HTTP handlers ---
     gateway_url = getattr(connection, "gateway_url", None)
-    if _action_can_skip_zmq(args, gateway_url):
+    if _action_can_skip_zmq(args, gateway_url) or _is_gateway_only_model_stage(
+        args, connection
+    ):
         # Resolve admin token and config state without ZMQ
         admin_token = args.admin_token or os.environ.get("UMRS_ADMIN_TOKEN")
         config_state = resolve_loaded_config(
