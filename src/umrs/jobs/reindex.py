@@ -563,11 +563,13 @@ def _artifact_conn():
 def _backend_ref(spec: dict, totals: _PassTotals) -> str:
     index = spec.get("index_name") or "default"
     scheme = spec.get("chunk_scheme") or "fixed-v0"
+    modality = spec.get("modality")
+    modality_field = f"|modality={modality}" if modality is not None else ""
     return (
         f"knowledge_reindex|database={spec['database']}|table={spec['table']}|"
         f"index={index}|model={spec['target_model']}|scheme={scheme}|"
         f"swept={totals.swept}|reembed_jobs={totals.enqueued}|pages={totals.pages}|"
-        f"failed_skipped={totals.failed_skipped}"
+        f"failed_skipped={totals.failed_skipped}{modality_field}"
     )
 
 
@@ -594,11 +596,12 @@ class KnowledgeReindexStatusChecker(BackendStatusChecker):
         parsed = _parse_ref(backend_ref)
         if "database" not in parsed or "table" not in parsed:
             return AttemptCheckResult.failed("Missing reindex metadata")
-        return AttemptCheckResult.succeeded(
-            metrics={
-                "swept": parsed.get("swept"),
-                "reembed_jobs": parsed.get("reembed_jobs"),
-                "pages": parsed.get("pages"),
-                "failed_skipped": parsed.get("failed_skipped", "0"),
-            }
-        )
+        metrics = {
+            "swept": parsed.get("swept"),
+            "reembed_jobs": parsed.get("reembed_jobs"),
+            "pages": parsed.get("pages"),
+            "failed_skipped": parsed.get("failed_skipped", "0"),
+        }
+        if "modality" in parsed:
+            metrics["modality"] = parsed["modality"]
+        return AttemptCheckResult.succeeded(metrics=metrics)
