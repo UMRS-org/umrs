@@ -370,6 +370,11 @@ async def _mint_knowledge_nodes(
     import hashlib
 
     from umrs.knowledge.graph_registry import default_graph_id
+    from umrs.knowledge.rag_upload_mint import (
+        MINT_CHUNK_CLASS,
+        MINT_DOC_CLASS,
+        MINT_PART_OF_RELATION,
+    )
     from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode, KnowledgeStore
 
     from ._asyncpg_pool import knowledge_asyncpg_pool
@@ -419,6 +424,7 @@ async def _mint_knowledge_nodes(
             },
             content_hash=content_hash,
             graph_id=gid,
+            node_class=MINT_DOC_CLASS,
         )
     )
     minted = 0
@@ -443,6 +449,7 @@ async def _mint_knowledge_nodes(
                 },
                 content_hash=str(detail.get("chunk_md5") or ""),
                 graph_id=gid,
+                node_class=MINT_CHUNK_CLASS,
             )
         )
         await store.upsert_edge(
@@ -454,6 +461,7 @@ async def _mint_knowledge_nodes(
                 relation_type="part_of",
                 content={"kind": "part_of", "origin": "rag.upload"},
                 graph_id=gid,
+                relation_class=MINT_PART_OF_RELATION,
             )
         )
         minted += 1
