@@ -118,6 +118,17 @@ class NumericDiff:
                 details={"error": "dimension mismatch"},
             )
 
+        if len(a) == 0:
+            return DiffEntry(
+                key=key,
+                diff_type=DiffType.NUMERIC,
+                value_a="vec[0]",
+                value_b="vec[0]",
+                delta=0.0,
+                similarity=1.0,
+                details={"cosine_similarity": 1.0, "mse": 0.0, "dimension": 0},
+            )
+
         cos_sim = NumericDiff._cosine_similarity(a, b)
         mse = sum((x - y) ** 2 for x, y in zip(a, b, strict=False)) / len(a)
         return DiffEntry(
