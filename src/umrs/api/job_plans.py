@@ -15,6 +15,8 @@ a second start is new work, and new work needs a new plan (ADR-139 D-4).
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import time
 from typing import Any, Literal, NamedTuple, NoReturn
@@ -26,6 +28,7 @@ from ..jobs.job_events import stamp_origin_session, valid_session_id
 from ..jobs.models import Job, JobStatus, JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore, JobStoreError
 from ..knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR
+from ..server.job_tracking_handler import COMMIT_SEAL_KEY, planned_spec
 from .request_headers import caller_actor, require_person, session_id_header
 from .typed_errors import PlatformError, raise_typed
 from .workflow_models import WorkflowPlanQuota
@@ -529,11 +532,12 @@ def _enqueue(store: JobStore, job_id: str) -> None:
 
 
 def _same_job(job: Job, fields: dict[str, Any]) -> bool:
-    spec = job.spec or {}
+    # Exactly the planned spec: a row that holds more than the plan signed
+    # (made before plan ids were refused as a client's key) is not its job.
     return (
         job.job_type == JobType.HPC_SCRIPT
         and job.user_id == fields["user_id"]
-        and all(spec.get(name) == value for name, value in fields["spec"].items())
+        and planned_spec(job.spec or {}) == fields["spec"]
     )
 
 
@@ -564,6 +568,39 @@ def _answer_existing(
     return _answer(store, job.job_id, plan_id, existing=True)
 
 
+_COMMIT_SEAL_LABEL = b"umrs-job-commit-seal-v1"
+
+
+def commit_seal(
+    project_id: str, user_id: str, plan_id: str, spec: dict[str, Any]
+) -> str:
+    """The server's seal on a script job a plan commit started: an HMAC,
+    under a key only the server holds, of the job's project, user and plan
+    id, of the attribution the commit stamped on *spec* (actor, session,
+    approver) and of a digest of the spec as the plan described it
+    (``planned_spec``). The job receipt recomputes it from the stored row
+    (ADR-139 D-6): a job created in another way cannot carry a valid one,
+    whatever its body said and whenever it was stored, and a row whose
+    attribution or planned spec was changed no longer matches."""
+    from ..knowledge.actors import normalize_actor
+    from ..workflow_plans import canonical_json, server_key
+
+    origin = spec.get("origin")
+    session = origin.get("session_id") if isinstance(origin, dict) else None
+    planned = canonical_json(planned_spec(spec)).encode("utf-8")
+    sealed = [
+        project_id,
+        user_id,
+        plan_id,
+        normalize_actor(spec.get("origin_actor")),
+        str(session or ""),
+        str(spec.get("approved_by") or ""),
+        hashlib.sha256(planned).hexdigest(),
+    ]
+    body = canonical_json(sealed).encode("utf-8")
+    return hmac.new(server_key(_COMMIT_SEAL_LABEL), body, hashlib.sha256).hexdigest()
+
+
 def _start(
     store: JobStore,
     fields: dict[str, Any],
@@ -583,6 +620,8 @@ def _start(
     stamp_origin_session(spec, fields["origin_session_id"])
     if approved_by is not None:
         spec["approved_by"] = approved_by
+    # Last, over the stamps above: the receipt's proof that a commit made this.
+    spec[COMMIT_SEAL_KEY] = commit_seal(project_id, fields["user_id"], plan_id, spec)
     try:
         job_id = store.create_job(
             project_id=project_id,
@@ -726,6 +765,7 @@ def register(router: APIRouter) -> None:
 
 __all__ = [
     "JOB_PLAN_KEY_LABEL",
+    "commit_seal",
     "refuse_unplanned",
     "register",
     "rerun_jobs",

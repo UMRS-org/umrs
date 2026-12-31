@@ -868,6 +868,7 @@ async def create_job(
         _enforce_own_site_venue(
             job_type, spec, request.fan_out_jobs, getattr(store, "site_name", "")
         )
+        _refuse_plan_key(request.idempotency_key)
 
         create_method = (
             store.create_fan_out_graph if request.fan_out_jobs else store.create_job
@@ -1181,10 +1182,13 @@ def _stamp_origin_actors(
     actor: str,
 ) -> None:
     """``job_tracking_handler.stamp_origin_actor`` on the parent's spec and on
-    every fan-out child's (ADR-118 D-7). A child's spec must be an object: the
+    every fan-out child's (ADR-118 D-7), after ``strip_commit_stamps``: what
+    only a plan commit writes (the approver, the commit's seal) never comes
+    from a request body (ADR-139 D-6). A child's spec must be an object: the
     store also turned a list of pairs into one, past every spec check."""
-    from ..server.job_tracking_handler import stamp_origin_actor
+    from ..server.job_tracking_handler import stamp_origin_actor, strip_commit_stamps
 
+    strip_commit_stamps(spec)
     stamp_origin_actor(job_type, spec, actor)
     for child in fan_out_jobs or []:
         child["spec"] = child.get("spec") or {}
@@ -1192,7 +1196,18 @@ def _stamp_origin_actors(
             raise_typed(
                 PlatformError.jobs("bad_request", "a fan-out child's spec is an object")
             )
+        strip_commit_stamps(child["spec"])
         stamp_origin_actor(str(child.get("job_type") or ""), child["spec"], actor)
+
+
+def _refuse_plan_key(idempotency_key: str | None) -> None:
+    """A direct create may not key its job like a plan id: the later commit
+    of that plan would adopt the row and queue it (ADR-139 D-6). Fan-out
+    children carry no key of their own; the store computes theirs."""
+    from ..server.job_tracking_handler import PLAN_KEY_REFUSAL, is_plan_key
+
+    if is_plan_key(idempotency_key):
+        raise_typed(PlatformError.jobs("bad_request", PLAN_KEY_REFUSAL))
 
 
 def _enforce_own_site_venue(
