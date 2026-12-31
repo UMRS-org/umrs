@@ -25,7 +25,7 @@ _STRUCTURED_EXTENSIONS = {".json", ".csv", ".tsv", ".yaml", ".yml"}
 _DOC_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".pptx", ".ppt"}
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
 _VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
-_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
+_AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 _NOTEBOOK_EXTENSIONS = {".ipynb"}
 _DIRECT_SUFFIX_MODALITIES = {
     **dict.fromkeys(_DOC_EXTENSIONS, "document"),
@@ -77,6 +77,17 @@ def _is_mp3_frame(head: bytes) -> bool:
     return (head[2] & 0xF0) != 0xF0 and (head[2] & 0x0C) != 0x0C
 
 
+def _is_adts_frame(head: bytes) -> bool:
+    """Recognize an ADTS AAC fixed header."""
+    if len(head) < 7 or head[0] != 0xFF or head[1] & 0xF6 != 0xF0:
+        return False
+    return (head[2] & 0x3C) >> 2 <= 12
+
+
+def _is_audio_frame(head: bytes) -> bool:
+    return _is_adts_frame(head) or _is_mp3_frame(head)
+
+
 def _magic_modality(head: bytes) -> str | None:
     for magic, label in _MAGIC.items():
         if head.startswith(magic):
@@ -89,7 +100,7 @@ def _magic_modality(head: bytes) -> str | None:
         if head[8:12] in _ISO_BMFF_AUDIO_BRANDS:
             return "audio"
         return "video"
-    if _is_mp3_frame(head):
+    if _is_audio_frame(head):
         return "audio"
     return None
 

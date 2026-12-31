@@ -39,6 +39,13 @@ def test_riff_wave_magic_is_audio_without_a_filename_suffix():
     assert detect_modality("recording", b"RIFF$\x00\x00\x00WAVEfmt ") == "audio"
 
 
+def test_aac_audio_is_detected_from_extension_and_adts_magic():
+    assert detect_modality("recording.aac", b"") == "audio"
+
+    adts_header = b"\xff\xf1\x50\x80\x02\x1f\xfc"
+    assert detect_modality("recording", adts_header + b"\x00" * 9) == "audio"
+
+
 def test_image_exif_extraction_is_bounded():
     from PIL import Image
 
