@@ -389,9 +389,16 @@ class InlineMcpRuntime(InlineHostRuntime):
         Containers of two attempts of one job never exist together (a launch
         first removes everything), so the label decides for all of them."""
         with _job_lock(instance_id):
-            attempts = self.mcp_attempts()
-            if attempts and attempt_id not in attempts:
+            state = self.mcp_state(instance_id, attempt_id)
+            if state.status == "absent" and state.detail == "container of another attempt":
                 return
+            if state.status == "unknown":
+                # Keep the old fail-closed behaviour when podman cannot
+                # identify the instance; a healthy unrelated instance must
+                # not suppress cleanup when inspection did succeed.
+                attempts = self.mcp_attempts()
+                if attempts and attempt_id not in attempts:
+                    return
             try:
                 self.teardown_mcp(instance_id)
             except _LAUNCH_ERRORS as exc:

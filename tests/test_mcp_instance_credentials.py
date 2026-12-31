@@ -369,6 +369,23 @@ def test_teardown_attempt_cleans_resources_when_container_is_gone(started) -> No
     assert not podman.secrets and not podman.networks and not podman.containers
 
 
+def test_teardown_attempt_cleans_resources_when_another_instance_is_running(started) -> None:
+    executor, podman = started(_rows())
+    executor.start(_job(), _attempt(attempt_id="att-1"), "docs")
+    executor.start(_job(job_id="job-2"), _attempt(attempt_id="att-2"), "docs")
+    other_secret = podman.mounted["mcp-job-2"]["mcp-job-2-credentials"]
+
+    podman("rm", "-f", "-t", "2", "mcp-job-1")
+    podman.secrets[SECRET_NAME] = "left over"
+
+    executor._runtime.teardown_attempt("job-1", "att-1")
+
+    assert set(podman.containers) == {"mcp-job-2"}
+    assert podman.networks == {"mcp-job-2"}
+    assert podman.secrets == {}
+    assert podman.mounted == {"mcp-job-2": {"mcp-job-2-credentials": other_secret}}
+
+
 def test_a_restart_gets_a_fresh_secret(started) -> None:
     rows = _rows()
     executor, podman = started(rows)
