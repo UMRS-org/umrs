@@ -112,6 +112,27 @@ class CatalogObjectMeta:
         )
 
 
+_REGION_KINDS = frozenset(
+    {
+        "interval",
+        "frame",
+        "bbox",
+        "interval_bbox",
+        "polygon",
+        "mask",
+        "slice_range",
+        "tile",
+        "voxel_box",
+        "rows",
+        "text_span",
+        # Persisted by the original catalog-region schema.
+        "media",
+    }
+)
+_REGION_ROLES = frozenset({"observation", "annotation", "prediction", "ground_truth"})
+_TIME_BASES = frozenset({"seconds", "media_seconds"})
+
+
 @dataclass
 class CatalogRegion:
     """A data-only media, page, polygon or time anchor in a catalog object.
@@ -141,6 +162,13 @@ class CatalogRegion:
     fragment: str | None = None
 
     def __post_init__(self) -> None:
+        _validate_addressing_vocabularies(
+            {
+                "region_kind": self.region_kind,
+                "time_basis": self.time_basis,
+                "attrs": self.attrs,
+            }
+        )
         try:
             canonical = self._canonical_fragment()
         except (ArithmeticError, TypeError, ValueError):
@@ -175,6 +203,7 @@ class CatalogRegion:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CatalogRegion:
+        _validate_addressing_vocabularies(data)
         _validate_anchor_shapes(data)
         _validate_finite_anchors(data)
         _validate_anchor_order(data)
@@ -198,6 +227,20 @@ class CatalogRegion:
             attrs=dict(data.get("attrs") or {}),
             fragment=data.get("fragment"),
         )
+
+
+def _validate_addressing_vocabularies(data: dict[str, Any]) -> None:
+    """Reject addresses outside the ADR-082 vocabulary before persistence."""
+    if data.get("region_kind") is None:
+        raise ValueError("unknown region_kind: None")
+    values = (
+        ("region_kind", data.get("region_kind"), _REGION_KINDS),
+        ("role", (data.get("attrs") or {}).get("role"), _REGION_ROLES),
+        ("time_basis", data.get("time_basis"), _TIME_BASES),
+    )
+    for field_name, value, allowed in values:
+        if value is not None and (not isinstance(value, str) or value not in allowed):
+            raise ValueError(f"unknown {field_name}: {value!r}")
 
 
 def _validate_anchor_shapes(data: dict[str, Any]) -> None:
