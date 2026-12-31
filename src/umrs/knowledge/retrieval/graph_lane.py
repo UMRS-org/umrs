@@ -74,6 +74,8 @@ from typing import Any
 
 from umrs_protocol.models import model_size_class
 
+from umrs.knowledge.embedding_spaces import CODE_MODALITY, EmbeddingSpaceError
+
 from . import ann
 from .dense import _exclude_clause, as_content, chunk_scope_clause, gate_clause
 from .types import Candidate, LaneResult, RetrieveSpec
@@ -466,6 +468,11 @@ def _hop(
     documents: list[str],
 ) -> list[tuple]:
     space = ann.query_space(_CursorPool(cur), model)
+    if spec.modality not in space.modalities:
+        raise EmbeddingSpaceError(
+            CODE_MODALITY,
+            f"embedding space {space.space_id!r} does not declare modality {spec.modality!r}",
+        )
     where, params = chunk_scope_clause(spec)
     rows = []
     for document in documents:
