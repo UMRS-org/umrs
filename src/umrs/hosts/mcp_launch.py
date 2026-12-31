@@ -287,21 +287,35 @@ def instance_run_args(cfg: McpInstanceConfig) -> tuple[str, ...]:
     )
 
 
+def _json_object(value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError("podman inspect expected a JSON object")
+    return value
+
+
 def _published_address(container: Mapping[str, Any]) -> str:
     """``127.0.0.1:<port>`` when podman published exactly that, else ``""``."""
-    ports = (container.get("NetworkSettings") or {}).get("Ports") or {}
-    bindings = ports.get(f"{INSTANCE_PORT}/tcp") or []
-    if len(bindings) != 1 or bindings[0].get("HostIp") != PUBLISH_HOST:
+    network = _json_object(container.get("NetworkSettings"))
+    ports = _json_object(network.get("Ports", {}))
+    bindings = ports.get(f"{INSTANCE_PORT}/tcp", [])
+    if not isinstance(bindings, list):
+        raise TypeError("podman inspect expected port bindings to be an array")
+    if len(bindings) != 1:
         return ""
-    port = str(bindings[0].get("HostPort") or "")
+    binding = _json_object(bindings[0])
+    if binding.get("HostIp") != PUBLISH_HOST:
+        return ""
+    port = str(binding.get("HostPort") or "")
     return f"{PUBLISH_HOST}:{port}" if port.isdecimal() and int(port) else ""
 
 
-def _state_of(container: Mapping[str, Any], attempt_id: str) -> McpInstanceState:
-    labels = (container.get("Config") or {}).get("Labels") or {}
+def _state_of(container: Any, attempt_id: str) -> McpInstanceState:
+    container = _json_object(container)
+    config = _json_object(container.get("Config"))
+    labels = _json_object(config.get("Labels"))
     if labels.get(ATTEMPT_LABEL) != attempt_id:
         return McpInstanceState("absent", detail="container of another attempt")
-    state = container.get("State") or {}
+    state = _json_object(container.get("State"))
     if not state.get("Running"):
         return McpInstanceState("exited", detail=f"exit code {state.get('ExitCode')}")
     return McpInstanceState("running", address=_published_address(container))
@@ -365,7 +379,7 @@ class InlineMcpRuntime(InlineHostRuntime):
                 gone = "no such" in (proc.stderr or "").lower()
                 return McpInstanceState("absent" if gone else "unknown")
             return _state_of(json.loads(proc.stdout)[0], attempt_id)
-        except (OSError, subprocess.SubprocessError, ValueError, LookupError):
+        except (OSError, subprocess.SubprocessError, *_BAD_ANSWER):
             return McpInstanceState("unknown")
 
     def mcp_attempts(self) -> set[str]:
