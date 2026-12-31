@@ -180,7 +180,7 @@ def sacct(args):
                 job = data["jobs"].get(args[args.index("--job") + 1], {})
                 print(job.get("account", "cloud-users"))
             else:
-                print("00:00:07|")
+                print(behaviour().get("acct_line", "00:00:07|"))
             return
         if "-j" in args:
             job = data["jobs"].get(args[args.index("-j") + 1])

@@ -72,6 +72,7 @@ from umrs.orchestrator.ssh_control import SSHControlConfig, SSHControlManager
 from umrs.pipeline_sdk.step import StepContext, StepResult
 from umrs.shared.slurm_accounting import TERMINAL_FAILURES, TERMINAL_STATES
 
+from . import step_allocation
 from . import step_topology_lane as topology_lane
 from .slurm_step_executor import (
     ENDPOINT_CREDENTIAL_FILE,
@@ -114,6 +115,7 @@ from .step_executor import (
     StepExecutionError,
     _serialise_ctx_payload,
 )
+from .step_host_names import login_host_names, text_without_host_names
 from .step_reply import result_from_json
 from .step_staging import (
     DEFAULT_CAPS,
@@ -337,6 +339,10 @@ class _StepJob:
     cancel: dict[str, Any] | None = None
     #: Why that scancel was sent: for the run's cancel, or by the lane itself.
     cancel_cause: str = ""
+    #: The allocation evidence of a typed step's job (``step_allocation``,
+    #: ADR-139 D-6): what the topology asked for and, once accounting was
+    #: read for the ended job, the counts Slurm gave. None without a topology.
+    allocation: dict[str, Any] | None = None
 
     @property
     def stem(self) -> str:
@@ -344,10 +350,18 @@ class _StepJob:
         return f"{safe_segment(self.run_id, 'run')}-{safe_segment(self.step, 'step')}-"
 
     def record(self) -> dict[str, Any]:
-        facts = self._facts()
+        facts = self._with_allocation(self._facts())
         if not self.cancel:
             return facts
         return {**facts, CANCEL_KEY: dict(self.cancel), CAUSE_KEY: self.cancel_cause}
+
+    def _with_allocation(self, facts: dict[str, Any]) -> dict[str, Any]:
+        """*facts* with the allocation record of a typed step's job; the
+        job's id is its allocation id."""
+        if self.allocation is None:
+            return facts
+        record = step_allocation.served(self.allocation, self.job_id)
+        return {**facts, step_allocation.ALLOCATION_KEY: record}
 
     def _facts(self) -> dict[str, Any]:
         return {
@@ -537,12 +551,35 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
     def execute(
         self, *, entrypoint: str, config: dict[str, Any], ctx: StepContext
     ) -> StepResult:
+        """Run the step. Every failure of this lane leaves here as a
+        ``StepExecutionError``, and the runner stores its message as the
+        step's error; so this is the one place the message loses its host
+        names (ADR-139 D-6, :meth:`_host_free`)."""
         try:
             return self._execute(entrypoint, config, ctx)
-        except StepExecutionError:
-            raise
+        except StepExecutionError as exc:
+            raise self._host_free(exc)
         except Exception as exc:  # an S3, SSH or OS failure fails the step by name
-            raise StepExecutionError("worker", f"{type(exc).__name__}: {exc}") from exc
+            named = StepExecutionError("worker", f"{type(exc).__name__}: {exc}")
+            raise self._host_free(named) from exc
+
+    def _host_free(self, exc: StepExecutionError) -> StepExecutionError:
+        """*exc* with a message that names no compute node and no login
+        host. The job log's tail carries Slurm's own lines, and a subprocess
+        failure carries the ssh command line; both reach every client
+        through the step's stored error. The full text stays in the server
+        log. The exception object is kept, so its type and flags are."""
+        clean = text_without_host_names(
+            exc.message, login_host_names(self.ssh_config)
+        )
+        if clean != exc.message:
+            logger.info(
+                "step lane: host names left out of a step error; full text: %s",
+                exc.message,
+            )
+            exc.message = clean
+            exc.args = (f"{exc.phase}() raised: {clean}",)
+        return exc
 
     def _execute(
         self, entrypoint: str, config: dict[str, Any], ctx: StepContext
@@ -791,6 +828,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             attempt = self._attempts.get(key, 0) + 1
             self._attempts[key] = attempt
         job = _job_identity(str(ctx.run_id), step, attempt, tag)
+        job.allocation = step_allocation.opened(_topology(ctx))
         return self._stamp_identity(job, account=self._account_for(ctx))
 
     def _stamp_identity(self, job: _StepJob, *, account: str) -> _StepJob:
@@ -875,6 +913,7 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
     ) -> StepResult:
         state = self._poll(job, ctx)
         if state != "COMPLETED":
+            self._observe_ended(job)
             raise self._failure(job, state)
         blob = self._read_reply_at(job.workdir, job)
         if blob is None:
@@ -884,6 +923,19 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
                 "(reply/output.json); the staged lane reads no other reply",
             )
         return self._result_from(job, ctx, plan, blob)
+
+    def _observe_ended(self, job: _StepJob) -> None:
+        """Allocation evidence of a typed step's job that ended without
+        completing (ADR-139 D-6): the accounting read a completed job gets in
+        :meth:`_result_from`, asked once here because that job never gets
+        there. It rides the poll's end, it is no second poll. A mismatch is
+        evidence, not an error: the step fails with the job's own state and
+        log, never for what this reads, and a step without a typed topology
+        asks nothing."""
+        if job.allocation is None:
+            return
+        measured = measure_slurm_accounting(job.job_id, run=self._run_cmd)
+        job.allocation = step_allocation.observed(job.allocation, measured)
 
     def _resume(
         self, job: _StepJob, found: _FoundJob, ctx: StepContext, plan: StagePlan
@@ -1411,6 +1463,9 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             result.extra.pop(key, None)
         measured = measure_slurm_accounting(job.job_id, run=self._run_cmd)
         stamp_slurm_accounting(result, measured)
+        # ADR-139 D-6: the same read says what Slurm allocated. A mismatch
+        # with the request is recorded as evidence and fails nothing.
+        job.allocation = step_allocation.observed(job.allocation, measured)
         from .step_ledger import service_settle
 
         service_settle(job, ctx, measured, self._ledger_request(ctx)[0])
@@ -1567,6 +1622,8 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             site_login=job.site_login,
             slurm_account=job.slurm_account,
             access_mode=job.access_mode,
+            # The same inputs tag means the same topology: the same request.
+            allocation=job.allocation,
         )
         try:
             if _workdir_tag(found.workdir, job) != job.tag:
