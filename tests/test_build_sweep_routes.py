@@ -73,8 +73,15 @@ def test_a_sweep_plan_signs_every_variant_as_a_build_plan_and_writes_nothing(swe
         plan_ids,
         {(planned["expires_at"],)},
     )
-    assert _key_sets(members) == [{"label", "plan_id", "digest", "signed"}] * 3
+    keys = {"label", "plan_id", "digest", "signed", "record_measured_at"}
+    assert _key_sets(members) == [keys] * 3
     assert _nothing_started(sweep) == ([], {})
+
+
+def test_a_sweep_plan_member_states_when_the_record_was_measured(sweep):  # noqa: F811
+    """Unsigned, like the build plan's own: the card shows it as the site's word."""
+    members = plan(sweep.client)["members"]
+    assert _each(members, "record_measured_at") == [("2026-12-30T00:00:00Z",)] * 3
 
 
 def test_a_sweep_plan_signs_the_set_of_its_members_under_a_derived_id(sweep):  # noqa: F811

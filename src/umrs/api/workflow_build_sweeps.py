@@ -92,6 +92,9 @@ class SweepPlanMember(BaseModel):
     signed: dict[str, Any] = Field(
         ..., description="Send to .../build/proposal and back at the sweep commit"
     )
+    record_measured_at: str = Field(
+        "", description="When the site's record was measured; not signed"
+    )
 
 
 class BuildSweepPlanResponse(BaseModel):
@@ -229,8 +232,15 @@ def _plan_answer(labels: list[str], targets: list[bp.BuildTarget]) -> dict[str, 
     _sweep_rule(lambda: bs.check_distinct(digests))
     fields = bs.sweep_fields(targets[0], labels, digests)
     sweep_signed, sweep_digest = bs.sign_sweep(fields, plans[0][0]["expires_at"])
+    measured = str(targets[0].record.get("measured_at") or "")
     members = [
-        {"label": label, "plan_id": plan_id, "digest": digest, "signed": signed}
+        {
+            "label": label,
+            "plan_id": plan_id,
+            "digest": digest,
+            "signed": signed,
+            "record_measured_at": measured,
+        }
         for label, (signed, digest, plan_id) in zip(labels, plans, strict=True)
     ]
     return {
