@@ -279,6 +279,26 @@ def test_the_ann_reads_carry_exactly_the_space_index_predicate():
         assert "ORDER BY (e.embedding)::vector(2) <=> (%s::vector)::vector(2)" in sql
 
 
+def test_cosine_backfill_reads_registered_legacy_space_names():
+    rec = _Recorder()
+
+    assert dense.cosines_for(rec, ["n1"], [[1.0, 0.0]], MODEL) == {}
+
+    sql = next(sql for sql in rec.sql if "LEAST(" in sql)
+    assert es.space_filter_sql(SPACE) in sql
+    assert MODEL in sql and SPACE.legacy_names[0] in sql
+    assert "e.modality = %s" in sql
+    assert "LEAST((e.embedding)::vector(2) <=> (%s::vector)::vector(2))" in sql
+
+
+def test_cosine_backfill_empty_inputs_do_not_read_the_registry():
+    rec = _Recorder()
+
+    assert dense.cosines_for(rec, [], [[1.0, 0.0]], MODEL) == {}
+    assert dense.cosines_for(rec, ["n1"], [], MODEL) == {}
+    assert rec.sql == []
+
+
 #: Modules whose source holds a ``<=>`` vector read of the knowledge read
 #: lanes. A new one must join the fence above (and this list).
 FENCED = {
