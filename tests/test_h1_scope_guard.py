@@ -300,9 +300,6 @@ ALLOWLIST: dict[str, str] = {
     "POST /umrs/endpoints": (
         "ADMIN-ONLY: _require_internal_endpoint_writer needs an admin JWT or HMAC-verified admin in strict mode"
     ),
-    "GET /umrs/builds/sweeps": (
-        "IDENTITY-ONLY: non-admin callers are pinned to their verified project and their own user_id"
-    ),
     "GET /umrs/jobs": (
         "IDENTITY-ONLY: non-admin callers are pinned to their verified project and their own user_id"
     ),

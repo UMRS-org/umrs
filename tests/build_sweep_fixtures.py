@@ -11,19 +11,16 @@ from typing import Any
 
 import pytest
 from build_route_fixtures import BUILD, MODULE, PARTITION
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from gated_gate_double import build_report
 from test_gated_trigger import SIGNATURE
 from test_workflow_plans import _h
 from umrs.api import workflow_build_sweeps as sweeps
-from umrs.api.jobs import get_job_store
 from umrs.jobs.store import JobNotFoundError
 from umrs.server import build_receipt as br
 from umrs.server import build_sweep_store as stores
 
 URL = "/umrs/workflows/relax/build/"
-READ = "/umrs/builds/sweeps"
+READ = URL + "sweeps"
 OTHER_MODULE = "other/3"
 VARIANTS: list[dict[str, Any]] = [
     {"label": "plain"},
@@ -74,18 +71,19 @@ class JobStoreDouble:
 def sweep(request, monkeypatch):
     """``SimpleNamespace(client, reader, enqueued, records, jobs, site)``:
     the build route tests' site, an in-memory sweep store over ``records``
-    and a second client that serves the read routes over ``jobs``."""
+    and the job store double ``jobs`` the table is read from (``reader`` is
+    the same client)."""
     site = request.getfixturevalue("site")
     client, _store, _records, enqueued, _gate = site
     records: dict[str, dict[str, Any]] = {}
     monkeypatch.setattr(stores, "_store_factory", lambda: stores.InMemoryBuildSweepStore(records))
     jobs = JobStoreDouble()
-    app = FastAPI()
-    app.include_router(sweeps.router)
-    app.dependency_overrides[get_job_store] = lambda: jobs
+    real_table_jobs = sweeps._table_jobs
+    monkeypatch.setattr(sweeps, "_table_jobs", lambda: jobs)
     return SimpleNamespace(
         client=client,
-        reader=TestClient(app),
+        reader=client,
+        real_table_jobs=real_table_jobs,
         enqueued=enqueued,
         records=records,
         jobs=jobs,

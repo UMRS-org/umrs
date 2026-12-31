@@ -10,8 +10,10 @@
   ``.../build/commit`` is. Every member passes the whole check of a build
   commit before any job is queued; then each is queued through the build
   commit's own seam and the sweep is recorded.
-- ``GET /umrs/builds/sweeps`` and ``GET /umrs/builds/sweeps/{sweep_id}``:
-  the caller's sweeps, and one sweep with its table of results.
+- ``GET /umrs/workflows/{name}/build/sweeps`` and
+  ``GET /umrs/workflows/{name}/build/sweeps/{sweep_id}``: the caller's sweeps
+  of that workflow, and one sweep with its table of results. Both resolve
+  the caller and the workflow as the build routes do.
 
 A sweep adds no rule about a build and no gate message: its members are
 ordinary builds. The record holds ids only; a row of the table is read from
@@ -33,16 +35,13 @@ from pydantic import BaseModel, Field
 from ..server import build_proposal as bp
 from ..server import build_sweep as bs
 from . import workflow_builds as wb
-from .jobs import CallerIdentity, get_caller_identity, get_job_store
+from .jobs import CallerIdentity
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
 
-#: The read routes' own router (the plan and commit routes join
-#: ``api.workflows``' router through :func:`register`).
-router = APIRouter(prefix="/umrs/builds", tags=["builds"])
-
 _NOT_FOUND = "build sweep not found"
+_JOBS_DOWN = "the job store cannot be read now; try again later"
 _STORE_DOWN = "the build sweep store cannot be read now; try again later"
 _NEEDS_STORE = "a sweep commit needs the build sweep store; nothing ran"
 _NOT_THE_MEMBERS = "the members sent are not exactly the plans of this sweep"
@@ -450,6 +449,29 @@ def _read(call: Any) -> Any:
         raise_typed(PlatformError.jobs("unavailable", _STORE_DOWN), cause=exc)
 
 
+def _table_jobs() -> Any:
+    """The job store a table is read from."""
+    jobs = wb._wf().get_optional_job_store()
+    if jobs is None:
+        raise_typed(PlatformError.jobs("unavailable", _JOBS_DOWN))
+    return jobs
+
+
+def _reader(
+    workflow_name: str, caller: Any, http: Request
+) -> tuple[str, CallerIdentity]:
+    """``(the workflow's name, the caller)`` of a read route: the verified
+    caller, their project and a workflow they may see, with the work-level
+    check, exactly as the build routes resolve them."""
+    resolved = wb._resolved(workflow_name, caller, {}, http)
+    reader = CallerIdentity(
+        user_id=resolved.user_id,
+        project_id=str(resolved.verified_project or ""),
+        is_admin=resolved.is_admin,
+    )
+    return resolved.name, reader
+
+
 def _member_job(jobs: Any, caller: Any, job_id: str | None) -> Any:
     """The member's job when the caller may read it, else None."""
     from ..jobs.store import JobNotFoundError
@@ -500,8 +522,11 @@ def _summary(record: dict[str, Any]) -> dict[str, Any]:
     return {**{key: record[key] for key in kept}, "labels": labels}
 
 
-def _may_read(caller: Any, record: dict[str, Any]) -> bool:
-    """The rule of reading a job (``CallerIdentity.can_access_job``)."""
+def _may_read(caller: Any, workflow: str, record: dict[str, Any]) -> bool:
+    """The rule of reading a job (``CallerIdentity.can_access_job``), for a
+    sweep of *workflow* only."""
+    if record["workflow_name"] != workflow:
+        return False
     owner = (record["project_id"], record["user_id"])
     return caller.is_admin or owner == (caller.project_id, caller.user_id)
 
@@ -511,24 +536,27 @@ def _table(jobs: Any, caller: Any, record: dict[str, Any]) -> dict[str, Any]:
     return {**_summary(record), "note": bs.TABLE_NOTE, "rows": rows}
 
 
-def _listed(caller: Any, project_id: str | None, limit: int) -> list[dict[str, Any]]:
-    """The caller's sweeps in their project. Only an admin may name another
-    project, and sees every person's sweeps there (as the job list does)."""
+def _listed(caller: Any, workflow: str, limit: int) -> list[dict[str, Any]]:
+    """The caller's sweeps of *workflow* in their project; an admin sees
+    every person's sweeps there (as the job list does)."""
     from ..server.build_sweep_store import get_build_sweep_store
 
-    admin = caller.is_admin
-    project = project_id if admin and project_id is not None else caller.project_id
-    user = None if admin else caller.user_id
-    return _read(lambda: get_build_sweep_store().list_for(project, user, limit=limit))
+    user = None if caller.is_admin else caller.user_id
+    return _read(
+        lambda: get_build_sweep_store().list_for(
+            caller.project_id, user, workflow_name=workflow, limit=limit
+        )
+    )
 
 
-def _one(caller: Any, sweep_id: str) -> dict[str, Any]:
-    """The record the caller may read; any other answers as an unknown id."""
+def _one(caller: Any, workflow: str, sweep_id: str) -> dict[str, Any]:
+    """The record the caller may read under this workflow; any other answers
+    as an unknown id."""
     from ..server.build_sweep_store import get_build_sweep_store
 
     record = _read(lambda: get_build_sweep_store().get(sweep_id))
-    if record is None or not _may_read(caller, record):
-        raise_typed(PlatformError.jobs("not_found", _NOT_FOUND))
+    if record is None or not _may_read(caller, workflow, record):
+        raise_typed(PlatformError.workflows("not_found", _NOT_FOUND))
     return record
 
 
@@ -536,8 +564,10 @@ def _one(caller: Any, sweep_id: str) -> dict[str, Any]:
 
 
 def register(workflow_router: APIRouter) -> None:
-    """Add the sweep's plan and commit routes to ``api.workflows``' router,
-    after the build routes (the ``workflow_builds`` pattern)."""
+    """Add the sweep's four routes to ``api.workflows``' router, after the
+    build routes (the ``workflow_builds`` pattern). ``build/sweeps`` (the
+    reads) and ``build/sweep/...`` (plan, commit) differ in a whole path
+    segment, so neither can match the other."""
 
     @workflow_router.post(
         "/{workflow_name}/build/sweep/plan",
@@ -582,51 +612,50 @@ def register(workflow_router: APIRouter) -> None:
         require_person(scope_request, PlatformError.workflows, "starting a sweep")
         return _commit(workflow_name, request, caller, scope_request)
 
+    @workflow_router.get(
+        "/{workflow_name}/build/sweeps",
+        operation_id="workflow_build_sweep_list",
+        response_model=BuildSweepListResponse,
+        summary="Your toolchain sweeps of a workflow",
+    )
+    def workflow_build_sweep_list(
+        workflow_name: str,
+        scope_request: Request,
+        limit: int = Query(50, ge=1, le=200),
+        caller: wb._Caller = Depends(wb._caller),
+    ) -> dict[str, Any]:
+        """The caller's sweeps of this workflow in their project, newest
+        first, without rows.
+        # auth: verified
+        """
+        workflow, reader = _reader(workflow_name, caller, scope_request)
+        records = _listed(reader, workflow, limit)
+        return {"sweeps": [_summary(record) for record in records]}
 
-@router.get(
-    "/sweeps",
-    operation_id="build_sweep_list",
-    response_model=BuildSweepListResponse,
-    summary="Your toolchain sweeps",
-)
-def list_build_sweeps(
-    project_id: str | None = Query(
-        None, description="Only an admin may name another project"
-    ),
-    limit: int = Query(50, ge=1, le=200),
-    caller: CallerIdentity = Depends(get_caller_identity),
-) -> dict[str, Any]:
-    """The caller's sweeps in their project, newest first, without rows.
-    # auth: verified
-    """
-    return {
-        "sweeps": [_summary(record) for record in _listed(caller, project_id, limit)]
-    }
-
-
-@router.get(
-    "/sweeps/{sweep_id}",
-    operation_id="build_sweep_get",
-    response_model=BuildSweepResponse,
-    summary="One sweep and its table of results",
-)
-def get_build_sweep(
-    sweep_id: str,
-    caller: CallerIdentity = Depends(get_caller_identity),
-    jobs: Any = Depends(get_job_store),
-) -> dict[str, Any]:
-    """The sweep and one row per member, read from the member job and its
-    stored build receipt now. Another user's sweep answers 404 like an
-    unknown id.
-    # auth: verified
-    """
-    record = _one(caller, sweep_id)
-    return _table(jobs, caller, record)
+    @workflow_router.get(
+        "/{workflow_name}/build/sweeps/{sweep_id}",
+        operation_id="workflow_build_sweep_get",
+        response_model=BuildSweepResponse,
+        summary="One sweep and its table of results",
+    )
+    def workflow_build_sweep_get(
+        workflow_name: str,
+        sweep_id: str,
+        scope_request: Request,
+        caller: wb._Caller = Depends(wb._caller),
+    ) -> dict[str, Any]:
+        """The sweep and one row per member, read from the member job and
+        its stored build receipt now. Another user's sweep, and a sweep of
+        another workflow, answer 404 like an unknown id.
+        # auth: verified
+        """
+        workflow, reader = _reader(workflow_name, caller, scope_request)
+        record = _one(reader, workflow, sweep_id)
+        return _table(_table_jobs(), reader, record)
 
 
 __all__ = [
     "BuildSweepCommitRequest",
     "BuildSweepPlanRequest",
     "register",
-    "router",
 ]

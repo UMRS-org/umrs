@@ -16,6 +16,7 @@ from build_sweep_fixtures import (
     ARTEFACT_SHA,
     LABELS,
     OTHER_MODULE,
+    READ,
     commit_body,
     get,
     plan,
@@ -26,12 +27,12 @@ from build_sweep_fixtures import (
 from gated_gate_double import build_report
 from test_build_routes import site  # noqa: F401 — fixture
 from test_gated_trigger import gated as _trigger_app  # noqa: F401 — fixture
-from test_workflow_plans import CODE, wf  # noqa: F401 — fixture
+from test_workflow_plans import CODE, _h, _level, wf  # noqa: F401 — fixture
 from umrs.server import build_receipt as br
 from umrs.server import build_sweep as bs
 from umrs.server import build_sweep_store as stores
 
-NOT_FOUND = (404, "jobs.not_found", {"detail": "build sweep not found"})
+NOT_FOUND = (404, "workflows.not_found", {"detail": "build sweep not found"})
 
 
 def _committed(s: Any) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -150,16 +151,27 @@ def test_the_record_keeps_no_state_of_a_job(sweep):  # noqa: F811
 def test_another_users_sweep_reads_as_an_unknown_one(sweep):  # noqa: F811
     _body, answer = _committed(sweep)
     path = "/" + answer["sweep_id"]
-    answers = [
-        _answer(get(sweep.reader, path, user="bob")),
-        _answer(get(sweep.reader, path, project="proj-b")),
-        _answer(get(sweep.reader, "/bsw-000000000000000000000000")),
-    ]
-    assert answers == [NOT_FOUND] * 3
-    assert get(sweep.reader, path, user="bob").text == get(sweep.reader, "/bsw-none").text
+    unknown = _answer(get(sweep.reader, "/bsw-000000000000000000000000"))
+    other_project = _answer(get(sweep.reader, path, project="proj-b"))
+    sweep.records[answer["sweep_id"]]["user_id"] = "bob"
+    other_user = _answer(get(sweep.reader, path))
+    assert [unknown, other_project, other_user] == [NOT_FOUND] * 3
+    unseen = get(sweep.reader, path, user="bob")
+    assert (unseen.status_code, unseen.headers[CODE]) == (404, "workflows.not_found")
 
 
-def test_the_list_is_the_callers_own_sweeps_without_rows(sweep):  # noqa: F811
+def test_a_sweep_read_under_another_workflows_name_is_unknown(sweep):  # noqa: F811
+    _body, answer = _committed(sweep)
+    sweep.records[answer["sweep_id"]]["workflow_name"] = "other-flow"
+    assert _answer(get(sweep.reader, "/" + answer["sweep_id"])) == NOT_FOUND
+    assert get(sweep.reader).json() == {"sweeps": []}
+    absent = sweep.reader.get(
+        "/umrs/workflows/other-flow/build/sweeps/" + answer["sweep_id"], headers=_h()
+    )
+    assert (absent.status_code, absent.headers[CODE]) == (404, "workflows.not_found")
+
+
+def test_the_list_is_the_callers_own_sweeps_of_the_workflow_without_rows(sweep):  # noqa: F811
     _body, answer = _committed(sweep)
     own = get(sweep.reader).json()
     assert [entry["sweep_id"] for entry in own["sweeps"]] == [answer["sweep_id"]]
@@ -167,14 +179,62 @@ def test_the_list_is_the_callers_own_sweeps_without_rows(sweep):  # noqa: F811
         "sweep_id", "workflow_name", "version", "project_id", "user_id", "created_at", "bound",
         "labels",
     }  # fmt: skip
-    others = [
-        get(sweep.reader, user="bob").json(),
-        get(sweep.reader, project="proj-b").json(),
-        get(sweep.reader, "?project_id=proj-a", user="bob").json(),
+    assert get(sweep.reader, project="proj-b").json() == {"sweeps": []}
+    ignored = get(sweep.reader, "?project_id=proj-b").json()  # no such parameter
+    assert [entry["sweep_id"] for entry in ignored["sweeps"]] == [answer["sweep_id"]]
+    sweep.records[answer["sweep_id"]]["user_id"] = "bob"
+    assert get(sweep.reader).json() == {"sweeps": []}
+
+
+def test_a_work_level_needs_the_workflows_grant_to_read_a_sweep(sweep):  # noqa: F811
+    _body, answer = _committed(sweep)
+    path = "/" + answer["sweep_id"]
+    narrow, wide = _level("workflow:other"), _level("workflow:relax")
+    refused = [get(sweep.reader, path, **narrow), get(sweep.reader, **narrow)]
+    assert [(r.status_code, r.headers[CODE]) for r in refused] == [
+        (403, "scopes.grant_missing")
+    ] * 2
+    assert get(sweep.reader, path, **wide).json()["sweep_id"] == answer["sweep_id"]
+
+
+def _matched(method: str, path: str) -> list[str]:
+    """The names of the workflow routes that fully match *method* *path*."""
+    from starlette.routing import Match
+    from umrs.api.workflows import router
+
+    scope = {"type": "http", "method": method, "path": "/umrs/workflows/" + path}
+    return [route.name for route in router.routes if route.matches(scope)[0] is Match.FULL]
+
+
+def test_the_sweep_paths_and_the_build_paths_match_one_route_each():
+    matched = {
+        path: _matched(method, path)
+        for method, path in (
+            ("GET", "relax/build/sweeps"),
+            ("GET", "relax/build/sweeps/bsw-1"),
+            ("GET", "relax/build/sweeps/plan"),
+            ("POST", "relax/build/sweep/plan"),
+            ("POST", "relax/build/sweep/commit"),
+            ("POST", "relax/build/plan"),
+            ("POST", "relax/build/proposal"),
+            ("POST", "relax/build/commit"),
+        )
+    }
+    assert matched == {
+        "relax/build/sweeps": ["workflow_build_sweep_list"],
+        "relax/build/sweeps/bsw-1": ["workflow_build_sweep_get"],
+        "relax/build/sweeps/plan": ["workflow_build_sweep_get"],
+        "relax/build/sweep/plan": ["workflow_build_sweep_plan"],
+        "relax/build/sweep/commit": ["workflow_build_sweep_commit"],
+        "relax/build/plan": ["workflow_build_plan"],
+        "relax/build/proposal": ["workflow_build_proposal"],
+        "relax/build/commit": ["workflow_build_commit"],
+    }
+    wrong_method = [
+        _matched("POST", "relax/build/sweeps"),
+        _matched("GET", "relax/build/sweep/plan"),
     ]
-    assert others == [{"sweeps": []}] * 3
-    named = get(sweep.reader, "?project_id=proj-z").json()
-    assert [entry["sweep_id"] for entry in named["sweeps"]] == [answer["sweep_id"]]
+    assert wrong_method == [[], []]
 
 
 def _admin(project: str = "proj-z") -> dict[str, str]:
@@ -190,23 +250,23 @@ def _admin(project: str = "proj-z") -> dict[str, str]:
     }
 
 
-def test_an_admin_reads_a_sweep_and_lists_a_named_project(sweep):  # noqa: F811
+def test_an_admin_reads_a_sweep_and_lists_every_persons_in_their_project(sweep):  # noqa: F811
     _body, answer = _committed(sweep)
-    one = sweep.reader.get("/umrs/builds/sweeps/" + answer["sweep_id"], headers=_admin())
-    named = sweep.reader.get("/umrs/builds/sweeps?project_id=proj-a", headers=_admin())
-    unnamed = sweep.reader.get("/umrs/builds/sweeps", headers=_admin())
+    one = sweep.reader.get(READ + "/" + answer["sweep_id"], headers=_admin())
+    elsewhere = sweep.reader.get(READ, headers=_admin())
+    here = sweep.reader.get(READ, headers=_admin("proj-a"))
     assert (one.status_code, one.json()["user_id"]) == (200, "alice")
-    assert [entry["sweep_id"] for entry in named.json()["sweeps"]] == [answer["sweep_id"]]
-    assert unnamed.json() == {"sweeps": []}
+    assert elsewhere.json() == {"sweeps": []}
+    assert [entry["sweep_id"] for entry in here.json()["sweeps"]] == [answer["sweep_id"]]
 
 
 def test_the_read_routes_need_the_verified_identity(sweep):  # noqa: F811
     _body, answer = _committed(sweep)
     forged = {"X-User-ID": "alice", "X-Verified-Project-ID": "proj-a", "X-Verified-HMAC": "0" * 64}
     answers = [
-        sweep.reader.get("/umrs/builds/sweeps", headers=forged),
-        sweep.reader.get("/umrs/builds/sweeps/" + answer["sweep_id"], headers=forged),
-        sweep.reader.get("/umrs/builds/sweeps"),
+        sweep.reader.get(READ, headers=forged),
+        sweep.reader.get(READ + "/" + answer["sweep_id"], headers=forged),
+        sweep.reader.get(READ),
     ]
     assert [response.status_code for response in answers] == [401, 401, 401]
 
@@ -219,3 +279,14 @@ def test_an_unreadable_sweep_store_is_a_typed_refusal_in_fixed_words(sweep, monk
     answers = [_answer(get(sweep.reader)), _answer(get(sweep.reader, "/bsw-1"))]
     words = {"detail": "the build sweep store cannot be read now; try again later"}
     assert answers == [(503, "jobs.unavailable", words)] * 2
+
+
+def test_a_table_without_a_job_store_is_a_typed_refusal(sweep, monkeypatch):  # noqa: F811
+    from umrs.api import workflow_build_sweeps as sweeps
+    from umrs.api import workflows
+
+    _body, answer = _committed(sweep)
+    monkeypatch.setattr(sweeps, "_table_jobs", sweep.real_table_jobs)
+    monkeypatch.setattr(workflows, "get_optional_job_store", lambda: None)
+    words = {"detail": "the job store cannot be read now; try again later"}
+    assert _answer(get(sweep.reader, "/" + answer["sweep_id"])) == (503, "jobs.unavailable", words)

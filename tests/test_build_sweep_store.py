@@ -118,22 +118,26 @@ def test_the_list_is_one_persons_sweeps_in_one_project_newest_first() -> None:
         ("bsw-2", {"user_id": "bob"}),
         ("bsw-3", {"project_id": "proj-z"}),
         ("bsw-4", {}),
+        ("bsw-5", {"workflow_name": "other"}),
     ):
         store.put(_record(sweep_id, **over))
     store.records["bsw-1"]["created_at"] = "2026-12-30T00:00:00+00:00"
     store.records["bsw-4"]["created_at"] = "2026-12-31T00:00:00+00:00"
     store.records["bsw-2"]["created_at"] = "2026-12-29T00:00:00+00:00"
+    store.records["bsw-5"]["created_at"] = "2027-01-01T00:00:00+00:00"
     ids = {
         "alice": [r["sweep_id"] for r in store.list_for("proj-a", "alice")],
         "project": [r["sweep_id"] for r in store.list_for("proj-a")],
         "one": [r["sweep_id"] for r in store.list_for("proj-a", "alice", limit=1)],
         "none": store.list_for("proj-q", "alice"),
+        "workflow": [r["sweep_id"] for r in store.list_for("proj-a", workflow_name="other")],
     }
     assert ids == {
-        "alice": ["bsw-4", "bsw-1"],
-        "project": ["bsw-4", "bsw-1", "bsw-2"],
-        "one": ["bsw-4"],
+        "alice": ["bsw-5", "bsw-4", "bsw-1"],
+        "project": ["bsw-5", "bsw-4", "bsw-1", "bsw-2"],
+        "one": ["bsw-5"],
         "none": [],
+        "workflow": ["bsw-5"],
     }
 
 
@@ -231,8 +235,14 @@ def test_get_and_list_read_rows_into_records() -> None:
     assert store.list_for("proj-a") == [held]
     assert pool.calls == [
         (stores._GET_SQL, ("bsw-1",)),
-        (stores._LIST_SQL, ("proj-a", "alice", 200)),
-        (stores._LIST_PROJECT_SQL, ("proj-a", 50)),
+        (stores.list_sql("user_id"), ("proj-a", "alice", 200)),
+        (stores.list_sql(), ("proj-a", 50)),
+    ]
+    store.list_for("proj-a", "alice", workflow_name="relax")
+    store.list_for("proj-a", workflow_name="relax")
+    assert pool.calls[3:] == [
+        (stores.list_sql("user_id", "workflow_name"), ("proj-a", "alice", "relax", 50)),
+        (stores.list_sql("workflow_name"), ("proj-a", "relax", 50)),
     ]
     assert BuildSweepStore(_Pool()).get("bsw-1") is None
 
@@ -247,6 +257,15 @@ def test_a_failing_statement_rolls_back_and_returns_the_connection() -> None:
     with pytest.raises(ValueError, match="sweep"):
         BuildSweepStore(refusing).put(_record(status="running"))
     assert refusing.events == []
+
+
+def test_the_list_statement_names_only_fixed_columns_and_orders_newest_first() -> None:
+    both = stores.list_sql("user_id", "workflow_name")
+    assert both.endswith(
+        " WHERE project_id = %s AND user_id = %s AND workflow_name = %s"
+        " ORDER BY created_at DESC, sweep_id LIMIT %s"
+    )
+    assert stores.list_sql().count("%s") == 2
 
 
 # ── factory ──────────────────────────────────────────────────────────────────

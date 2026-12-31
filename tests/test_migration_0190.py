@@ -88,7 +88,7 @@ def test_0190_twice_keeps_one_row_per_sweep_and_only_its_owner_rewrites_it(pg_co
         cur.execute(stores._GET_SQL, ("bsw-190",))
         kept = stores._from_row(cur.fetchone())
         cur.execute(stores._PUT_SQL, (*given[:6], later))
-        cur.execute(stores._LIST_SQL, ("p-190", "u-190", 5))
+        cur.execute(stores.list_sql("user_id", "workflow_name"), ("p-190", "u-190", "w", 5))
         listed = [stores._from_row(row) for row in cur.fetchall()]
     assert (kept["user_id"], kept["members"][0]["job_id"]) == ("u-190", None)
     assert [row["members"][0]["job_id"] for row in listed] == ["job-1"]

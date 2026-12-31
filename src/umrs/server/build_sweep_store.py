@@ -48,8 +48,19 @@ _PUT_SQL = (
     " AND build_sweeps.user_id = EXCLUDED.user_id"
 )
 _ORDER = " ORDER BY created_at DESC, sweep_id LIMIT %s"
-_LIST_SQL = f"{_SELECT} WHERE project_id = %s AND user_id = %s{_ORDER}"
-_LIST_PROJECT_SQL = f"{_SELECT} WHERE project_id = %s{_ORDER}"
+#: The optional filters of a list, in the order their values are given.
+_FILTERS = ("user_id", "workflow_name")
+
+
+def list_sql(*filters: str) -> str:
+    """The list statement for a project and the named *filters*."""
+    where = " AND ".join(f"{name} = %s" for name in ("project_id", *filters))
+    return f"{_SELECT} WHERE {where}{_ORDER}"
+
+
+def _given_filters(values: tuple[str | None, ...]) -> dict[str, str]:
+    pairs = zip(_FILTERS, values, strict=True)
+    return {name: value for name, value in pairs if value is not None}
 
 
 def _is_count(value: Any) -> bool:
@@ -171,14 +182,18 @@ class BuildSweepStore:
         self._rows(_PUT_SQL, params)
 
     def list_for(
-        self, project_id: str, user_id: str | None = None, *, limit: int = 50
+        self,
+        project_id: str,
+        user_id: str | None = None,
+        *,
+        workflow_name: str | None = None,
+        limit: int = 50,
     ) -> list[dict[str, Any]]:
-        """The sweeps of *project_id*, newest first; of one person when
-        *user_id* is given."""
-        if user_id is None:
-            rows = self._rows(_LIST_PROJECT_SQL, (project_id, _limit(limit)))
-        else:
-            rows = self._rows(_LIST_SQL, (project_id, user_id, _limit(limit)))
+        """The sweeps of *project_id*, newest first; of one person and of
+        one workflow when those are given."""
+        given = _given_filters((user_id, workflow_name))
+        params = (project_id, *given.values(), _limit(limit))
+        rows = self._rows(list_sql(*given), params)
         return [_from_row(row) for row in rows]
 
 
@@ -210,12 +225,16 @@ class InMemoryBuildSweepStore:
                 earlier["members"] = held["members"]
 
     def list_for(
-        self, project_id: str, user_id: str | None = None, *, limit: int = 50
+        self,
+        project_id: str,
+        user_id: str | None = None,
+        *,
+        workflow_name: str | None = None,
+        limit: int = 50,
     ) -> list[dict[str, Any]]:
-        wanted = [r for r in self.records.values() if r["project_id"] == project_id]
-        if user_id is not None:
-            wanted = [r for r in wanted if r["user_id"] == user_id]
-        newest = sorted(wanted, key=lambda r: r["sweep_id"])
+        wanted = {"project_id": project_id, **_given_filters((user_id, workflow_name))}
+        held = [r for r in self.records.values() if wanted.items() <= r.items()]
+        newest = sorted(held, key=lambda r: r["sweep_id"])
         newest = sorted(newest, key=lambda r: r["created_at"], reverse=True)
         return copy.deepcopy(newest[: _limit(limit)])
 
@@ -260,5 +279,6 @@ __all__ = [
     "InMemoryBuildSweepStore",
     "checked_record",
     "get_build_sweep_store",
+    "list_sql",
     "set_build_sweep_store_factory",
 ]
