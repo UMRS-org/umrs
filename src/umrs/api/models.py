@@ -23,6 +23,7 @@ See DEVELOPMENT_OBJECTIVES.md Section 1.9.2 for design details.
 
 import json
 import logging
+import math
 import os
 import shlex
 import uuid
@@ -33,7 +34,14 @@ from typing import Any
 import psycopg2
 from fastapi import APIRouter, Depends, Header, Query, status
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from ..jobs.models import JobType, RestartPolicy
 from ..jobs.store import DuplicateJobError, JobStore
@@ -2463,8 +2471,20 @@ class CertificationRecordRequest(BaseModel):
     sif_sha256: str = ""
     certified_config: dict[str, Any] = Field(default_factory=dict)
     smoke_test_passed: bool = Field(default=False, strict=True)
-    smoke_test_duration_ms: float = 0.0
+    smoke_test_duration_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     smoke_test_output_hash: str = ""
+
+    @field_validator("smoke_test_duration_ms", mode="before")
+    @classmethod
+    def _smoke_test_duration_is_finite(cls, value: Any) -> Any:
+        if isinstance(value, float) and not math.isfinite(value):
+            # Keep FastAPI's 422 response serializable for non-finite JSON numbers.
+            raise ValidationError.from_exception_data(
+                cls.__name__,
+                [{"type": "finite_number", "loc": (), "input": str(value)}],
+            )
+        return value
+
     smoke_test_prompt: str = Field(
         default="",
         description=(
