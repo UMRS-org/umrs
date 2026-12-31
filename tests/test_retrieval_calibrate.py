@@ -269,6 +269,38 @@ def test_modality_scopes_null_calibration():
     _assert_modality_probe_reads((text_pool, image_pool))
 
 
+def test_null_cache_separates_ambient_visibility():
+    encode = _Encoder()
+    excluded_spec = _spec(include_ambient=False)
+    included_spec = replace(excluded_spec, include_ambient=True)
+    assert calibrate.scope_key(excluded_spec, E5, 500) != calibrate.scope_key(
+        included_spec, E5, 500
+    )
+
+    excluded = null_for(_Pool(), excluded_spec, encode, E5, vectors=500, stamp="t1")
+    included = null_for(
+        _Pool(cosines=_other_cosines()), included_spec, encode, E5, vectors=500, stamp="t1"
+    )
+    assert encode.computed == 2
+    assert included is not excluded
+    assert included.mu == pytest.approx(statistics.fmean(_other_cosines()))
+
+    # Once both entries exist, either visibility scope still hits its own null.
+    assert (
+        null_for(
+            _Pool(cosines=_other_cosines()),
+            excluded_spec,
+            encode,
+            E5,
+            vectors=500,
+            stamp="t1",
+        )
+        is excluded
+    )
+    assert null_for(_Pool(), included_spec, encode, E5, vectors=500, stamp="t1") is included
+    assert encode.computed == 2
+
+
 def test_the_cache_separates_resolved_spaces_with_the_same_model_basename():
     first_space = EmbeddingSpace(space_id="space_a", model_name="/models/a/shared", dimension=2)
     second_space = EmbeddingSpace(space_id="space_b", model_name="/models/b/shared", dimension=2)
