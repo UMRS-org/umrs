@@ -574,6 +574,16 @@ def _copy_file(
     try:
         sha256 = copy.run(remote)
         require_unchanged(adapter, job.spec["path"], entry)
+        checksum = (manifest.origin or {}).get("remote_checksum")
+        if checksum:
+            algorithm, _, expected = checksum.partition(":")
+            if (
+                algorithm.strip().lower().replace("-", "") == "sha256"
+                and expected.strip().lower() != sha256
+            ):
+                raise ImportFailed(
+                    "checksum_mismatch", "the copied bytes do not match the remote SHA-256"
+                )
         return _finish(worker, manifest, sha256)
     except BaseException:
         _abort(worker, manifest)

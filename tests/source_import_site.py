@@ -48,6 +48,7 @@ class Remote:
 
     def __init__(self) -> None:
         self.data, self.etag, self.size = DATA, '"v1"', None
+        self.checksum = None
         self.drops, self.gets = 0, []
         self.credentials: list = []
         self.after_get = lambda: None
@@ -76,13 +77,19 @@ class Remote:
         if not url.rstrip("/").endswith(("/cam/a.mp4", "/data")):
             return Response(404)
         size = len(self.data) if self.size is None else self.size
+        checksum = (
+            f"<oc:checksums><oc:checksum>{self.checksum}</oc:checksum></oc:checksums>"
+            if self.checksum
+            else ""
+        )
         return Response(
             207,
             (
-                '<d:multistatus xmlns:d="DAV:"><d:response>'
+                '<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response>'
                 "<d:href>/dav/data/cam/a.mp4</d:href><d:propstat><d:prop><d:resourcetype/>"
                 f"<d:getcontentlength>{size}</d:getcontentlength>"
                 f"<d:getetag>{self.etag}</d:getetag>"
+                f"{checksum}"
                 "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
                 "</d:response></d:multistatus>"
             ).encode(),
