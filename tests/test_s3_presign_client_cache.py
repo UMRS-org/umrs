@@ -11,8 +11,12 @@ from types import SimpleNamespace
 import umrs.shared.storage.s3_presign as s3_presign
 
 
-def _fake_s3_client(access_key: str, secret_key: str):
-    creds = SimpleNamespace(access_key=access_key, secret_key=secret_key)
+def _fake_s3_client(access_key: str, secret_key: str, session_token: str | None = None):
+    creds = SimpleNamespace(
+        access_key=access_key,
+        secret_key=secret_key,
+        token=session_token,
+    )
     return SimpleNamespace(_request_signer=SimpleNamespace(_credentials=creds))
 
 
@@ -43,6 +47,37 @@ def test_presign_client_is_cached_per_user(monkeypatch):
     client_a2 = s3_presign._get_presign_client(user_a, endpoint_override=endpoint)
     assert client_a2 is client_a
     assert created == ["user_a", "user_b"]
+
+
+def test_presign_client_refreshes_rotated_credentials_and_preserves_session_tokens(monkeypatch):
+    monkeypatch.setattr(s3_presign, "_presign_clients", {})
+
+    created = []
+
+    def fake_boto3_client(_service, **kwargs):
+        created.append(kwargs)
+        return SimpleNamespace(session_token=kwargs["aws_session_token"])
+
+    monkeypatch.setattr(s3_presign.boto3, "client", fake_boto3_client)
+    endpoint = "https://s3.external.example"
+    user = _fake_s3_client("user_a", "secret_a", "token_one")
+
+    first = s3_presign._get_presign_client(user, endpoint_override=endpoint)
+    assert first.session_token == "token_one"
+    assert s3_presign._get_presign_client(user, endpoint_override=endpoint) is first
+    assert len(created) == 1
+
+    # Rotate only the temporary token; the other credentials stay identical.
+    user._request_signer._credentials.token = "token_two"
+    second = s3_presign._get_presign_client(user, endpoint_override=endpoint)
+
+    assert second is not first
+    assert created[1]["aws_session_token"] == second.session_token == "token_two"
+    assert len(created) == 2
+
+    # The complete rotated credential tuple now has its own stable cache entry.
+    assert s3_presign._get_presign_client(user, endpoint_override=endpoint) is second
+    assert len(created) == 2
 
 
 def test_presign_client_no_endpoint_returns_original(monkeypatch):

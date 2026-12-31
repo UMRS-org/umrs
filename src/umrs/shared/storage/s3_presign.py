@@ -37,7 +37,7 @@ DEFAULT_TTL_SEC = 3600
 #
 # Example: ``S3_PRESIGN_ENDPOINT=http://minio-host:19000``
 
-_presign_clients: dict[tuple[str, str], Any] = {}
+_presign_clients: dict[tuple[str, str, str, str | None], Any] = {}
 
 
 def _get_presign_endpoint(endpoint_override: str | None = None):
@@ -79,10 +79,13 @@ def _get_presign_client(s3_client, endpoint_override: str | None = None):
     # Extract credentials from the existing client's session.
     creds = s3_client._request_signer._credentials
 
-    # Cache per (endpoint, access_key): presigned URLs embed the signing
+    # Cache per complete credential set: presigned URLs embed the signing
     # credentials, so a cache keyed by endpoint alone would reuse the first
-    # user's credentials for every other user (403 on their buckets).
-    cache_key = (endpoint, creds.access_key)
+    # user's credentials for every other user (403 on their buckets).  Include
+    # the session token so rotated temporary credentials cannot reuse a stale
+    # client.
+    session_token = getattr(creds, "token", None)
+    cache_key = (endpoint, creds.access_key, creds.secret_key, session_token)
     if cache_key in _presign_clients:
         return _presign_clients[cache_key]
 
@@ -91,6 +94,7 @@ def _get_presign_client(s3_client, endpoint_override: str | None = None):
         endpoint_url=endpoint,
         aws_access_key_id=creds.access_key,
         aws_secret_access_key=creds.secret_key,
+        aws_session_token=session_token,
         config=BotoConfig(signature_version="s3v4"),
     )
     _presign_clients[cache_key] = client
