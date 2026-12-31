@@ -9,10 +9,16 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from umrs.api import rag as rag_module
 from umrs.api.rag import router
+from umrs.knowledge.rag_upload_mint import (
+    MINT_CHUNK_CLASS,
+    MINT_DOC_CLASS,
+    MINT_PART_OF_RELATION,
+)
 from umrs.orchestrator.endpoint_registry import EndpointRegistry, get_registry
 
 
@@ -206,3 +212,35 @@ async def test_mint_caps_at_100_chunks(monkeypatch):
 
     assert minted == 100
     _assert_minted_graph(store_holder["store"])
+
+
+@pytest.mark.asyncio
+async def test_proxy_mint_uses_typed_document_chunk_and_part_of_classes(monkeypatch):
+    store = _FakeStore(object())
+
+    async def fake_pool(request):
+        return object()
+
+    monkeypatch.setattr("umrs.api._asyncpg_pool.knowledge_asyncpg_pool", fake_pool)
+    monkeypatch.setattr("umrs.knowledge.store.KnowledgeStore", lambda _pool: store)
+
+    minted = await rag_module._mint_knowledge_nodes(
+        request=None,
+        user_id="u1",
+        project_id="test-project",
+        document_id="doc-typed",
+        filename="typed.txt",
+        mime_type="text/plain",
+        chunk_details=_mk_chunk_details(2),
+    )
+
+    assert minted == 2
+    assert [n.node_class for n in store.nodes] == [
+        MINT_DOC_CLASS,
+        MINT_CHUNK_CLASS,
+        MINT_CHUNK_CLASS,
+    ]
+    assert [e.relation_class for e in store.edges] == [
+        MINT_PART_OF_RELATION,
+        MINT_PART_OF_RELATION,
+    ]
