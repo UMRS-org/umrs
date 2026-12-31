@@ -347,6 +347,25 @@ def test_start_refuses_a_drifted_pg_authority_and_names_the_remedy(pg, store, mo
     assert _KEY not in text
 
 
+def test_pg_authority_refuses_an_unreadable_user_file(pg, store, monkeypatch):
+    secret = "not valid JSON: private-address@example.org"
+    store.dir.mkdir(parents=True)
+    (store.dir / "broken.json").write_text(secret)
+
+    drift = read_drift(store)
+    assert drift.drifted is True
+    assert drift.unreadable == ("broken",)
+    assert drift.lines() == ["broken: unreadable user file"]
+    assert secret not in "\n".join(drift.lines())
+
+    with pytest.raises(SystemExit) as caught:
+        _start(monkeypatch, store)
+    message = str(caught.value)
+    assert "broken: unreadable user file" in message
+    assert "never falls back" not in message
+    assert secret not in message
+
+
 def test_start_refuses_when_the_database_is_down(pg, store, monkeypatch):
     pg.down = True
     with pytest.raises(SystemExit, match="never falls back"):
