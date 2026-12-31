@@ -57,6 +57,26 @@ def test_sandbox_limits_container_processes():
     assert seen["argv"].count("--pids-limit=512") == 1
 
 
+def test_embedding_sandbox_bounds_file_descriptors():
+    argv = es.build_argv(CONFIG)
+    assert argv.count("--ulimit") == 1
+    assert argv[argv.index("--ulimit") + 1] == "nofile=256:256"
+
+    seen = {}
+    reply = json.dumps({"ok": True, "chunks": [], "vectors": []})
+    result = es.run_worker(
+        CONFIG,
+        {"texts": []},
+        module=es.EMBED_WORKER_MODULE,
+        runner=_runner(reply, capture=seen),
+    )
+
+    assert result == {"ok": True, "chunks": [], "vectors": []}
+    assert seen["argv"] == argv
+    assert seen["argv"].count("--ulimit") == 1
+    assert seen["argv"][seen["argv"].index("--ulimit") + 1] == "nofile=256:256"
+
+
 def test_podman_profile_uses_bounded_noexec_scratch():
     argv = es.build_argv(CONFIG)
     scratch = [arg for arg in argv if arg.startswith("--tmpfs=/tmp")]

@@ -37,6 +37,31 @@ def check_not_an_id(name: str) -> None:
         raise UMRSError(refusal, code="model_name_invalid")
 
 
+def stage(
+    transport: GatewayTransport,
+    *,
+    huggingface_id: str,
+    name: str,
+    scope: str,
+    model_type: str,
+    project_id: str | None,
+    description: str | None,
+    serving_profile: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Ask the server to stage a repository as one durable model-download job."""
+    body = {
+        "huggingface_id": huggingface_id,
+        "name": name,
+        "scope": scope,
+        "model_type": model_type,
+        "project_id": project_id,
+        "description": description,
+        "serving_profile": serving_profile,
+    }
+    result = transport.request("POST", f"{_MODELS}/stage", json_body=body)
+    return data_reply(result, "job_id")
+
+
 def register(transport: GatewayTransport, entry: dict[str, Any]) -> dict[str, Any]:
     """Add *entry* to the model catalog; returns the stored entry."""
     name = entry["name"]

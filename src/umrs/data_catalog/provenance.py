@@ -387,8 +387,13 @@ def lookup(conn: Any, bucket: str, key: str, etag: str = "") -> ObjectProvenance
 
 
 _SELECT_MANY = (
-    f"SELECT {', '.join(_COLUMNS)} FROM object_provenance "
-    "WHERE bucket = ANY(%s) AND key = ANY(%s) ORDER BY created_at DESC"
+    f"SELECT {', '.join(f'p.{column}' for column in _COLUMNS)} "
+    "FROM object_provenance AS p "
+    "JOIN unnest(%s::text[], %s::text[], %s::text[]) "
+    "AS requested(bucket, key, etag) "
+    "ON p.bucket = requested.bucket AND p.key = requested.key "
+    "AND (requested.etag = '' OR p.etag = requested.etag) "
+    "ORDER BY p.created_at DESC"
 )
 
 #: One object a page or a run names: ``(bucket, key, etag)``; ``etag`` is
@@ -430,10 +435,12 @@ def lookup_many(conn: Any, refs: list[ObjectRef]) -> dict[tuple[str, str], Objec
     a query or a ``head_object`` per key), keyed by ``(bucket, key)``."""
     if not refs:
         return {}
-    buckets = sorted({bucket for bucket, _key, _etag in refs})
-    keys = sorted({key for _bucket, key, _etag in refs})
+    requested = sorted(set(refs))
+    buckets = [bucket for bucket, _key, _etag in requested]
+    keys = [key for _bucket, key, _etag in requested]
+    etags = [etag for _bucket, _key, etag in requested]
     with conn.cursor() as cur:
-        cur.execute(_SELECT_MANY, (buckets, keys))
+        cur.execute(_SELECT_MANY, (buckets, keys, etags))
         rows = _by_object(cur.fetchall())
     return {(ref[0], ref[1]): _pick(rows, ref) for ref in refs}
 

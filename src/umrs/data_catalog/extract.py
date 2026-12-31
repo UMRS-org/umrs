@@ -551,6 +551,9 @@ class _SpoolWriter:
 def _copy_xml_parts(source: BinaryIO, target: BinaryIO) -> None:
     """Copy a zip package part by part, streamed; a part that is not XML
     (``.xml`` / ``.rels``) keeps its name with no bytes."""
+    from ..knowledge.office_extract import _OfficeXmlBudget
+
+    budget = _OfficeXmlBudget()
     writer: Any = _SpoolWriter(target)
     with (
         zipfile.ZipFile(source) as package,
@@ -561,7 +564,7 @@ def _copy_xml_parts(source: BinaryIO, target: BinaryIO) -> None:
                 slim.writestr(info.filename, b"")
                 continue
             with package.open(info) as part, slim.open(info.filename, "w") as out:
-                shutil.copyfileobj(part, out, 1 << 20)
+                shutil.copyfileobj(budget.reader(part), out, 1 << 20)
 
 
 def _extract_image_metadata(content: bytes) -> str:

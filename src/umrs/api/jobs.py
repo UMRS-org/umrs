@@ -1841,6 +1841,24 @@ def _load_or_mint_credentials(
     return record.to_dict()
 
 
+def _attempt_s3_config(project_id: str) -> Any:
+    """Resolve the job project's store, refusing an unreadable binding."""
+    from ..shared.storage.project_storage import (
+        ProjectStorageUnavailable,
+        project_s3_config,
+    )
+    from ..shared.storage.s3_config import get_s3_config
+
+    try:
+        bound = project_s3_config(project_id)
+    except ProjectStorageUnavailable as exc:
+        raise_typed(
+            PlatformError.jobs("unavailable", "Project storage unavailable"),
+            cause=exc,
+        )
+    return bound if bound is not None else get_s3_config()
+
+
 @router.post(
     "/{job_id}/attempts/{attempt_id}/credentials",
     summary="Mint attempt-scoped S3 credentials (WP-11)",
@@ -1892,7 +1910,6 @@ async def mint_attempt_sts_credentials(
     """
     from ..jobs.attempt_credentials import AttemptCredentials
     from ..jobs.sts_federation import STSFederationError, assume_role_for_attempt
-    from ..shared.storage.s3_config import get_s3_config
 
     try:
         job = store.get_job(job_id)
@@ -1911,7 +1928,7 @@ async def mint_attempt_sts_credentials(
         )
     record = AttemptCredentials.from_dict(raw)
 
-    config = get_s3_config()
+    config = _attempt_s3_config(job.project_id)
     try:
         creds = assume_role_for_attempt(
             record,
@@ -1994,9 +2011,7 @@ async def presign_for_attempt(
         )
 
     ttl = min(body.ttl_sec or record.ttl_sec, record.ttl_sec)
-    from ..shared.storage.s3_config import get_s3_config
-
-    config = get_s3_config()
+    config = _attempt_s3_config(job.project_id)
     client = config.get_client()
     from ..shared.storage.s3_presign import (
         generate_presigned_get,

@@ -89,15 +89,16 @@ def test_filesystem_honors_max_files(tmp_path, monkeypatch):
     config = _config(tmp_path)
     config.settings["max_files"] = 2
     read_filenames = []
-    original_read_text = Path.read_text
+    original_open = Path.open
 
-    def tracked_read_text(path, *args, **kwargs):
-        read_filenames.append(path.name)
-        if len(read_filenames) > 2:
-            raise AssertionError("max_files did not prevent the third file read")
-        return original_read_text(path, *args, **kwargs)
+    def tracked_open(path, *args, **kwargs):
+        if args and args[0] == "rb":
+            read_filenames.append(path.name)
+            if len(read_filenames) > 2:
+                raise AssertionError("max_files did not prevent the third file read")
+        return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", tracked_read_text)
+    monkeypatch.setattr(Path, "open", tracked_open)
 
     documents = list(FilesystemConnector().fetch(config))
 
@@ -105,6 +106,36 @@ def test_filesystem_honors_max_files(tmp_path, monkeypatch):
     assert len(read_filenames) == 2
     assert {document.source_id for document in documents} == set(read_filenames)
     assert set(read_filenames) < filenames
+
+
+def test_filesystem_enforces_cap_when_size_changes_after_stat(tmp_path, monkeypatch):
+    oversized = tmp_path / "oversized.txt"
+    oversized.write_bytes(b"12345")
+    exact = tmp_path / "exact.txt"
+    exact.write_bytes(b"1234")
+    later = tmp_path / "later.txt"
+    later.write_bytes(b"ok")
+    config = _config(tmp_path)
+    config.settings["max_file_size"] = 4
+    original_stat = Path.stat
+
+    def stale_stat(path, *args, **kwargs):
+        stat = original_stat(path, *args, **kwargs)
+        if path != oversized:
+            return stat
+        values = list(stat)
+        values[6] = 1
+        return os.stat_result(values)
+
+    monkeypatch.setattr(Path, "stat", stale_stat)
+
+    documents = list(FilesystemConnector().fetch(config))
+
+    assert {document.source_id: document.content for document in documents} == {
+        "exact.txt": "1234",
+        "later.txt": "ok",
+    }
+    assert all(len(document.content.encode()) <= 4 for document in documents)
 
 
 def test_filesystem_skips_symlink_outside_root(tmp_path):

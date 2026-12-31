@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -142,7 +144,7 @@ def client(store):
     return TestClient(_app(store, caller=_FakeCaller()))
 
 
-class TestCredentialRoutes:
+class TestAttemptRoutes:
     def test_mint_persists_and_returns_record(self, client, store):
         data = client.post("/umrs/jobs/job-1/attempts/att-1/credentials").json()
         record = data["credentials"]
@@ -191,6 +193,62 @@ class TestCredentialRoutes:
             json={"key": "jobs/job-1/attempt_2/out/x.csv", "method": "get"},
         )
         assert resp.status_code == 403
+
+    def test_presign_uses_project_bound_store(self, store, monkeypatch):
+        bound_client = MagicMock(name="bound_s3_client")
+        bound = SimpleNamespace(
+            bucket="project-bucket",
+            get_client=MagicMock(return_value=bound_client),
+        )
+        resolve = MagicMock(return_value=bound)
+        generate = MagicMock(return_value="https://s3/presigned")
+        monkeypatch.setattr(
+            "umrs.shared.storage.project_storage.project_s3_config", resolve
+        )
+        monkeypatch.setattr(
+            "umrs.shared.storage.s3_presign.generate_presigned_get", generate
+        )
+        client = TestClient(_app(store, caller=_FakeCaller()))
+        client.post("/umrs/jobs/job-1/attempts/att-1/credentials")
+
+        resp = client.post(
+            "/umrs/jobs/job-1/attempts/att-1/presign",
+            json={"key": "jobs/job-1/attempt_1/out/x.csv", "method": "get"},
+        )
+
+        assert resp.status_code == 200
+        resolve.assert_called_once_with("proj-x")
+        bound.get_client.assert_called_once_with()
+        used_client, bucket, key = generate.call_args.args
+        assert used_client is bound_client
+        assert bucket == "project-bucket"
+        assert key == "jobs/job-1/attempt_1/out/x.csv"
+
+        outside = client.post(
+            "/umrs/jobs/job-1/attempts/att-1/presign",
+            json={"key": "jobs/job-1/attempt_2/out/x.csv", "method": "get"},
+        )
+        assert outside.status_code == 403
+        generate.assert_called_once()
+
+    def test_presign_unreadable_project_binding_fails_closed(
+        self, store, monkeypatch
+    ):
+        from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+        monkeypatch.setattr(
+            "umrs.shared.storage.project_storage.project_s3_config",
+            MagicMock(side_effect=ProjectStorageUnavailable("registry unreadable")),
+        )
+        client = TestClient(_app(store, caller=_FakeCaller()))
+        client.post("/umrs/jobs/job-1/attempts/att-1/credentials")
+
+        resp = client.post(
+            "/umrs/jobs/job-1/attempts/att-1/presign",
+            json={"key": "jobs/job-1/attempt_1/out/x.csv", "method": "get"},
+        )
+
+        assert resp.status_code == 503
 
     def test_presign_put_routes_put_generator(self, client, monkeypatch):
         monkeypatch.setattr(

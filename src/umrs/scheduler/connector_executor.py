@@ -108,8 +108,10 @@ class ConnectorSyncExecutor:
         reg = registry or get_connector_registry()
         due = self._store.get_due(now)
         summary = TickSummary(due=len(due))
-        for index, sched in enumerate(due):
-            if index >= self._max_schedules:
+        connector_attempts = 0
+        for sched in due:
+            is_connector = sched.job_type == "connector_sync"
+            if is_connector and connector_attempts >= self._max_schedules:
                 result = ExecutorResult(
                     schedule_id=sched.schedule_id,
                     schedule_name=sched.name,
@@ -120,6 +122,8 @@ class ConnectorSyncExecutor:
                     ),
                 )
             else:
+                if is_connector:
+                    connector_attempts += 1
                 try:
                     result = self._execute_one(sched, reg, ingest)
                 except Exception as exc:
