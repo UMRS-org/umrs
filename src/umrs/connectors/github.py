@@ -17,11 +17,13 @@ from datetime import datetime
 from typing import Any
 
 from . import (
+    _MAX_JSON_RESPONSE_SIZE,
     Connector,
     ConnectorConfig,
     ConnectorType,
     Document,
     SyncCheckpoint,
+    _read_json_response,
     register_connector,
 )
 
@@ -93,7 +95,7 @@ class GitHubConnector(Connector):
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
+            return _read_json_response(resp, _MAX_JSON_RESPONSE_SIZE)
 
     def _fetch_tree(
         self,
