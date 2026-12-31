@@ -495,6 +495,41 @@ def test_github_tree_failure_is_not_a_successful_empty_sync(monkeypatch):
     ]
 
 
+def test_truncated_recursive_tree_is_not_silently_accepted(monkeypatch):
+    connector = GitHubConnector()
+    tree = [{"type": "blob", "path": "README.md", "size": 7, "sha": "abc123"}]
+    response = {"tree": tree, "truncated": True}
+    monkeypatch.setattr(connector, "_request", lambda *_args, **_kwargs: response)
+    file_fetches = []
+
+    def fetch_file_content(_repo, path, _token, _branch):
+        file_fetches.append(path)
+        return "content"
+
+    monkeypatch.setattr(connector, "_fetch_file_content", fetch_file_content)
+    message = "GitHub tree for owner/repo@main is truncated; refusing to sync a partial repository index"
+
+    with pytest.raises(RuntimeError, match=message):
+        connector._fetch_tree("owner/repo", "token", "main")
+
+    ingested = []
+    report = ConnectorSyncRunner(InMemorySyncStateStore()).run(
+        connector, _tree_config(), ingest=ingested.append
+    )
+
+    assert report.status == "error"
+    assert report.error == f"RuntimeError: {message}"
+    assert report.docs_seen == 0
+    assert report.docs_synced == 0
+    assert ingested == []
+    assert file_fetches == []
+
+    response["truncated"] = False
+    assert connector._fetch_tree("owner/repo", "token", "main") == tree
+    del response["truncated"]
+    assert connector._fetch_tree("owner/repo", "token", "main") == tree
+
+
 def test_file_content_request_percent_encodes_path(monkeypatch):
     requests = []
 

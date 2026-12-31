@@ -109,6 +109,11 @@ class GitHubConnector(Connector):
             token,
             {"recursive": "1"},
         )
+        if data.get("truncated"):
+            raise RuntimeError(
+                f"GitHub tree for {repo}@{branch} is truncated; "
+                "refusing to sync a partial repository index"
+            )
         return data.get("tree", [])
 
     def _fetch_file_content(
