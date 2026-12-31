@@ -461,8 +461,10 @@ async def test_label_vectors_never_become_the_bundle_embedding_pin(db):
     for i, node in enumerate(nodes):
         await store.upsert_node(node)
         await store.upsert_node_embedding(node.node_id, "/m/e5#label", [1.0, float(i)])
-    await store.upsert_node_embedding(nodes[0].node_id, "/m/e5", [1.0, 0.0, 0.0])
+    await store.upsert_node_embedding(
+        nodes[0].node_id, "/models/e5-base-v2", [1.0, 0.0, 0.0]
+    )
     engine = KnowledgeExportEngine(store, Path("/nonexistent"))
     engine._copied = await copied_graphs(pool, project)
     pin = await engine._pin_from_node_embeddings(project)
-    assert pin is not None and pin["model_path"] == "/m/e5"
+    assert pin is not None and pin["model_path"] == "/models/e5-base-v2"

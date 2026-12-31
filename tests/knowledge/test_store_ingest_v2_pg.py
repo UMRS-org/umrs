@@ -106,7 +106,9 @@ async def _node_with_vectors(store: KnowledgeStore, project: str) -> None:
         )
         await store.upsert_node(node)
         await store.upsert_node_embedding(node.node_id, "/m/e5#label", [1.0, float(i)])
-    await store.upsert_node_embedding(f"node-sem-n0-{project}", "/m/e5", [1.0, 0.0, 0.0])
+    await store.upsert_node_embedding(
+        f"node-sem-n0-{project}", "/models/e5-base-v2", [1.0, 0.0, 0.0]
+    )
 
 
 async def test_the_attrition_report_leaves_label_vectors_out(db):
