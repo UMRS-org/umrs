@@ -24,6 +24,7 @@ stays in this lane, never in the server.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from collections.abc import Callable, Sequence
@@ -311,7 +312,63 @@ def _parse_reply(done: Any, *, expected: int) -> list[dict[str, Any]]:
         raise EmbeddingSandboxError(
             f"embedding sandbox returned {len(results or [])} results for {expected} texts"
         )
+    for index, result in enumerate(results):
+        _validate_result(result, index)
     return results
+
+
+def _validate_result(result: Any, index: int) -> None:
+    """Refuse a malformed per-text reply before its vectors reach the writer."""
+    if not isinstance(result, dict):
+        raise EmbeddingSandboxError(
+            f"embedding sandbox result {index} is not an object"
+        )
+
+    chunks = result.get("chunks")
+    if not isinstance(chunks, list):
+        raise EmbeddingSandboxError(
+            f"embedding sandbox result {index} has missing or invalid chunks; expected a list"
+        )
+    vectors = result.get("vectors")
+    if not isinstance(vectors, list):
+        raise EmbeddingSandboxError(
+            f"embedding sandbox result {index} has missing or invalid vectors; expected a list"
+        )
+    if len(chunks) != len(vectors):
+        raise EmbeddingSandboxError(
+            f"embedding sandbox result {index} has {len(chunks)} chunks but "
+            f"{len(vectors)} vectors"
+        )
+
+    for chunk_index, chunk in enumerate(chunks):
+        if not isinstance(chunk, dict):
+            raise EmbeddingSandboxError(
+                f"embedding sandbox result {index} chunk {chunk_index} is not an object"
+            )
+    for vector_index, vector in enumerate(vectors):
+        _validate_vector(vector, result_index=index, vector_index=vector_index)
+
+
+def _validate_vector(vector: Any, *, result_index: int, vector_index: int) -> None:
+    if not isinstance(vector, list):
+        raise EmbeddingSandboxError(
+            f"embedding sandbox result {result_index} vector {vector_index} is not a list"
+        )
+    for component_index, component in enumerate(vector):
+        if not _is_finite_number(component):
+            raise EmbeddingSandboxError(
+                f"embedding sandbox result {result_index} vector {vector_index} "
+                f"component {component_index} is not a finite number"
+            )
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 class InProcessChunkEmbedder:
