@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from umrs.jobs.provenance_diff import FieldDiff, compute_provenance_diff
+from umrs.jobs.provenance_diff import FieldDiff, StepDiff, compute_provenance_diff
 
 
 def _provenance(job_id: str, artifacts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -97,3 +97,56 @@ def test_artifact_diff_preserves_added_and_removed_behavior() -> None:
         FieldDiff(field="s3://artifacts/added", old="absent", new="present"),
         FieldDiff(field="s3://artifacts/removed", old="present", new="absent"),
     ]
+
+
+def test_repeated_step_names_are_compared_by_occurrence() -> None:
+    traces_a = [
+        {"status": "same"},
+        {"status": "old-empty"},
+        {"step_name": "growing", "status": "same"},
+        {"step_name": "growing", "status": "old"},
+        {"step_name": "shrinking", "status": "same"},
+        {"step_name": "shrinking", "status": "removed"},
+    ]
+    traces_b = [
+        {"status": "same"},
+        {"status": "new-empty"},
+        {"step_name": "growing", "status": "same"},
+        {"step_name": "growing", "status": "new"},
+        {"step_name": "growing", "status": "added"},
+        {"step_name": "shrinking", "status": "same"},
+    ]
+
+    diff = compute_provenance_diff(
+        _provenance("job-a", []),
+        _provenance("job-b", []),
+        traces_a,
+        traces_b,
+    )
+
+    assert diff.step_diffs == [
+        StepDiff(step_name="", status="unchanged"),
+        StepDiff(
+            step_name="",
+            status="changed",
+            field_diffs=[FieldDiff(field="status", old="old-empty", new="new-empty")],
+        ),
+        StepDiff(step_name="growing", status="unchanged"),
+        StepDiff(
+            step_name="growing",
+            status="changed",
+            field_diffs=[FieldDiff(field="status", old="old", new="new")],
+        ),
+        StepDiff(step_name="growing", status="added"),
+        StepDiff(step_name="shrinking", status="unchanged"),
+        StepDiff(step_name="shrinking", status="removed"),
+    ]
+    assert diff.summary == {
+        "job_field_changes": 0,
+        "artifact_changes": 0,
+        "steps_changed": 2,
+        "steps_added": 1,
+        "steps_removed": 1,
+        "steps_unchanged": 3,
+        "total_steps": 7,
+    }

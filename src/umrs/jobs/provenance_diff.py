@@ -169,26 +169,44 @@ def _step_diffs(
     traces_a: list[dict[str, Any]] | None,
     traces_b: list[dict[str, Any]] | None,
 ) -> list[StepDiff]:
+    """Pair same-name traces by input occurrence, preserving empty names."""
     if traces_a is None or traces_b is None:
         return []
-    steps_a = {trace.get("step_name", ""): trace for trace in traces_a}
-    steps_b = {trace.get("step_name", ""): trace for trace in traces_b}
-    return [
-        _step_diff(step, steps_a, steps_b)
-        for step in sorted(set(steps_a) | set(steps_b))
-    ]
+    steps_a = _step_occurrences(traces_a)
+    steps_b = _step_occurrences(traces_b)
+    diffs: list[StepDiff] = []
+    for step in sorted(set(steps_a) | set(steps_b)):
+        occurrences_a = steps_a.get(step, [])
+        occurrences_b = steps_b.get(step, [])
+        diffs.extend(
+            _step_diff(step, occurrences_a, occurrences_b, occurrence)
+            for occurrence in range(max(len(occurrences_a), len(occurrences_b)))
+        )
+    return diffs
+
+
+def _step_occurrences(
+    traces: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    steps: dict[str, list[dict[str, Any]]] = {}
+    for trace in traces:
+        steps.setdefault(trace.get("step_name", ""), []).append(trace)
+    return steps
 
 
 def _step_diff(
     step: str,
-    steps_a: dict[str, dict[str, Any]],
-    steps_b: dict[str, dict[str, Any]],
+    occurrences_a: list[dict[str, Any]],
+    occurrences_b: list[dict[str, Any]],
+    occurrence: int,
 ) -> StepDiff:
-    if step in steps_a and step not in steps_b:
-        return StepDiff(step_name=step, status="removed")
-    if step not in steps_a and step in steps_b:
+    if occurrence >= len(occurrences_a):
         return StepDiff(step_name=step, status="added")
-    field_diffs = _compare_trace_fields(steps_a[step], steps_b[step])
+    if occurrence >= len(occurrences_b):
+        return StepDiff(step_name=step, status="removed")
+    field_diffs = _compare_trace_fields(
+        occurrences_a[occurrence], occurrences_b[occurrence]
+    )
     status = "changed" if field_diffs else "unchanged"
     return StepDiff(step_name=step, status=status, field_diffs=field_diffs)
 
