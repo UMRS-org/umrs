@@ -186,6 +186,59 @@ def test_malformed_batch_is_refused_before_any_read(batch, needle):
     assert conn.executed == []
 
 
+@pytest.mark.parametrize(
+    "contents",
+    [
+        ({"text": "same"}, {"text": "same"}),
+        ({"text": "first"}, {"text": "second"}),
+        ({"text": "second"}, {"text": "first"}),
+    ],
+    ids=["identical", "differing", "differing-reversed"],
+)
+def test_duplicate_row_identity_rejects_repeated_node_id_before_database(contents):
+    conn = _Conn(typed=True, seeded=True)
+    batch = _batch(
+        nodes=[
+            _node(node_id="n-duplicate", content=content) for content in contents
+        ]
+    )
+    with pytest.raises(ValueError, match="n-duplicate"):
+        asyncio.run(KnowledgeStore(_Pool(conn)).upsert_typed(batch))
+    assert conn.executed == []
+    assert conn.fetched == []
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        ({"text": "same"}, {"text": "same"}),
+        ({"text": "first"}, {"text": "second"}),
+        ({"text": "second"}, {"text": "first"}),
+    ],
+    ids=["identical", "differing", "differing-reversed"],
+)
+def test_duplicate_row_identity_rejects_repeated_edge_id_before_database(contents):
+    conn = _Conn(typed=True, seeded=True)
+    batch = _batch(
+        edges=[
+            _edge(edge_id="e-duplicate", content=content) for content in contents
+        ]
+    )
+    with pytest.raises(ValueError, match="e-duplicate"):
+        asyncio.run(KnowledgeStore(_Pool(conn)).upsert_typed(batch))
+    assert conn.executed == []
+    assert conn.fetched == []
+
+
+def test_duplicate_row_identity_allows_distinct_node_and_edge_ids():
+    tw.check_batch(
+        _batch(
+            nodes=[_node(node_id="n-1"), _node(node_id="n-2")],
+            edges=[_edge(edge_id="e-1"), _edge(edge_id="e-2")],
+        )
+    )
+
+
 def test_untyped_node_takes_the_legacy_statement_without_a_probe():
     conn = _Conn(typed=True, seeded=True)
     asyncio.run(KnowledgeStore(_Pool(conn)).upsert_node(_node()))

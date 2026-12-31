@@ -340,6 +340,19 @@ async def write_typed_edge(
     return row_written(status)
 
 
+def _check_duplicate_row_identities(batch: WriteBatch) -> None:
+    """Reject repeated node or edge ids within this batch."""
+    for kind, row_ids in (
+        ("node", (node.node_id for node in batch.nodes)),
+        ("edge", (edge.edge_id for edge in batch.edges)),
+    ):
+        seen: set[str] = set()
+        for row_id in row_ids:
+            if row_id in seen:
+                raise ValueError(f"duplicate {kind}_id in typed batch: {row_id}")
+            seen.add(row_id)
+
+
 def check_batch(batch: WriteBatch) -> None:
     """Refuse a malformed batch by name (ValueError) before any write."""
     if batch.origin_actor not in ORIGIN_ACTORS:
@@ -355,6 +368,7 @@ def check_batch(batch: WriteBatch) -> None:
             raise ValueError(
                 f"row outside the batch graph: {getattr(row, 'node_id', '') or row.edge_id}"
             )
+    _check_duplicate_row_identities(batch)
 
 
 def _in_graph(row: Any, graph_id: str) -> Any:
