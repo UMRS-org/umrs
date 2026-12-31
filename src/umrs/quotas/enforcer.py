@@ -388,6 +388,8 @@ class QuotaEnforcer:
         now = self._clock()
         with self._lock:
             window = self._window(caller, now)
+            if window is None:
+                return self._unavailable(caller, "RPM window table full")
             used = len(window)
             if used < limit:
                 window.append(now)
@@ -396,10 +398,15 @@ class QuotaEnforcer:
         retry = max(1, math.ceil(oldest + RPM_WINDOW_S - now))
         return self._rpm_exceeded(caller, limit, used, retry, now)
 
-    def _window(self, caller: _Caller, now: float) -> deque[float]:
-        if len(self._windows) > _MAX_WINDOWS:
-            self._prune(now)
-        window = self._windows.setdefault((caller.venue, caller.user), deque())
+    def _window(self, caller: _Caller, now: float) -> deque[float] | None:
+        key = (caller.venue, caller.user)
+        window = self._windows.get(key)
+        if window is None:
+            if len(self._windows) >= _MAX_WINDOWS:
+                self._prune(now)
+            if len(self._windows) >= _MAX_WINDOWS:
+                return None
+            window = self._windows[key] = deque()
         while window and window[0] <= now - RPM_WINDOW_S:
             window.popleft()
         return window
