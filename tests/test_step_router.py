@@ -161,6 +161,26 @@ def test_registry_strict_mode_raises_when_no_match(monkeypatch):
         router.resolve(_spec(name="vd", requires=["vision"]))
 
 
+def test_requirements_without_registry_hooks_do_not_fall_back_to_env(monkeypatch):
+    monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://env-base/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    router = StepRouter()
+
+    declared_steps = (
+        _spec(name="capabilities", requires=["vision"]),
+        _spec(name="model-type", model_type="vision"),
+    )
+    for step in declared_steps:
+        with pytest.raises(StepRoutingError, match="model registry is unavailable"):
+            router.resolve(step)
+
+    decision = router.resolve(_spec(name="plain"))
+    assert decision.resolved_via == "env_fallback"
+    assert decision.api_base == "http://env-base/v1"
+    assert decision.api_key == "sk-env"
+
+
 def test_pinned_model_filters_candidate_set(monkeypatch):
     """When step.model is set, it narrows the candidate list to that name."""
     monkeypatch.delenv("UMRS_STEP_ROUTER_MOCK", raising=False)

@@ -114,19 +114,35 @@ def _artifact_ref(entry: Any) -> ArtifactRef | None:
     )
 
 
+def _execution_provenance(
+    job: Any, attempts: list[Any]
+) -> tuple[datetime | None, str | None, str | None]:
+    """Select execution fields from the committed attempt, with legacy fallback."""
+    if job.commit_attempt_id:
+        for attempt in attempts:
+            if attempt.attempt_id == job.commit_attempt_id:
+                return attempt.ended_at, attempt.backend, attempt.umrs_instance_id
+
+    if not attempts:
+        return None, None, None
+
+    completed_at: datetime | None = None
+    for attempt in attempts:
+        if attempt.ended_at and (
+            completed_at is None or attempt.ended_at > completed_at
+        ):
+            completed_at = attempt.ended_at
+
+    return completed_at, attempts[0].backend, attempts[-1].umrs_instance_id
+
+
 def build_provenance(job: Any, attempts: list[Any]) -> ProvenanceRecord:
     """Build a provenance record from a job and its attempts.
 
     This is a pure assembly function — no database access. The caller
     provides the job and attempts.
     """
-    completed_at: datetime | None = None
-    for att in attempts:
-        if att.ended_at and (completed_at is None or att.ended_at > completed_at):
-            completed_at = att.ended_at
-
-    # Determine execution authority from backend of first attempt
-    authority = attempts[0].backend if attempts else None
+    completed_at, authority, umrs_instance_id = _execution_provenance(job, attempts)
 
     # Workflow-specific fields
     spec = job.spec or {}
@@ -147,7 +163,7 @@ def build_provenance(job: Any, attempts: list[Any]) -> ProvenanceRecord:
         completed_at=_iso(completed_at),
         total_duration_seconds=_duration_seconds(job.created_at, completed_at),
         execution_authority=authority,
-        umrs_instance_id=attempts[-1].umrs_instance_id if attempts else None,
+        umrs_instance_id=umrs_instance_id,
         model=_model_from_spec(spec),
         attempts=[_attempt_summary(a) for a in attempts],
         total_attempts=len(attempts),

@@ -177,12 +177,14 @@ class TestQuotaUnits:
                 "scope": "user",
                 "subject": "alice",
                 "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+                "until": datetime(1970, 1, 2, tzinfo=timezone.utc),
             },
             {
                 "venue": "rccs",
                 "scope": "project",
                 "subject": "proj-a",
                 "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+                "until": datetime(1970, 1, 2, tzinfo=timezone.utc),
             },
         ]
         assert (
@@ -291,12 +293,14 @@ class TestQuotaUnits:
                 "scope": "project",
                 "subject": "proj-a",
                 "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+                "until": datetime(1970, 1, 2, tzinfo=timezone.utc),
             },
             {
                 "venue": "rccs",
                 "scope": "project",
                 "subject": "proj-a",
                 "since": datetime(1970, 1, 1, tzinfo=timezone.utc),
+                "until": datetime(1970, 1, 2, tzinfo=timezone.utc),
             },
         )
 

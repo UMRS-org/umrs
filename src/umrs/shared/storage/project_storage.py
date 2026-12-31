@@ -764,6 +764,7 @@ class ProjectS3Config(S3Config):
         self.region = locator.region
         self.bucket = locator.bucket or default_bucket or self.bucket
         self.use_ssl = locator.use_ssl
+        self.verify = locator.verify if locator.use_ssl else False
         self.backend = locator.backend
         self.iam_endpoint_url = None
         self.presign_endpoint = locator.endpoint_url
