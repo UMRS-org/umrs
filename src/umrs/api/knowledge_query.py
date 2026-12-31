@@ -44,6 +44,7 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from umrs.knowledge.access_scope import artifact_alive_predicate, visibility_predicate
 from umrs.knowledge.agent_find import STATEMENT_TIMEOUT_MS
+from umrs.knowledge.embedding_spaces import CODE_MODALITY, EmbeddingSpaceError
 from umrs.knowledge.graph_registry import (
     GraphRegistryStore,
     KnowledgeGraphMeta,
@@ -628,9 +629,10 @@ class _EmbeddingsSearchBackend:
         KN-S6): the model resolves through the space registry, and the read
         carries that space's partial-index predicate, so it runs on
         ``hnsw_<space_id>`` when the index is built, re-sorted by exact
-        distance (``knowledge.retrieval.ann``). An unregistered model or a
-        vector of the wrong dimension is refused: ``lane_report`` names the
-        code and no hit is returned (never a cross-space ranking).
+        distance (``knowledge.retrieval.ann``). An unregistered model, a
+        space without text modality or a vector of the wrong dimension is
+        refused: ``lane_report`` names the code and no hit is returned (never
+        a cross-space ranking).
         """
         if not model_name:
             raise ValueError("a query vector needs the model_name of its space")
@@ -638,6 +640,11 @@ class _EmbeddingsSearchBackend:
 
         try:
             space = ann.query_space(self._pool, model_name)
+            if "text" not in space.modalities:
+                raise EmbeddingSpaceError(
+                    CODE_MODALITY,
+                    f"embedding space {space.space_id!r} does not declare modality 'text'",
+                )
             gate, gate_params = self._gate(project_id)
             sql, params = ann.ann_query(
                 space,
@@ -646,6 +653,7 @@ class _EmbeddingsSearchBackend:
                 where_params=gate_params,
                 vector=query_embedding,
                 k=limit,
+                modality="text",
             )
         except (LookupError, RuntimeError, ValueError) as exc:
             self.lane_report = {"lane": "unavailable", "reason": str(exc)}
