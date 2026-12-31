@@ -58,11 +58,9 @@ ON CONFLICT (node_id, model_name) DO UPDATE SET
 """
 
 
-def _rag_chunk_lookup(
-    cur: Any, tables: list[str]
-) -> dict[str, tuple[str, list[float]]]:
-    """md5 → (model_name, embedding_list) from one or more rag tables."""
-    out: dict[str, tuple[str, list[float]]] = {}
+def _rag_chunk_lookup(cur: Any, tables: list[str]) -> dict[str, dict[str, list[float]]]:
+    """md5 → model_name → embedding_list from one or more rag tables."""
+    out: dict[str, dict[str, list[float]]] = {}
     for table in tables:
         cur.execute(
             "SELECT chunk_md5, model, embedding "
@@ -70,7 +68,7 @@ def _rag_chunk_lookup(
         )
         for md5, model, emb in cur.fetchall():
             if md5 and model and emb:
-                out.setdefault(md5, (model, _as_float_list(emb)))
+                out.setdefault(md5, {}).setdefault(model, _as_float_list(emb))
     return out
 
 
@@ -113,20 +111,20 @@ def plan_backfill(
 
         plan: list[dict[str, Any]] = []
         for node_id, proj, md5 in node_rows:
-            hit = lookup.get(md5)
-            if hit is None:
+            hits = lookup.get(md5)
+            if hits is None:
                 continue
-            model, emb = hit
-            plan.append(
-                {
-                    "node_id": node_id,
-                    "project_id": proj,
-                    "model_name": model,
-                    "dimension": len(emb),
-                    "embedding": _vector_literal(emb),
-                    "md5": md5,
-                }
-            )
+            for model, emb in hits.items():
+                plan.append(
+                    {
+                        "node_id": node_id,
+                        "project_id": proj,
+                        "model_name": model,
+                        "dimension": len(emb),
+                        "embedding": _vector_literal(emb),
+                        "md5": md5,
+                    }
+                )
         return plan
     finally:
         pool.putconn(conn)
