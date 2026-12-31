@@ -96,6 +96,21 @@ def test_claim_empty_venue_flag_does_not_declare_a_venue(monkeypatch):
     assert store.rows == []
 
 
+def test_edge_venue_name_uses_the_issuer_length_limit(monkeypatch):
+    client, store = _venue_app(monkeypatch)
+    venue = "a" * 33
+    monkeypatch.setenv(
+        f"UMRS_{venue.upper()}_PUBLIC_GATEWAY_URL",
+        "https://gateway.example/overlong",
+    )
+
+    response = client.get("/probe", headers=_edge_headers(venue))
+
+    assert response.status_code == 400
+    assert "unknown_venue" in response.text
+    assert store.rows == []
+
+
 def test_existing_audit_schema_adds_venue_before_its_index(monkeypatch):
     connection = _ExistingAuditSchemaConnection()
     monkeypatch.setattr(audit_store, "current_ledger_version", lambda *_: 1)
