@@ -128,6 +128,80 @@ def test_round_trip_and_request_shape():
     }
 
 
+@pytest.mark.parametrize(
+    ("results", "reason"),
+    [
+        (["not an object"], r"result 0.*object"),
+        ([{"chunks": [], "vectors": []}, None], r"result 1.*object"),
+        ([{"vectors": []}], r"result 0.*chunks"),
+        ([{"chunks": []}], r"result 0.*vectors"),
+        ([{"chunks": {}, "vectors": []}], r"result 0.*chunks"),
+        ([{"chunks": [], "vectors": {}}], r"result 0.*vectors"),
+        (
+            [{"chunks": [{"text": "a"}], "vectors": []}],
+            r"result 0.*1 chunks.*0 vectors",
+        ),
+        (
+            [{"chunks": [{"text": "a"}], "vectors": [0.1]}],
+            r"result 0.*vector 0.*list",
+        ),
+        (
+            [{"chunks": ["a"], "vectors": [[0.1]]}],
+            r"result 0.*chunk 0.*object",
+        ),
+        (
+            [{"chunks": [{"text": "a"}], "vectors": [["0.1"]]}],
+            r"result 0.*vector 0.*component 0.*finite number",
+        ),
+        (
+            [{"chunks": [{"text": "a"}], "vectors": [[True]]}],
+            r"result 0.*vector 0.*component 0.*finite number",
+        ),
+        (
+            [{"chunks": [{"text": "a"}], "vectors": [[float("nan")]]}],
+            r"result 0.*vector 0.*component 0.*finite number",
+        ),
+        (
+            [{"chunks": [{"text": "a"}], "vectors": [[float("inf")]]}],
+            r"result 0.*vector 0.*component 0.*finite number",
+        ),
+        (
+            [{"chunks": [{"text": "a"}], "vectors": [[float("-inf")]]}],
+            r"result 0.*vector 0.*component 0.*finite number",
+        ),
+    ],
+)
+def test_malformed_embedding_result_entries_are_refused(results, reason):
+    emb = es.SandboxChunkEmbedder(
+        CONFIG,
+        prefix_model_name="",
+        max_tokens=8,
+        runner=_runner(json.dumps({"results": results})),
+    )
+    with pytest.raises(es.EmbeddingSandboxError, match=reason):
+        emb.chunk_and_embed(["text"] * len(results))
+
+
+def test_valid_multi_text_reply_is_returned_unchanged():
+    results = [
+        {"chunks": [{"text": "a", "start": 0, "end": 1}], "vectors": [[0.1, -2, 3]]},
+        {"chunks": [], "vectors": [], "scheme": "sent-v1"},
+        {
+            "chunks": [{"text": "c", "header": "Heading", "section": "S", "num_tokens": 1}],
+            "vectors": [[1, 2]],
+            "scheme": "sent-v1",
+        },
+    ]
+    emb = es.SandboxChunkEmbedder(
+        CONFIG,
+        prefix_model_name="",
+        max_tokens=8,
+        runner=_runner(json.dumps({"results": results})),
+        scheme="sent-v1",
+    )
+    assert emb.chunk_and_embed(["a", "", "c"]) == results
+
+
 def test_a_sent_v1_request_carries_one_title_per_text():
     seen = {}
     reply = json.dumps({"results": [{"chunks": [], "vectors": []}] * 2})

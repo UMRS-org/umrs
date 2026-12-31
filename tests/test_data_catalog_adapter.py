@@ -77,6 +77,64 @@ def test_search_and_read_text():
     assert "col1,col2" in text
 
 
+def test_image_read_text_uses_perception_summary():
+    image_key = "proj-1/uploads/images/cells.png"
+    caption = "Microscopy image of stained cells."
+    client = _AdapterS3(
+        {image_key: b"\x89PNG\r\n\x1a\n\xff\xfe"},
+        {
+            image_key: _ready_meta(
+                image_key,
+                "proj-1",
+                "image",
+                summary=caption,
+                perception_summary=caption,
+            )
+        },
+    )
+    adapter = _adapter(client)
+
+    assert adapter.read_text(image_key) == caption
+    assert client.get_calls == []
+
+
+def test_image_read_text_without_perception_uses_raw_fallback():
+    image_key = "proj-1/uploads/images/uncaptioned.png"
+    image_bytes = b"\x89PNG\r\n\x1a\n\xff\xfe"
+    client = _AdapterS3(
+        {image_key: image_bytes},
+        {image_key: _ready_meta(image_key, "proj-1", "image", summary="Uncaptioned image")},
+    )
+    adapter = _adapter(client)
+
+    assert adapter.read_text(image_key) == image_bytes.decode("utf-8", errors="replace")
+    assert client.get_calls == [image_key]
+
+
+def test_image_get_artifact_keeps_original_bytes():
+    image_key = "proj-1/uploads/images/cells.png"
+    image_bytes = b"\x89PNG\r\n\x1a\n\xff\xfe"
+    caption = "Microscopy image of stained cells."
+    client = _AdapterS3(
+        {image_key: image_bytes},
+        {
+            image_key: _ready_meta(
+                image_key,
+                "proj-1",
+                "image",
+                summary=caption,
+                perception_summary=caption,
+            )
+        },
+    )
+    adapter = _adapter(client)
+
+    artifact = adapter.get_artifact(image_key)
+
+    assert artifact["content"] == image_bytes
+    assert client.get_calls == [image_key]
+
+
 def test_list_metas_scoped_to_project_prefix():
     proj1_key = "proj-1/uploads/data/run.csv"
     proj2_key = "proj-2/uploads/data/run.csv"
@@ -197,6 +255,7 @@ class _AdapterS3:
         if extra_objects:
             self.objects.update(extra_objects)
         self.metas = metas
+        self.get_calls: list[str] = []
         self.store = FakeCatalogMetaStore()
         for s3_key, meta in metas.items():
             project_id = meta.acl_scope or s3_key.split("/", 1)[0]
@@ -214,6 +273,7 @@ class _AdapterS3:
         Key: str,
         Range: str | None = None,
     ) -> dict[str, Any]:
+        self.get_calls.append(Key)
         if Key not in self.objects:
             raise _no_such_key(Key)
         content = self.objects[Key]
@@ -243,6 +303,7 @@ def _ready_meta(
     modality: str,
     *,
     summary: str,
+    perception_summary: str | None = None,
     tags: list[str] | None = None,
     extracted_text_ref: str | None = None,
 ) -> CatalogObjectMeta:
@@ -255,6 +316,7 @@ def _ready_meta(
         updated_at="2026-01-01T00:00:00",
         summary=summary,
         deterministic_summary=summary,
+        perception_summary=perception_summary,
         detected_modality=modality,
         tags=tags or [],
         extracted_text_ref=extracted_text_ref,

@@ -1,13 +1,16 @@
 """Focused tests for digest-verified model conversion result manifests."""
 
 import hashlib
+import io
 import json
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from umrs.model_registry import conversion as conversion_module
 from umrs.model_registry.conversion import (
     MAX_RESULT_MANIFEST_BYTES,
     ConversionConfig,
@@ -16,7 +19,8 @@ from umrs.model_registry.conversion import (
     ConversionType,
 )
 
-SOURCE_SHA256 = "a" * 64
+SOURCE_BYTES = b"source model bytes"
+SOURCE_SHA256 = hashlib.sha256(SOURCE_BYTES).hexdigest()
 OUTPUT_SHA256 = "b" * 64
 OTHER_SHA256 = "c" * 64
 
@@ -810,6 +814,8 @@ def _write_valid_offline_result(config, source_sha256, argv, files):
 
 
 def _offline_executor(config, source_path, output_dir):
+    Path(source_path).write_bytes(SOURCE_BYTES)
+
     def execute(**overrides):
         options = {
             "source_path": source_path,
@@ -824,9 +830,89 @@ def _offline_executor(config, source_path, output_dir):
     return execute
 
 
+def test_offline_conversion_rejects_source_digest_mismatch_before_execution(tmp_path):
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    execute = _offline_executor(_config(), source, output_dir)
+    source.write_bytes(SOURCE_BYTES + b" tampered")
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    error = _assert_offline_execution_error(
+        execute, "source_verification", runner=forbidden_runner
+    )
+
+    assert "source_sha256" in str(error)
+    assert calls == []
+
+
+def test_offline_conversion_accepts_matching_source_digest(tmp_path):
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    execute = _offline_executor(_config(), source, output_dir)
+    calls = []
+    manifests = []
+
+    def fake_runner(argv, *, timeout):
+        calls.append((argv, timeout))
+        manifests.append(
+            _write_valid_offline_result(
+                _config(), SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    result = execute(runner=fake_runner)
+
+    assert result == manifests[0]
+    assert result["source_sha256"] == SOURCE_SHA256
+    assert len(calls) == 1
+    assert calls[0][1] == 12.5
+
+
+class _FakeOfflineProcess:
+    def __init__(self):
+        self.stdout = io.BytesIO(b"converted")
+        self.stderr = io.BytesIO(b"")
+        self.returncode = 0
+        self.timeout = None
+        self.killed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.stdout.close()
+        self.stderr.close()
+
+    def wait(self, *, timeout):
+        self.timeout = timeout
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+def _assert_offline_process_call(processes, expected_argv):
+    process = processes[0]
+    assert process.argv == expected_argv
+    assert process.kwargs == {
+        "shell": False,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": False,
+    }
+    assert process.timeout == 7.5
+    assert not process.killed
+
+
 def test_offline_conversion_backend_writes_verified_manifest(tmp_path, monkeypatch):
     config = _config()
     source = tmp_path / "source model;not-a-shell"
+    source.write_bytes(SOURCE_BYTES)
     output_dir = tmp_path / "converted model;not-a-shell"
     expected_argv = ConversionPipeline.generate_offline_command(
         config,
@@ -863,27 +949,24 @@ def test_offline_conversion_backend_writes_verified_manifest(tmp_path, monkeypat
     assert execute(runner=fake_runner) == manifests[-1]
     assert calls == [(expected_argv, 12.5)]
 
-    def fake_subprocess_run(argv, **kwargs):
+    processes = []
+
+    def fake_popen(argv, **kwargs):
         calls.append((argv, kwargs))
         manifests.append(
             _write_valid_offline_result(
                 config, SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
             )
         )
-        return completed
+        process = _FakeOfflineProcess()
+        process.argv = argv
+        process.kwargs = kwargs
+        processes.append(process)
+        return process
 
-    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     assert execute(timeout_seconds=7.5) == manifests[-1]
-    assert calls[-1] == (
-        expected_argv,
-        {
-            "shell": False,
-            "capture_output": True,
-            "text": True,
-            "timeout": 7.5,
-            "check": False,
-        },
-    )
+    _assert_offline_process_call(processes, expected_argv)
     for error in (subprocess.TimeoutExpired(expected_argv, 12.5), TimeoutError("late")):
         def timeout_runner(_argv, *, timeout, error=error):
             raise error
@@ -923,6 +1006,61 @@ def test_offline_conversion_backend_writes_verified_manifest(tmp_path, monkeypat
 
     _assert_offline_execution_error(execute, "configuration", runner=object())
     assert forbidden_calls == []
+
+
+def test_offline_converter_output_is_bounded(tmp_path, monkeypatch):
+    limit = 32
+    monkeypatch.setattr(conversion_module, "MAX_OFFLINE_CONVERTER_OUTPUT_BYTES", limit)
+    config = _config()
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    converter = tmp_path / "converter.py"
+    converter.write_text(
+        f"#!{sys.executable}\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "import time\n"
+        "args = sys.argv\n"
+        "source = Path(args[args.index('--input') + 1])\n"
+        "sizes = [int(value) for value in source.read_text().split(',')]\n"
+        "os.write(1, b'x' * sizes[0])\n"
+        "os.write(2, b'y' * sizes[1])\n"
+        "time.sleep(sizes[2])\n",
+        encoding="utf-8",
+    )
+    converter.chmod(0o755)
+    execute = _offline_executor(config, source, output_dir)
+    source_contents = f"{limit},{limit},0".encode()
+    source.write_bytes(source_contents)
+    source_sha256 = hashlib.sha256(source_contents).hexdigest()
+    argv = ConversionPipeline.generate_offline_command(
+        config,
+        source_path=source,
+        output_dir=output_dir,
+        source_sha256=source_sha256,
+        converter_executable=converter,
+    )
+    manifest = _write_valid_offline_result(
+        config, source_sha256, argv, {"model.bin": b"converted weights"}
+    )
+    assert execute(
+        converter_executable=converter,
+        timeout_seconds=5,
+        source_sha256=source_sha256,
+    ) == manifest
+
+    for stream_name, sizes in (("stdout", (limit + 1, 0)), ("stderr", (0, limit + 1))):
+        source_contents = f"{sizes[0]},{sizes[1]},5".encode()
+        source.write_bytes(source_contents)
+        error = _assert_offline_execution_error(
+            execute,
+            "execution",
+            converter_executable=converter,
+            timeout_seconds=2,
+            source_sha256=hashlib.sha256(source_contents).hexdigest(),
+        )
+        assert f"converter {stream_name} exceeds {limit} bytes" in str(error)
 
 
 def test_offline_conversion_requires_an_injected_converter(tmp_path):

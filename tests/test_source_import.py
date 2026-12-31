@@ -60,6 +60,25 @@ def test_a_file_lands_as_a_verifying_upload_of_the_server_lane(site):
     assert SHA in json.dumps(spec)
 
 
+def test_a_remote_sha256_mismatch_is_not_completed(site):
+    site.remote.checksum = "SHA256:" + "0" * 64
+    assert site.refused() == "checksum_mismatch"
+    assert site.s3.objects == {}
+    assert site.db.rows == {}
+
+
+def test_a_matching_remote_sha256_is_completed(site):
+    site.remote.checksum = "SHA256:" + SHA
+    found = site.run()
+    assert (found["state"], found["sha256"]) == ("verifying", SHA)
+    manifest = site.uploads.get(found["manifest_id"])
+    assert (manifest.status, manifest.sha256_declared) == ("verifying", SHA)
+    ref = json.loads(site.db.row(KEY)["source_ref"])
+    assert (ref["remote_version"], ref["remote_checksum"]) == ('"v1"', "SHA256:" + SHA)
+    ((job_type, spec, _project, _user),) = site.queue.created
+    assert (job_type, spec["sha256"]) == (JobType.OBJECT_VERIFY, SHA)
+
+
 def test_a_dropped_connection_goes_on_at_the_same_byte(site):
     site.remote.drops = 2
     assert site.run()["sha256"] == SHA

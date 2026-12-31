@@ -101,8 +101,14 @@ def load_artifact_content(
     """Load bytes for an artifact, preferring catalog extracted text."""
     if meta.extracted_text_ref:
         try:
-            response = s3_client.get_object(Bucket=bucket, Key=meta.extracted_text_ref)
-            return response["Body"].read()
+            content, _ = get_object_range(
+                s3_client,
+                bucket,
+                meta.extracted_text_ref,
+                offset=0,
+                length=max_bytes,
+            )
+            return content
         except Exception as exc:
             logger.warning(
                 "Failed to read extracted text for %s: %s",
@@ -144,6 +150,14 @@ def read_artifact_text(
         catalog_meta = meta_store.get(project_id, s3_key)
     if catalog_meta is None:
         raise KeyError(f"catalog metadata missing for {s3_key}")
+    perception_summary = catalog_meta.perception_summary
+    if (
+        catalog_meta.detected_modality == "image"
+        and not catalog_meta.extracted_text_ref
+        and perception_summary
+        and perception_summary.strip()
+    ):
+        return perception_summary
     raw = load_artifact_content(
         s3_client,
         bucket,

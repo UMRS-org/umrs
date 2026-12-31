@@ -4,6 +4,8 @@ TASK-015-004: Model Version Management
 TASK-015-005: Flexible Job Orchestration (fan-out/fan-in)
 """
 
+import threading
+
 import pytest
 
 
@@ -116,6 +118,71 @@ class TestModelVersionManagement:
 
         history = VersionHistory(model_id="m1", versions=[])
         assert history.get_version("1.0.0") is None
+
+    def test_lineage_returns_each_version_once_on_parent_cycle(self):
+        from umrs.model_registry.versions import ModelVersion, VersionHistory
+
+        v1 = ModelVersion(
+            version_id="v1",
+            model_id="m1",
+            version="1.0.0",
+            storage_ref="/m1/v1",
+            parent_version_id="v2",
+        )
+        v2 = ModelVersion(
+            version_id="v2",
+            model_id="m1",
+            version="2.0.0",
+            storage_ref="/m1/v2",
+            parent_version_id="v1",
+        )
+        history = VersionHistory(model_id="m1", versions=[v1, v2])
+        lineage = []
+
+        def traverse():
+            lineage.extend(history.get_lineage("v1"))
+
+        worker = threading.Thread(target=traverse, daemon=True)
+        worker.start()
+        worker.join(timeout=0.5)
+
+        assert not worker.is_alive()
+        assert [version.version_id for version in lineage] == ["v1", "v2"]
+
+        self_parent = ModelVersion(
+            version_id="self",
+            model_id="m1",
+            version="1.0.0",
+            storage_ref="/m1/self",
+            parent_version_id="self",
+        )
+        self_history = VersionHistory(model_id="m1", versions=[self_parent])
+        assert self_history.get_lineage("self") == [self_parent]
+
+        root = ModelVersion(
+            version_id="root",
+            model_id="m1",
+            version="1.0.0",
+            storage_ref="/m1/root",
+        )
+        child = ModelVersion(
+            version_id="child",
+            model_id="m1",
+            version="2.0.0",
+            storage_ref="/m1/child",
+            parent_version_id="root",
+        )
+        grandchild = ModelVersion(
+            version_id="grandchild",
+            model_id="m1",
+            version="3.0.0",
+            storage_ref="/m1/grandchild",
+            parent_version_id="child",
+        )
+        chain_history = VersionHistory(
+            model_id="m1", versions=[root, child, grandchild]
+        )
+        assert chain_history.get_lineage("grandchild") == [grandchild, child, root]
 
     def test_version_history_to_dict(self):
         from datetime import datetime

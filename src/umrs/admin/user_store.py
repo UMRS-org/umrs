@@ -780,6 +780,12 @@ def configure_user_store_pg(
                 )
                 synced += 1
             conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001, S110 — preserve the sync failure
+                pass
+            raise
         finally:
             pool.putconn(conn)
         _PG_HELD = frozenset(held)

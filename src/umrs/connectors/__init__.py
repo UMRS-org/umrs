@@ -18,6 +18,7 @@ Architecture inspired by Onyx's connector framework.
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from abc import ABC, abstractmethod
@@ -28,6 +29,16 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_MAX_JSON_RESPONSE_SIZE = 10_000_000  # 10 MB API JSON response limit
+
+
+def _read_json_response(resp: Any, max_bytes: int) -> Any:
+    """Decode a JSON response after reading at most ``max_bytes + 1`` bytes."""
+    body = resp.read(max_bytes + 1)
+    if len(body) > max_bytes:
+        raise ValueError(f"JSON response exceeds the {max_bytes}-byte limit")
+    return json.loads(body.decode())
 
 
 # ── Data models ─────────────────────────────────────────────────────────────

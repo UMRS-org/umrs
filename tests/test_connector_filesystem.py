@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
-from umrs.connectors.filesystem import FilesystemConnector
+from umrs.connectors.filesystem import _DEFAULT_MAX_FILES, FilesystemConnector
 from umrs.connectors.sync_runner import ConnectorSyncRunner
 from umrs.connectors.sync_state import InMemorySyncStateStore, SyncStateRecord
 
@@ -106,6 +106,26 @@ def test_filesystem_honors_max_files(tmp_path, monkeypatch):
     assert len(read_filenames) == 2
     assert {document.source_id for document in documents} == set(read_filenames)
     assert set(read_filenames) < filenames
+
+
+def test_filesystem_default_max_files_bounds_results(tmp_path):
+    file_count = _DEFAULT_MAX_FILES + 1
+    for index in range(file_count):
+        (tmp_path / f"document-{index}.txt").write_text(f"document {index}", encoding="utf-8")
+    config = _config(tmp_path)
+
+    documents = list(FilesystemConnector().fetch(config))
+
+    assert len(documents) == _DEFAULT_MAX_FILES
+
+    config.settings["max_files"] = file_count
+    assert len(list(FilesystemConnector().fetch(config))) == file_count
+
+    config.settings["max_files"] = 0
+    assert list(FilesystemConnector().fetch(config)) == []
+
+    config.settings["max_files"] = None
+    assert len(list(FilesystemConnector().fetch(config))) == file_count
 
 
 def test_filesystem_enforces_cap_when_size_changes_after_stat(tmp_path, monkeypatch):

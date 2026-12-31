@@ -17,11 +17,13 @@ from datetime import datetime
 from typing import Any
 
 from . import (
+    _MAX_JSON_RESPONSE_SIZE,
     Connector,
     ConnectorConfig,
     ConnectorType,
     Document,
     SyncCheckpoint,
+    _read_json_response,
     register_connector,
 )
 
@@ -51,6 +53,8 @@ _TEXT_EXTENSIONS = {
     ".sql",
 }
 _MAX_FILE_SIZE = 1_000_000  # 1 MB
+# A default issue sync is bounded to 100 API pages of up to 100 issues each.
+_DEFAULT_MAX_ISSUE_PAGES = 100
 
 
 class GitHubConnector(Connector):
@@ -91,7 +95,7 @@ class GitHubConnector(Connector):
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
+            return _read_json_response(resp, _MAX_JSON_RESPONSE_SIZE)
 
     def _fetch_tree(
         self,
@@ -232,7 +236,8 @@ class GitHubConnector(Connector):
         page = 1
         seen_issue_pages: set[str] = set()
         fetched_pages = 0
-        while max_pages is None or fetched_pages < max_pages:
+        page_limit = _DEFAULT_MAX_ISSUE_PAGES if max_pages is None else max_pages
+        while fetched_pages < page_limit:
             page_params = {**params, "page": str(page)}
             issues = self._request(f"/repos/{repo}/issues", token, page_params)
             fetched_pages += 1

@@ -8,6 +8,7 @@ and redirects were followed.
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 
 import aiohttp
@@ -127,3 +128,54 @@ async def test_a_redirect_is_not_followed(monkeypatch: pytest.MonkeyPatch) -> No
     finally:
         await runner.cleanup()
     assert hits == ["/tools"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_rejects_oversized_tool_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized listings are discarded before decoding; small listings still work."""
+    monkeypatch.setattr(mcp_api, "_MCP_DISCOVERY_MAX_BYTES", 256, raising=False)
+    decoded: list[str] = []
+    original_loads = json.loads
+
+    def record_loads(body: str) -> object:
+        decoded.append(body)
+        return original_loads(body)
+
+    monkeypatch.setattr(json, "loads", record_loads)
+
+    async def handler(request: web.Request) -> web.Response:
+        if request.path == "/large/tools":
+            return web.json_response({"tools": [{"name": "large", "description": "x" * 512}]})
+        return web.Response(
+            text=json.dumps(
+                {
+                    "tools": [
+                        {
+                            "name": "small",
+                            "description": "Small tool",
+                            "inputSchema": {"type": "object"},
+                        }
+                    ]
+                }
+            ),
+            content_type="application/problem+json",
+        )
+
+    runner, port = await _serve(handler)
+    monkeypatch.setenv("MCP_URL_ALLOWLIST", "127.0.0.1/32")
+    try:
+        assert await mcp_api._discover_server_tools(f"http://127.0.0.1:{port}/large", True) == []
+        assert decoded == []
+        assert await mcp_api._discover_server_tools(f"http://127.0.0.1:{port}", True) == [
+            {
+                "name": "small",
+                "description": "Small tool",
+                "inputSchema": {"type": "object"},
+                "parameters": {"type": "object"},
+            }
+        ]
+        assert len(decoded) == 1
+    finally:
+        await runner.cleanup()

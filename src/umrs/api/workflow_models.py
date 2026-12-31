@@ -230,11 +230,13 @@ class WorkflowExecution(_OpenModel):
     cancel_state: str | None = Field(
         default=None,
         description=(
-            "In the answer to a cancel (ADR-139 D-5), what is known at answer "
+            "In the answer to a cancel and in the status of a run whose "
+            "cancel was requested (ADR-139 D-5), what is known at answer "
             "time: cancel_requested (work of the run may still run), "
             "cancel_acknowledged (the scheduler accepted the cancel; the end "
             "is not confirmed) or cancelled (the scheduler reports the jobs "
-            "cancelled, or none reached a scheduler)"
+            "cancelled, or none reached a scheduler). Absent from the status "
+            "of a run that only its durable job still describes"
         ),
     )
     identity_provenance: str | None = None
@@ -434,4 +436,69 @@ class WorkflowCommitResponse(WorkflowTriggerResponse):
     existing_run: bool | None = Field(
         default=None,
         description="True when this plan was already committed: the payload names that run",
+    )
+
+
+# ── ADR-141 slice 4: a typed native build (gate v6) ────────────────────────
+
+
+class BuildPlanResponse(_OpenModel):
+    """``POST /umrs/workflows/{workflow_name}/build/plan`` (operation
+    ``workflow_build_plan``): a signed build plan; nothing was written."""
+
+    status: str = Field(..., description="'ok'")
+    plan_id: str = Field(..., description="The id the build job will carry")
+    digest: str = Field(
+        ..., description="The plan's digest; the build message signs it"
+    )
+    expires_at: str = Field(..., description="Propose and commit before this time")
+    signed: dict[str, Any] = Field(
+        ...,
+        description="Send back unchanged to .../build/proposal and .../build/commit",
+    )
+    workflow_name: str | None = None
+    version: str | None = None
+    source_sha256: str | None = None
+    site: str | None = None
+    login: str | None = None
+    account: str | None = None
+    build: dict[str, Any] | None = Field(
+        default=None, description="The typed build, every key of the build message"
+    )
+    resources: dict[str, Any] | None = Field(
+        default=None, description="partition, cpus, mem, time as the build would ask"
+    )
+    record_digest: str | None = Field(
+        default=None,
+        description="The site capability record the build was checked against",
+    )
+    record_measured_at: str | None = None
+    site_profile_sha256: str | None = None
+
+
+class BuildProposalResponse(_OpenModel):
+    """``.../build/proposal`` (operation ``workflow_build_proposal``): the
+    build message a person signs; nothing ran."""
+
+    build_b64: str = Field(..., description="base64 of the canonical build message")
+    build_id: str = Field(..., description="sha256 of those bytes")
+    site_profile_sha256: str
+    summary: dict[str, Any] = Field(
+        ..., description="Advisory: read the message itself"
+    )
+    registered_by: str = Field(..., description="Who registered this workflow version")
+    registered_at: str = Field(..., description="When it was registered")
+
+
+class BuildCommitResponse(_OpenModel):
+    """``.../build/commit`` (operation ``workflow_build_commit``)."""
+
+    status: str = Field(..., description="'ok'")
+    job_id: str = Field(..., description="The build job; its receipt is the result")
+    plan_id: str
+    build_id: str
+    run_id: str
+    existing_build: bool = Field(
+        ...,
+        description="True when this plan was already committed: job_id names that job",
     )

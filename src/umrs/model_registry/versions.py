@@ -245,12 +245,14 @@ class VersionHistory:
         """Get version lineage (parent chain)."""
         lineage = []
         current_id = version_id
+        visited = set()
 
         version_map = {v.version_id: v for v in self.versions}
 
         while current_id:
-            if current_id not in version_map:
+            if current_id in visited or current_id not in version_map:
                 break
+            visited.add(current_id)
             version = version_map[current_id]
             lineage.append(version)
             current_id = version.parent_version_id

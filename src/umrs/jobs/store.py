@@ -38,7 +38,7 @@ from .batch_slots import (
     claim_slot_params,
     take_slot,
 )
-from .cancel_record import at_cancel
+from .cancel_record import ACKNOWLEDGED, CANCEL_KEY, at_cancel
 from .models import (
     ACTIVE_ATTEMPT_STATUSES,
     INFLIGHT_DEDUPE_JOB_TYPES,
@@ -595,6 +595,51 @@ class JobStore:
                 attempt = self._row_to_attempt(row)
                 found.setdefault(attempt.job_id, []).append(attempt)
         return found
+
+    def get_cancel_acknowledged_attempts(
+        self, since: datetime, limit: int
+    ) -> list[JobAttempt]:
+        """The attempts whose cancel record (``cancel_record``) is still
+        ``cancel_acknowledged`` without a witness, of the script jobs this
+        site claims that were cancelled since *since*: the newest cancel
+        first, at most *limit*. For the follow-up that asks accounting again
+        (``hpc_script_cancel.follow_up``).
+
+        No index covers the record: ``idx_jobs_type`` (job type, status)
+        finds the cancelled scripts, the time and the venue are filtered on
+        those rows, and ``idx_attempts_job`` joins their attempts, whose
+        metrics are then read. That is one scan of every cancelled script
+        job, not of the table.
+        """
+        with (
+            self._get_conn() as conn,
+            conn.cursor(cursor_factory=RealDictCursor) as cur,
+        ):
+            venue_scope = claim_venue_scope(self.site_name, "j.venue")
+            cur.execute(
+                f"""
+                    SELECT a.* FROM job_attempts a
+                    JOIN jobs j ON j.job_id = a.job_id
+                    WHERE j.job_type = %s AND j.status = %s
+                      AND j.last_state_change_at >= %s
+                      AND {venue_scope}
+                      AND a.metrics->%s->>'state' = %s
+                      AND a.metrics->%s->>'witness' IS NULL
+                    ORDER BY j.last_state_change_at DESC, a.attempt_no DESC
+                    LIMIT %s
+                """,
+                (
+                    JobType.HPC_SCRIPT.value,
+                    JobStatus.CANCELLED.value,
+                    since,
+                    self.site_name,
+                    CANCEL_KEY,
+                    ACKNOWLEDGED,
+                    CANCEL_KEY,
+                    limit,
+                ),
+            )
+            return [self._row_to_attempt(row) for row in cur.fetchall()]
 
     def _attempts_at_cancel(self, jobs: list[Job]) -> dict[str, JobAttempt]:
         """By job id, the attempt of each just cancelled job whose work may
@@ -2312,7 +2357,9 @@ class JobStore:
         Gives the job its whole budget of tries again (``jobs.tries``) and
         requeues immediately. A fan-out parent requeues its failed and
         cancelled children instead; a child also requeues the children that
-        were cancelled for want of it.
+        were cancelled for want of it. Every requeued row that carries a plan
+        commit's approval is marked as started again in the same transaction
+        (``fan_out.RESTARTED_AT_KEY``): the approval covered its first start.
         Holds advisory lock to prevent races with create_attempt.
         """
         self.get_job(job_id)  # JobNotFoundError

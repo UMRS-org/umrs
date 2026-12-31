@@ -26,7 +26,12 @@ NEVER_BEGAN = "never_began"
 WAITING_DETAIL = "waiting for the transfer worker"
 #: The detail of an ``OBJECT_VERIFY`` attempt that waits for its re-read.
 VERIFY_WAITING_DETAIL = "waiting for its re-read"
+#: The detail of a ``NATIVE_BUILD`` attempt whose job is the person's gate's:
+#: a restart loses only the server's watch of it, and the next attempt finds
+#: the same job again by ``lookup`` (``umrs.jobs.native_build``).
+BUILD_WAITING_DETAIL = "the build runs at the person's gate"
 _WAITING = {
+    JobType.NATIVE_BUILD: BUILD_WAITING_DETAIL,
     JobType.SOURCE_IMPORT: WAITING_DETAIL,
     JobType.OBJECT_VERIFY: VERIFY_WAITING_DETAIL,
 }
@@ -80,6 +85,7 @@ def never_began(job: Job, attempt: JobAttempt, attempts: list[JobAttempt]) -> bo
 
 
 __all__ = [
+    "BUILD_WAITING_DETAIL",
     "FREE_RESTARTS",
     "NEVER_BEGAN",
     "NOT_COUNTED",

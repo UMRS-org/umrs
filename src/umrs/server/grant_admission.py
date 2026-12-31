@@ -217,6 +217,7 @@ def _proposal_request(
         profile=profile,
         profile_sha256=sha,
         listed=dict(inputs or {}),
+        plan_digest=str(run.get("plan_digest") or ""),
     )
 
 
@@ -239,7 +240,10 @@ def compose_run_spec(
     s3: Any = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """The run spec body: B2's ``build_intent`` with the grant's run window."""
+    """The run spec body: B2's ``build_intent`` with the grant's run window.
+    It names the plan the run was committed from (``run["plan_digest"]``,
+    set only by a plan commit; ``""`` for a loop or any other grant run
+    that starts without one). The gate records it (gate v6)."""
     from umrs.server.intent_proposal import build_intent, proposal_s3
 
     req = _proposal_request(target, identity, run, params, inputs)

@@ -719,6 +719,15 @@ class ModelDownloadStatusChecker(BackendStatusChecker):
                 metrics=progress.to_dict(),
             )
 
+    async def _post_commit_terminal_result(
+        self,
+        attempt: JobAttempt,
+        _job: Job,
+        _result: AttemptCheckResult,
+    ) -> None:
+        """Consume the context only after its terminal store update succeeds."""
+        await self.download_registry.remove(attempt.attempt_id)
+
 
 # =============================================================================
 # Factory Integration

@@ -85,6 +85,9 @@ class JobType(Enum):
     # ADR-131 D-4 (S-5, 2026-12-24): one file from an external data source,
     # fetched by the transfer worker into the intake.
     SOURCE_IMPORT = "source_import"
+    # ADR-141 slice 4 (gate v6): one signed native build under the person's
+    # own account, made only by the build commit route.
+    NATIVE_BUILD = "native_build"
     # Note: CONTEXT_RETENTION and CONVERSATION_SUMMARIZE excluded from selective merge
 
 
@@ -211,6 +214,12 @@ DEFAULT_BACKOFFS: dict[JobType, dict[str, Any]] = {
         # A dropped or busy remote: patient retries of this one file.
         "delays": [30, 120, 300],
         "max_attempts": 3,
+    },
+    JobType.NATIVE_BUILD: {
+        # One signature, one build: a failed build is never tried again. A
+        # server restart re-attaches to the gate's job (``jobs.tries``).
+        "delays": [],
+        "max_attempts": 1,
     },
     JobType.KNOWLEDGE_INGEST: {
         "delays": [30, 60, 120],

@@ -5,7 +5,6 @@ No dependency on r4.
 
 from __future__ import annotations
 
-import json
 import logging
 import urllib.parse
 import urllib.request
@@ -15,18 +14,21 @@ from itertools import islice
 from typing import Any
 
 from . import (
+    _MAX_JSON_RESPONSE_SIZE,
     Connector,
     ConnectorConfig,
     ConnectorType,
     Document,
     DocumentStatus,
     SyncCheckpoint,
+    _read_json_response,
     register_connector,
 )
 
 logger = logging.getLogger(__name__)
 
 _SLACK_API = "https://slack.com/api"
+_DEFAULT_MAX_MESSAGES = 1000
 # Five default-sized conversations.list pages keep discovery bounded.
 _DEFAULT_MAX_CHANNELS = 1000
 
@@ -108,7 +110,9 @@ class SlackConnector(Connector):
         token = config.credentials["bot_token"]
         channels = config.settings.get("channels", [])
         include_threads = config.settings.get("include_threads", True)
-        max_messages = config.settings.get("max_messages", 1000)
+        max_messages = config.settings.get("max_messages", _DEFAULT_MAX_MESSAGES)
+        if max_messages == 0:
+            max_messages = _DEFAULT_MAX_MESSAGES
         max_channels = _validate_max_channels(
             config.settings.get("max_channels", _DEFAULT_MAX_CHANNELS)
         )
@@ -303,7 +307,7 @@ class SlackConnector(Connector):
             },
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode())
+            data = _read_json_response(resp, _MAX_JSON_RESPONSE_SIZE)
         if data.get("ok") is False:
             error = data.get("error", "unknown_error")
             raise RuntimeError(f"Slack API error: {error}")

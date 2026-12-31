@@ -27,6 +27,7 @@ from space_registry_fake import REGISTRY_MARKER, registry_row
 from umrs.api import rag as rag_api
 from umrs.api import rag_retrieve, rag_spine
 from umrs.jobs import knowledge_adapters as ka
+from umrs.knowledge.embedding_spaces import CODE_MODALITY, EmbeddingSpaceError
 from umrs.knowledge.retrieval import calibrate, dense, graph_lane, pipeline
 from umrs.knowledge.retrieval import hydrate as hydrate_mod
 from umrs.knowledge.retrieval.calibrate import NullStats
@@ -114,11 +115,7 @@ class FakePool:
         self, *, exists=True, link=LIVE_ROWS, hop=(), fail=None, scope=None, registry=None
     ):
         self.registry = (
-            [
-                registry_row(
-                    "e5_base_v2", "/models/e5-base-v2", 2, legacy_names=("e5-base-v2",)
-                )
-            ]
+            [registry_row("e5_base_v2", "/models/e5-base-v2", 2, legacy_names=("e5-base-v2",))]
             if registry is None
             else list(registry)
         )
@@ -744,6 +741,22 @@ def test_graph_hop_passes_requested_modality():
         assert "e.modality = %s" in sql
         assert scope in sql and "n.content->>'artifact_id' = %s" in sql
         assert params == [literal, "image", *scope_params, document, literal, 100, 1]
+
+
+def test_graph_hop_rejects_undeclared_modality():
+    pool = FakePool()
+
+    with pytest.raises(EmbeddingSpaceError) as refused:
+        graph_lane._hop(
+            pool.getconn(),
+            _spec(modality="image"),
+            [1.0, 0.0],
+            "/models/e5-base-v2",
+            list(ZEOLITES),
+        )
+
+    assert refused.value.code == CODE_MODALITY
+    assert pool.statements("graph:hop") == []
 
 
 def _assert_hop_scope(pool, scope, scope_params):

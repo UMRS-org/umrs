@@ -264,6 +264,22 @@ def test_runner_does_not_advance_equal_iso_cursor():
     assert store.get("demo").cursor == previous
 
 
+@pytest.mark.parametrize("non_finite_cursor", ["NaN", "Infinity", "-Infinity"])
+def test_runner_ignores_non_finite_cursor_without_advancing(store, non_finite_cursor):
+    store.put(SyncStateRecord(name="demo", connector_type="custom", cursor="5"))
+
+    report = _runner(store).run(
+        _CursorConnector(),
+        _config(),
+        docs_iter=iter([_cursor_doc("a", "alpha", non_finite_cursor)]),
+    )
+
+    assert report.status == "ok"
+    assert report.docs_synced == 1
+    assert report.new_cursor is None
+    assert store.get("demo").cursor == "5"
+
+
 def test_runner_without_document_cursor_keeps_checkpoint_fallback(store):
     store.put(SyncStateRecord(name="demo", connector_type="custom", cursor="p:9"))
     report = _runner(store).run(

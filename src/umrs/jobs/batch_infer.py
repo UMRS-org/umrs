@@ -428,6 +428,16 @@ class BatchInferBackend:
         )
         return attempt.attempt_id
 
+    async def _upload_final_results(
+        self, ctx: BatchTaskContext, rows: list[dict[str, Any]]
+    ) -> str:
+        """Preserve a cancellation that arrives while the final upload is running."""
+        cancelled_before_upload = ctx.attempt_id in self._cancelled
+        s3_key = await _upload_results(ctx, rows)
+        if not cancelled_before_upload and ctx.attempt_id in self._cancelled:
+            raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
+        return s3_key
+
     async def _drive_rows(
         self, ctx: BatchTaskContext
     ) -> tuple[list[dict[str, Any]], str]:
@@ -448,7 +458,7 @@ class BatchInferBackend:
                             f"batch_infer stopped at row {idx + 1}/{total}: {row['error']}"
                         )
                     self._refresh_progress(ctx, rows, total, idx + 1)
-            s3_key = await _upload_results(ctx, rows)
+            s3_key = await self._upload_final_results(ctx, rows)
         except (DownloadCancelledError, asyncio.CancelledError):
             try:
                 s3_key = await _upload_partial_results(ctx, rows)
@@ -514,6 +524,7 @@ class BatchInferBackend:
                 "error": str(exc),
             }
         finally:
+            self._cancelled.discard(ctx.attempt_id)
             self._handles.pop(ctx.attempt_id, None)
 
 

@@ -124,6 +124,42 @@ def test_json_authority_never_asks_the_database_at_start(monkeypatch):
     enforce_user_store_authority_at_startup()
 
 
+def test_failed_bootstrap_rolls_back_before_returning_connection(store, caplog):
+    events = []
+
+    class FailingCursor:
+        def execute(self, _sql, _params):
+            events.append("execute")
+            raise RuntimeError("bootstrap failed")
+
+    class RecordingConnection:
+        def cursor(self):
+            return FailingCursor()
+
+        def commit(self):
+            events.append("commit")
+
+        def rollback(self):
+            events.append("rollback")
+
+    class RecordingPool:
+        def getconn(self):
+            events.append("getconn")
+            return RecordingConnection()
+
+        def putconn(self, _conn):
+            events.append("putconn")
+
+    store.create("alice")
+    with caplog.at_level("WARNING"):
+        assert configure_user_store_pg(RecordingPool(), store, venue="site-a") == 0
+
+    assert events == ["getconn", "execute", "rollback", "putconn"]
+    assert "commit" not in events
+    assert "bootstrap failed" in caplog.text
+    assert "JSON stays authoritative" in caplog.text
+
+
 # ── pg: reads ────────────────────────────────────────────────────────────────
 
 

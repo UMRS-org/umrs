@@ -192,11 +192,25 @@ def check_run_id(body: dict[str, Any]) -> None:
         raise IntentInvalid("run_id_not_issued", "the intent's run_id was not issued by this server")
 
 
+def check_no_plan(body: dict[str, Any]) -> None:
+    """:class:`IntentInvalid` ``plan_not_expected`` unless ``plan_digest`` is
+    empty. The trigger route has no plan: a person signs the run directly,
+    and only a plan commit names a plan (gate v6). The gate records the
+    digest without being able to verify it, so the server never forwards one
+    it did not issue for this run."""
+    if body.get("plan_digest") != "":
+        raise IntentInvalid(
+            "plan_not_expected",
+            "a run you sign directly has no plan: its plan_digest must be empty",
+        )
+
+
 def check_trigger_intent(
     intent: SignedIntent, binding: TriggerBinding, *, now: float | None = None
 ) -> None:
     """Every binding of plan §10.3; :class:`IntentInvalid` on the first miss."""
     body = intent.body
+    check_no_plan(body)
     for field, actual in (
         ("workflow", binding.workflow),
         ("version", binding.version),
@@ -233,6 +247,7 @@ __all__ = [
     "IntentInvalid",
     "SignedIntent",
     "TriggerBinding",
+    "check_no_plan",
     "check_params",
     "check_run_id",
     "check_trigger_intent",

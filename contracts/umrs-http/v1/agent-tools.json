@@ -114,7 +114,7 @@
       "scope": "mcp-eligible",
       "site": true,
       "summary": "A job's results as references",
-      "taint": "none",
+      "taint": "generic",
       "tool": "job_receipt"
     },
     {

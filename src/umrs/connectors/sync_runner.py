@@ -321,10 +321,12 @@ def _cursor_dt(value: str) -> datetime | None:
 
 
 def _cursor_is_newer(candidate: str, current: str | None) -> bool:
-    """Compare numeric and ISO source cursors without losing precision."""
+    """Compare finite numeric and ISO source cursors without losing precision."""
+    candidate_number = _decimal_cursor(candidate)
+    if _is_non_finite_number(candidate_number):
+        return False
     if current is None:
         return True
-    candidate_number = _decimal_cursor(candidate)
     current_number = _decimal_cursor(current)
     if candidate_number is not None and current_number is not None:
         return candidate_number > current_number
@@ -337,6 +339,10 @@ def _cursor_is_newer(candidate: str, current: str | None) -> bool:
     if candidate_dt is not None and current_dt is not None:
         return candidate_dt > current_dt
     return candidate > current
+
+
+def _is_non_finite_number(value: Decimal | None) -> bool:
+    return value is not None and not value.is_finite()
 
 
 def _decimal_cursor(value: str) -> Decimal | None:

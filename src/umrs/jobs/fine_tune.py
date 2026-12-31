@@ -313,7 +313,10 @@ class FineTuneBackend:
 
 
 class FineTuneStatusChecker(BackendStatusChecker):
-    """Reports wallet (submitted/completed/cancelled/failed) honestly."""
+    """Read progress now; release terminal state after the monitor commits it."""
+
+    def __init__(self, fine_registry: FineTuneTaskRegistry | None = None) -> None:
+        self.fine_registry = fine_registry
 
     @property
     def job_type(self) -> JobType:
@@ -324,20 +327,41 @@ class FineTuneStatusChecker(BackendStatusChecker):
         attempt: JobAttempt,
         job: Job,
     ) -> AttemptCheckResult:
-        registry = get_fine_tune_registry()
+        registry = (
+            self.fine_registry
+            if self.fine_registry is not None
+            else get_fine_tune_registry()
+        )
         ctx = await registry.get(attempt.attempt_id)
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")
         if state in ("completed", "submitted"):
             return AttemptCheckResult.succeeded(metrics=dict(progress))
         if state == "cancelled":
+            metrics = dict(progress)
             reason = progress.get("cancel_reason", "")
-            return AttemptCheckResult.failed(f"cancelled: {reason}")
+            return AttemptCheckResult(
+                status="cancelled", exit_reason=f"cancelled: {reason}", metrics=metrics
+            )
         if state == "failed":
             return AttemptCheckResult.failed(progress.get("error") or "")
         if state in (None, "running", ""):
             return AttemptCheckResult.running()
         return AttemptCheckResult.failed(str(state))
+
+    async def _post_commit_terminal_result(
+        self,
+        attempt: JobAttempt,
+        _job: Job,
+        _result: AttemptCheckResult,
+    ) -> None:
+        """Consume the context only after its terminal store update succeeds."""
+        registry = (
+            self.fine_registry
+            if self.fine_registry is not None
+            else get_fine_tune_registry()
+        )
+        await registry.remove(attempt.attempt_id)
 
 
 def create_fine_tune_backend() -> FineTuneBackend:

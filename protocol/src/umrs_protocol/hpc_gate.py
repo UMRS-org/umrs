@@ -39,6 +39,13 @@ Runtime contract, in brief:
   index of ``chained`` grants, the revocation epoch and the ``hello``
   checkpoint (shared API: ``validate_grant``, ``params_problems``,
   ``grant_covers``, ``grant_cost`` and the other names listed in C3).
+  Gate version "6" (ADR-141) adds a third signed message type, the build
+  (namespace ``umrs-build-v1@<domain>``): ``submit <wd> build`` with the
+  envelope ``{"build": {"payload", "signature"}}`` queues a typed native
+  build of a registered source tree whose every command runs inside an
+  unprivileged namespace where the person's home is absent
+  (``validate_build``, ``render_build_script``). An intent body names the
+  plan it was committed from (``plan_digest``), which the log records.
 * A session lasts at most ``GATE_DEADLINE`` seconds (B2 verbs: ``DEADLINES``)
   and waits at most
   ``LOCK_WAIT`` seconds for the log lock (refusing ``log_unwritable``,
@@ -81,18 +88,23 @@ from typing import IO, Any
 
 # Gate v4 carries reviewed profile slurm.conf_server for configless Slurm.
 # Gate v5 runs steps on nodes whose podman ships no init binary.
-GATE_VERSION = "5"
+# Gate v6 adds the signed build message (ADR-141: a typed native build inside
+# an unprivileged namespace), the intent's ``plan_digest`` and node-index
+# failure messages.
+GATE_VERSION = "6"
 #: ``gate.json`` written by a B1 ("1") or B2 ("2") install keeps working after
 #: the upgrade (plan section 6 "C/D.0", K1).
-GATE_CONFIG_VERSIONS = ("1", "2", "3", "4", "5")
+GATE_CONFIG_VERSIONS = ("1", "2", "3", "4", "5", "6")
 
 NAMESPACE_INTENT = "umrs-intent-v1@{domain}"
 NAMESPACE_GRANT = "umrs-grant-v1@{domain}"
 NAMESPACE_CONTROL = "umrs-control-v1@{domain}"
+NAMESPACE_BUILD = "umrs-build-v1@{domain}"
 NAMESPACES = {
     "intent": NAMESPACE_INTENT,
     "grant": NAMESPACE_GRANT,
     "control": NAMESPACE_CONTROL,
+    "build": NAMESPACE_BUILD,
 }
 
 EXIT_OK = 0
@@ -155,6 +167,8 @@ REFUSALS = (
     "grant_cancelled",
     "grant_conflict",
     "run_spec_changed",
+    # gate v6 (ADR-141): the profile offers no build
+    "build_not_offered",
 )
 
 B2_VERBS = (
@@ -217,6 +231,7 @@ _SITE_RE = re.compile(r"[a-z0-9-]{1,40}")
 _KEY_ID_RE = re.compile(r"tk-[0-9a-f]{12}")
 _NONCE_RE = re.compile(r"[0-9a-f]{32}")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_PLAN_DIGEST_RE = re.compile(r"(?:[0-9a-f]{64})?")
 _DOMAIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 _PRINCIPAL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@+-]{0,127}")
 _ED25519_B64_RE = re.compile(r"[A-Za-z0-9+/]{68}")
@@ -260,7 +275,7 @@ def _clip(text: str, cap: int = DETAIL_CAP) -> str:
 
 
 def namespace(kind: str, domain: str) -> str:
-    """The SSHSIG namespace for ``kind`` (intent, grant, control) at ``domain``."""
+    """The SSHSIG namespace for ``kind`` (intent, grant, control, build) at ``domain``."""
     if kind not in NAMESPACES:
         raise ValueError(f"unknown namespace kind: {kind!r}")
     if not isinstance(domain, str) or not _DOMAIN_RE.fullmatch(domain):
@@ -604,10 +619,10 @@ def authorized_keys_line(
 def allowed_signers_line(
     principal: str, domain: str, key_type: str, key_b64: str, valid_before: str = ""
 ) -> str:
-    """``<principal> namespaces="<intent>,<grant>,<control>"[,valid-before=..] <type> <key>``."""
+    """``<principal> namespaces="<intent>,<grant>,<control>,<build>"[,valid-before=..] <type> <key>``."""
     _require(_PRINCIPAL_RE, principal, "principal")
     _signer_blob(key_type, key_b64)
-    names = ",".join(namespace(kind, domain) for kind in ("intent", "grant", "control"))
+    names = ",".join(namespace(kind, domain) for kind in ("intent", "grant", "control", "build"))
     options = f'namespaces="{names}"'
     if valid_before:
         options += f',valid-before="{_require(_VALID_BEFORE_RE, valid_before, "valid_before")}"'
@@ -1987,6 +2002,9 @@ _INTENT = _obj(
         "output_bucket": _BUCKET,
         "params": _json_object,
         "site_profile_sha256": _HEX64,
+        # the plan this run was committed from ("" for a run started without
+        # one); the gate cannot verify it and records it (gate v6)
+        "plan_digest": _matching(_PLAN_DIGEST_RE),
         "trusted_image": _IMAGE,
         "src_manifest": _SRC_MANIFEST,
         "steps": _list_of(_STEP, 1, MAX_STEPS),
@@ -2046,6 +2064,197 @@ def validate_intent(body: Any) -> dict[str, Any]:
     try:
         _INTENT(body, "intent")
         _intent_rules(body)
+    except _Invalid as exc:
+        raise ContractError("bad_schema", _clip(str(exc)), EXIT_REFUSED) from None
+    return body
+
+
+# ---------------------------------------------------------------------------
+# Build message v1 (gate v6, ADR-141): a typed native build of a registered
+# workflow version's source tree. Its own signed message type; never a step.
+# ---------------------------------------------------------------------------
+
+#: The step name of a build's workdir, nonce and job. An intent may name a
+#: step ``build`` too: the message types are kept apart by their ``type``,
+#: their signature namespace and their ids, never by this name.
+BUILD_STEP_NAME = "build"
+BUILD_SYSTEMS = ("cmake", "make")
+#: Compiler driver and MPI wrapper names a build may name (a closed set: the
+#: name is exported as CC, CXX or FC and resolved through the loaded modules).
+BUILD_COMPILERS = (
+    "cc", "c++", "CC", "ftn", "gcc", "g++", "gfortran", "clang", "clang++", "flang",
+    "icc", "icpc", "ifort", "icx", "icpx", "ifx", "nvc", "nvc++", "nvfortran",
+    "pgcc", "pgc++", "pgfortran", "fcc", "FCC", "frt", "fccpx", "FCCpx", "frtpx",
+    "armclang", "armclang++", "armflang", "xlc", "xlC", "xlf",
+    "mpicc", "mpicxx", "mpic++", "mpiCC", "mpif77", "mpif90", "mpifort",
+    "mpiicc", "mpiicpc", "mpiifort", "mpiicx", "mpiicpx", "mpiifx",
+    "mpifcc", "mpiFCC", "mpifrt", "mpifccpx", "mpiFCCpx", "mpifrtpx",
+)
+BUILD_ISOLATION = ("bwrap", "unshare")
+MAX_BUILD_MODULES = 16
+MAX_BUILD_FLAGS = 32
+MAX_BUILD_DEFINES = 64
+MAX_BUILD_TARGETS = 16
+MAX_BUILD_RO_TREES = 32
+_BUILD_TOK = r"[A-Za-z0-9_+.-]{1,64}"
+_BUILD_NAME = r"[A-Za-z_][A-Za-z0-9_]{0,63}"
+_BUILD_SEG = r"[A-Za-z0-9][A-Za-z0-9+_.@-]*"
+#: ``<name>/<version>``: a version segment is required.
+BUILD_MODULE_RE = re.compile(_BUILD_SEG + r"(?:/" + _BUILD_SEG + r"){1,3}")
+#: A manifest path the job can check with ``sha256sum --check`` without
+#: escapes; no segment starts with ``-`` (no program reads one as an option
+#: or as its standard input).
+_BUILD_PATH_SEG = r"[A-Za-z0-9._+@%,=~][A-Za-z0-9._+@%,=~-]*"
+_BUILD_PATH_RE = re.compile(_BUILD_PATH_SEG + r"(?:/" + _BUILD_PATH_SEG + r")*")
+_BUILD_FLAG_RE = re.compile(
+    r"-O[0-3sg]|-Ofast|-g[0-3]?|-pthread|-fopenmp"
+    r"|-(?:std|march|mtune)=" + _BUILD_TOK + r"|-m" + _BUILD_TOK
+    + r"|-f(?!plugin)" + _BUILD_TOK + r"(?:=" + _BUILD_TOK + r")?|-W" + _BUILD_TOK
+    + r"|-D" + _BUILD_NAME + r"(?:=" + _BUILD_TOK + r")?|-U" + _BUILD_NAME
+    + r"|-l" + _BUILD_TOK
+)
+_BUILD_DEFINE_NAME_RE = re.compile(_BUILD_NAME)
+_BUILD_DEFINE_VALUE_RE = re.compile(r"[A-Za-z0-9_+=:,.@%-]{0,200}")
+_BUILD_TARGET_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,119}")
+#: Define names the gate sets itself or that choose what program runs.
+_BUILD_RESERVED = {
+    "cmake": re.compile(
+        r"CMAKE_INSTALL_PREFIX|CMAKE_TOOLCHAIN_FILE|CMAKE_MAKE_PROGRAM|CMAKE_.*COMPILER.*"
+        r"|CMAKE_.*LAUNCHER|CMAKE_PROJECT_.*INCLUDE.*|CMAKE_GENERATOR.*|CMAKE_.*_FLAGS.*"
+        r"|CMAKE_.*_OVERRIDE.*|CMAKE_LINKER|CMAKE_AR|CMAKE_.*_LINK_EXECUTABLE"
+        r"|CMAKE_.*_COMPILE_OBJECT|CMAKE_RULE_LAUNCH_.*"
+        r"|CMAKE_.*_(?:CLANG_TIDY|CPPCHECK|INCLUDE_WHAT_YOU_USE)"
+        r"|CMAKE_CROSSCOMPILING_EMULATOR|CMAKE_MODULE_PATH|CMAKE_STAGING_PREFIX"
+    ),
+    "make": re.compile(
+        r"SHELL|MAKE|MAKEFLAGS|MAKEFILES|GNUMAKEFLAGS|PREFIX|DESTDIR|CC|CXX|FC|F77|LD|.*FLAGS"
+        r"|PATH|LD_.*|BASH_ENV|ENV|.*_CC|.*_CXX|.*_FC|CPP|AR|AS|prefix|VPATH"
+    ),
+}
+
+
+def _is_build_flag(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) > 120 or ".." in value:
+        return False
+    return _BUILD_FLAG_RE.fullmatch(value) is not None
+
+
+def _is_build_module(value: Any) -> bool:
+    return isinstance(value, str) and len(value) <= 120 and bool(BUILD_MODULE_RE.fullmatch(value))
+
+
+def _is_build_path(value: Any) -> bool:
+    return is_normal_key(value) and _BUILD_PATH_RE.fullmatch(value) is not None
+
+
+def _is_build_dir(value: Any) -> bool:
+    if value == ".":
+        return True
+    return _is_build_path(value) and len(value) <= MAX_SEGMENT_BYTES
+
+
+_BUILD_FLAGS = _list_of(_pred(_is_build_flag, "is not an allowed flag form"), 0, MAX_BUILD_FLAGS)
+_BUILD_COMPILER = _pred(
+    lambda v: isinstance(v, str) and (v == "" or v in BUILD_COMPILERS),
+    "must be empty or a known compiler name",
+)
+_BUILD_DEFINE = _obj(
+    {"name": _matching(_BUILD_DEFINE_NAME_RE), "value": _matching(_BUILD_DEFINE_VALUE_RE)}
+)
+_BUILD_SPEC = _obj(
+    {
+        "system": _one_of(*BUILD_SYSTEMS),
+        "source_dir": _pred(_is_build_dir, 'must be "." or a plain relative directory'),
+        "modules": _list_of(
+            _pred(_is_build_module, "is not <name>/<version>"), 0, MAX_BUILD_MODULES
+        ),
+        "compilers": _obj(dict.fromkeys(("c", "cxx", "fortran"), _BUILD_COMPILER)),
+        "flags": _obj(dict.fromkeys(("c", "cxx", "fortran", "ld"), _BUILD_FLAGS)),
+        "defines": _list_of(_BUILD_DEFINE, 0, MAX_BUILD_DEFINES, lambda d: d["name"]),
+        "targets": _list_of(_matching(_BUILD_TARGET_RE), 0, MAX_BUILD_TARGETS),
+        "install": _BOOL,
+    }
+)
+_BUILD_SRC_FILE = _obj(
+    {"path": _pred(_is_build_path, "is not a plain relative path"), "sha256": _HEX64, "size": _UINT}
+)
+_BUILD = _obj(
+    {
+        "v": _const(1),
+        "type": _const("build"),
+        "site": _matching(_SITE_RE),
+        "principal": _matching(_PRINCIPAL_RE),
+        "login": _matching(_LOGIN_RE),
+        "account": _matching(_LOGIN_RE),
+        "project": _text(1, 128),
+        "workflow": _text(1, 128),
+        "version": _text(1, 64),
+        "source_sha256": _HEX64,
+        "run_id": _matching(_RUN_ID_RE),
+        "output_bucket": _BUCKET,
+        "site_profile_sha256": _HEX64,
+        "record_digest": _HEX64,
+        "plan_digest": _HEX64,
+        "src_manifest": _obj(
+            {"files": _list_of(_BUILD_SRC_FILE, 1, MAX_SRC_LIST, lambda f: f["path"])}
+        ),
+        "resources": _obj(
+            {
+                "partition": _matching(_PARTITION_RE),
+                "cpus": _int_in(1, 1 << 20),
+                "mem": _matching(_MEM_RE),
+                "time": _int_in(RUN_MIN_SECONDS, RUN_MAX_SECONDS),
+            }
+        ),
+        "build": _BUILD_SPEC,
+        "nonce": _matching(_NONCE_RE),
+        "issued": _int_in(1, MAX_INT),
+        "expires": _int_in(1, MAX_INT),
+        "max_run_seconds": _int_in(RUN_MIN_SECONDS, RUN_MAX_SECONDS),
+    }
+)
+
+
+def _build_distinct(values: list[str], where: str) -> None:
+    if len(set(values)) != len(values):
+        raise _Invalid(f"{where} must be distinct")
+
+
+def _build_define_rules(spec: dict[str, Any]) -> None:
+    reserved = _BUILD_RESERVED[spec["system"]]
+    for define in spec["defines"]:
+        if reserved.fullmatch(define["name"]):
+            raise _Invalid(f"build.build.defines: {define['name']} is reserved")
+
+
+def _build_dir_rules(spec: dict[str, Any], files: list[dict[str, Any]]) -> None:
+    prefix = spec["source_dir"] + "/"
+    if spec["source_dir"] != "." and not any(entry["path"].startswith(prefix) for entry in files):
+        raise _Invalid("build.build.source_dir is not a directory of the manifest")
+
+
+def _build_rules(body: dict[str, Any]) -> None:
+    window = body["expires"] - body["issued"]
+    if not 0 < window <= INTENT_MAX_WINDOW:
+        raise _Invalid(f"build: expires - issued must be in 1..{INTENT_MAX_WINDOW}")
+    spec, files = body["build"], body["src_manifest"]["files"]
+    _src_rules(files)
+    _build_dir_rules(spec, files)
+    _build_distinct(spec["modules"], "build.build.modules")
+    _build_distinct(spec["targets"], "build.build.targets")
+    _build_define_rules(spec)
+
+
+def validate_build(body: Any) -> dict[str, Any]:
+    """Check a build message v1 (gate v6); returns it.
+
+    Every key is required, unknown keys refuse, no floats and no ``null``.
+    Every value of ``build`` is a closed word or matches a fixed pattern: none
+    can hold a path, a quote, a space or a shell character. Raises
+    ``ContractError`` ``bad_schema`` (also a ``ValueError``)."""
+    try:
+        _BUILD(body, "build")
+        _build_rules(body)
     except _Invalid as exc:
         raise ContractError("bad_schema", _clip(str(exc)), EXIT_REFUSED) from None
     return body
@@ -2236,6 +2445,27 @@ _PARTITION = _obj(
         "exclusive": _BOOL,
     }
 )
+_BUILD_PARTITION = _obj(
+    {
+        "arch": _one_of("x86_64", "aarch64"),
+        "max_cpus": _UINT,
+        "max_time": _UINT,
+        "mem": _BOOL,
+        "exclusive": _BOOL,
+    }
+)
+#: What a site declares to offer builds (gate v6): the namespace tools in
+#: order of preference, the module setup file for bash, the module and
+#: application trees a build may read, and the build partitions.
+_PROFILE_BUILD = _obj(
+    {
+        "enabled": _BOOL,
+        "isolation": _list_of(_one_of(*BUILD_ISOLATION), 1, len(BUILD_ISOLATION)),
+        "module_init": _PATH,
+        "ro_trees": _list_of(_PATH, 0, MAX_BUILD_RO_TREES, _identity),
+        "partitions": _map_of(_matching(_PARTITION_RE), _BUILD_PARTITION, MAX_PARTITIONS),
+    }
+)
 _PROFILE = _obj(
     {
         "v": _const(1),
@@ -2272,8 +2502,19 @@ _PROFILE = _obj(
         "caps": _obj(dict.fromkeys(CAP_KEYS, _UINT)),
         "endpoint": _obj(dict.fromkeys(ENDPOINT_CAP_KEYS, _UINT)),
         "watch_seconds": _int_in(1, MAX_INT),
-    }
+        "build": _PROFILE_BUILD,
+    },
+    optional=("build",),
 )
+
+
+def _profile_build_rules(build: dict[str, Any]) -> None:
+    if len(set(build["isolation"])) != len(build["isolation"]):
+        raise _Invalid("profile.build.isolation must be distinct")
+    if not build["partitions"]:
+        raise _Invalid("profile.build.partitions must name a partition")
+    if "/" in (build["module_init"], *build["ro_trees"]):
+        raise _Invalid("profile.build: / is neither a tree nor a module setup file")
 
 
 def _profile_rules(obj: dict[str, Any]) -> None:
@@ -2282,6 +2523,8 @@ def _profile_rules(obj: dict[str, Any]) -> None:
         raise _Invalid(f"profile.caps.reply_bytes must be at most {REPLY_CAP_BYTES}")
     if caps["max_src_bytes"] > MAX_EXPORT_BYTES:
         raise _Invalid(f"profile.caps.max_src_bytes must be at most {MAX_EXPORT_BYTES}")
+    if "build" in obj:
+        _profile_build_rules(obj["build"])
 
 
 def validate_site_profile(obj: Any) -> dict[str, Any]:
@@ -3133,6 +3376,7 @@ _PASS_ENV = (
     ("SLURM_JOB_GPUS", "^[0-9,]{1,512}$"),
     ("CUDA_VISIBLE_DEVICES", "^[A-Za-z0-9,:-]{1,1024}$"),
     ("XDG_RUNTIME_DIR", "^/run/user/[0-9]{1,10}$"),
+    ("SLURM_NODEID", "^[0-9]{1,6}$"),
 )
 SECCOMP_FILTER_PY = """import json, sys
 profile = json.load(open(sys.argv[1]))
@@ -3291,6 +3535,18 @@ def _clean_env_lines(job: _Job) -> list[str]:
     ]
 
 
+def _where_lines() -> list[str]:
+    """``_step_where``: " on node <index>" when Slurm gave the node's index
+    in the allocation, else empty. A failure message names a node by that
+    index, never by its host name."""
+    return [
+        '_step_where=""',
+        'if [[ "${SLURM_NODEID:-}" =~ ^[0-9]{1,6}$ ]]; then',
+        '    _step_where=" on node ${SLURM_NODEID}"',
+        "fi",
+    ]
+
+
 def _prologue(job: _Job) -> list[str]:
     stop = []
     if job.endpoint is not None:
@@ -3302,6 +3558,7 @@ def _prologue(job: _Job) -> list[str]:
         "",
         "set -euo pipefail",
         "umask 077",
+        *_where_lines(),
         '_step_ctr="umrs-step-${SLURM_JOB_ID}"',
         '_step_watch_pid=""',
         "_gate_copies=()",
@@ -3559,7 +3816,7 @@ def _init_lines() -> list[str]:
         "_step_init=(--init)",
         f"if ! [[ {found} ]] && ! command -v catatonit >/dev/null 2>&1; then",
         "    _step_init=()",
-        "    printf '[umrs-step] no podman init binary on %s; the step runs without --init\\n' \"$(hostname)\" >&2",
+        "    printf '[umrs-step] no podman init binary%s; the step runs without --init\\n' \"${_step_where:-}\" >&2",
         "fi",
         "",
     ]
@@ -3610,11 +3867,11 @@ def _seccomp_lines(job: _Job) -> list[str]:
     )
     return [
         f'_step_seccomp_base="$({info} 2>/dev/null || true)"',
-        _fatal('[[ -f "${_step_seccomp_base}" ]]', "no default seccomp profile on $(hostname)"),
+        _fatal('[[ -f "${_step_seccomp_base}" ]]', "no default seccomp profile${_step_where:-}"),
         f"_step_seccomp={_q(job.wd + '/seccomp.json')}",
         _fatal(
             f'{transform} > "${{_step_seccomp}}"',
-            "the step seccomp profile could not be written on $(hostname)",
+            "the step seccomp profile could not be written${_step_where:-}",
         ),
         "",
     ]
@@ -3634,11 +3891,11 @@ def _pids_lines(job: _Job) -> list[str]:
         ]
     )
     return [
-        _fatal(f'_step_pids="$({probe} 2>&1)"', "the step posture was refused on $(hostname)"),
+        _fatal(f'_step_pids="$({probe} 2>&1)"', "the step posture was refused${_step_where:-}"),
         '_step_pids_max="$(printf \'%s\\n\' "${_step_pids}" | tail -n 1)"',
         _fatal(
             f'[[ "${{_step_pids_max}}" == "{limit}" ]]',
-            f"--pids-limit={limit} is not applied on $(hostname)",
+            f"--pids-limit={limit} is not applied${{_step_where:-}}",
         ),
         "",
     ]
@@ -3737,7 +3994,7 @@ def _gpu_lines(job: _Job) -> list[str]:
         '        _step_gpu+=(--device "${_d}")',
         "    fi",
         "done",
-        _fatal("[[ ${#_step_gpu[@]} -gt 0 ]]", "no NVIDIA device nodes on $(hostname)"),
+        _fatal("[[ ${#_step_gpu[@]} -gt 0 ]]", "no NVIDIA device nodes${_step_where:-}"),
         f"for _l in {' '.join(_NVIDIA_HOST_LIBS)}; do",
         f"    for _p in {' '.join(_NVIDIA_LIB_DIRS)}; do",
         '        if [[ -e "${_p}/${_l}" ]]; then',
@@ -3796,7 +4053,7 @@ def _endpoint_lines(job: _Job) -> list[str]:
         '    kill -0 "${_step_fwd_pid}" 2>/dev/null || break',
         "    sleep 0.5",
         "done",
-        _fatal('[[ -S "${_step_sock}" ]]', "the endpoint forwarder did not start on $(hostname)"),
+        _fatal('[[ -S "${_step_sock}" ]]', "the endpoint forwarder did not start${_step_where:-}"),
         "",
     ]
 
@@ -3883,6 +4140,766 @@ def render_job_script(
     lines += _init_lines() + _seccomp_lines(job) + _pids_lines(job) + _stale_lines() + _watch_lines(job)
     lines += _gpu_lines(job) + _endpoint_lines(job)
     lines += [" ".join(_pod_argv(job)) + " 2>&1 | _step_log >&2", ""]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# The build job script (gate v6, ADR-141)
+# ---------------------------------------------------------------------------
+#
+# Outside the namespace the job runs gate text and coreutils only. Every
+# command of the build (the site's module code included) runs inside a fresh
+# user, mount, pid, net and ipc namespace whose root is an allow-list: the
+# system trees and the declared module trees read-only, the checked source
+# read-only, one writable build directory, private tmpfs elsewhere. The
+# person's home and the gate's work directory are not in it. After the first
+# user command the outer script opens nothing under the build or artefact
+# directories.
+
+#: Where the job finds bwrap, unshare and sha256sum: never through ``PATH``.
+BUILD_TOOL_DIRS = ("/usr/bin", "/bin")
+#: Exit statuses of a namespace launch that the gate's own text produces.
+BUILD_NS_REFUSED = 90
+BUILD_MODULES_FAILED = 91
+BUILD_FACTS_BYTES = 1 << 16
+BUILD_MAX_MODULE_ROWS = 64
+BUILD_NS_ROOT = "/umrs"
+_BUILD_STAGES = ("configure", "build", "install", "package")
+_BUILD_FATAL_DIRS = "the build directories could not be made${_step_where}"
+_BUILD_FATAL_SRC = "the staged source is not the signed source${_step_where}"
+_BUILD_FATAL_NS = (
+    "no isolated build namespace could be made${_step_where}; nothing of the build ran"
+)
+_BUILD_FATAL_REPORT = "the build report could not be written${_step_where}"
+_BUILD_SYSTEM_TREES = ("/usr", "/etc")
+_BUILD_SYSTEM_LINKS = ("/bin", "/sbin", "/lib", "/lib64")
+_BUILD_DEVICES = ("null", "zero", "full", "random", "urandom")
+_BUILD_ENV_FLAGS = (("c", "CFLAGS"), ("cxx", "CXXFLAGS"), ("fortran", "FFLAGS"), ("ld", "LDFLAGS"))
+#: ``(build key, exported name, facts tag)``
+_BUILD_ENV_COMPILERS = (("c", "CC", "cc"), ("cxx", "CXX", "cxx"), ("fortran", "FC", "fc"))
+_BUILD_FATAL_LOGIN = "this job does not run as the signed login${_step_where}"
+_BUILD_VERSION_CHARS = "0-9A-Za-z.+_-"
+_BUILD_CPU_CHARS = "A-Za-z0-9 ()@.+_-"
+
+#: The util-linux fallback's namespace setup (gate text; runs as the mapped
+#: root of a fresh user namespace, before any command of the build). It makes
+#: the same view bubblewrap makes (no terminal device), then drops every
+#: capability and starts the command in a session of its own. Arguments:
+#: ``<mode> <root> <src> <build> <artefact> [<tree>...] -- <command...>``.
+#: Any failure exits 90.
+BUILD_NS_SETUP = r"""set -u
+path="${PATH}"
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mode="$1"; root="$2"; src="$3"; bld="$4"; art="$5"
+shift 5
+trees=()
+while [[ $# -gt 0 && "$1" != -- ]]; do
+    trees+=("$1")
+    shift
+done
+[[ $# -gt 1 ]] || exit 90
+shift
+ro_all() {
+    local id par dev rt mp opts rest o keep seen=0
+    while read -r id par dev rt mp opts rest; do
+        [[ "${mp}" == "$1" || "${mp}" == "$1"/* ]] || continue
+        keep=remount,bind,ro
+        for o in ${opts//,/ }; do
+            case "${o}" in
+                nosuid | nodev | noexec | noatime | nodiratime | relatime | strictatime)
+                    keep="${keep},${o}" ;;
+            esac
+        done
+        mount -o "${keep}" "$(printf '%b' "${mp//\\/\\0}")" || return 1
+        seen=1
+    done < <(cat /proc/self/mountinfo)
+    [[ "${seen}" == 1 ]]
+}
+all_ro() {
+    local id par dev rt mp opts rest
+    while read -r id par dev rt mp opts rest; do
+        [[ "${mp}" == "$1" || "${mp}" == "$1"/* ]] || continue
+        [[ ",${opts}," == *,ro,* ]] || return 1
+    done < <(cat /proc/self/mountinfo)
+}
+ro_bind() {
+    mkdir -p "${root}$1" && mount --rbind "$1" "${root}$1" && ro_all "${root}$1" \
+        && all_ro "${root}$1"
+}
+link_or_bind() {
+    if [[ -L "$1" ]]; then
+        ln -s "$(readlink "$1")" "${root}$1"
+    elif [[ -d "$1" ]]; then
+        ro_bind "$1"
+    fi
+}
+fresh() {
+    mkdir -p "${root}$1" && mount -t tmpfs -o "nosuid,nodev,mode=$2" tmpfs "${root}$1"
+}
+mount -t tmpfs -o nosuid,nodev,mode=755 tmpfs "${root}" || exit 90
+for d in __TREES__; do
+    ro_bind "${d}" || exit 90
+done
+for d in __LINKS__; do
+    link_or_bind "${d}" || exit 90
+done
+for d in ${trees[@]+"${trees[@]}"}; do
+    ro_bind "${d}" || exit 90
+done
+mkdir -p "${root}/proc" && mount -t proc -o nosuid,nodev,noexec proc "${root}/proc" || exit 90
+fresh /dev 755 && mkdir "${root}/dev/shm" || exit 90
+for d in __DEVICES__; do
+    : > "${root}/dev/${d}" && mount --bind "/dev/${d}" "${root}/dev/${d}" || exit 90
+done
+ln -s /proc/self/fd "${root}/dev/fd" && ln -s /proc/self/fd/0 "${root}/dev/stdin" \
+    && ln -s /proc/self/fd/1 "${root}/dev/stdout" \
+    && ln -s /proc/self/fd/2 "${root}/dev/stderr" || exit 90
+mount -o remount,bind,ro,nosuid,nodev "${root}/dev" || exit 90
+fresh /dev/shm 1777 && fresh /tmp 1777 && fresh /var/tmp 1777 && fresh /run 755 || exit 90
+fresh __NS__/home 700 || exit 90
+mkdir -p "${root}__NS__/src" "${root}__NS__/build" || exit 90
+mount --bind "${src}" "${root}__NS__/src" && ro_all "${root}__NS__/src" \
+    && all_ro "${root}__NS__/src" || exit 90
+mount --bind "${bld}" "${root}__NS__/build" || exit 90
+if [[ "${mode}" == package ]]; then
+    mkdir -p "${root}__NS__/out" && mount --bind "${art}" "${root}__NS__/out" || exit 90
+fi
+cd "${root}" && mkdir .old && pivot_root . .old && cd / && umount -l /.old && rmdir /.old \
+    || exit 90
+mount -o remount,bind,ro,nosuid,nodev / || exit 90
+hostname umrs-build 2>/dev/null || true
+cd __NS__/build || exit 90
+PATH="${path}"
+unset OLDPWD
+command -v setpriv >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1 || exit 90
+exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- setsid --wait "$@"
+exit 90
+""".replace("__TREES__", " ".join(_BUILD_SYSTEM_TREES)).replace(
+    "__LINKS__", " ".join(_BUILD_SYSTEM_LINKS)
+).replace("__DEVICES__", " ".join(_BUILD_DEVICES)).replace("__NS__", BUILD_NS_ROOT)
+
+
+@dataclass(frozen=True)
+class _BuildJob:
+    """What one build job script is rendered from (all of it validated)."""
+
+    job: _Job
+    body: dict[str, Any]
+    offer: dict[str, Any]
+    #: paths that must not exist inside the namespace (the home, the gate's
+    #: resolved work directory)
+    absent: tuple[str, ...]
+
+    @property
+    def spec(self) -> dict[str, Any]:
+        return dict(self.body["build"])
+
+    @property
+    def cpus(self) -> int:
+        return int(self.body["resources"]["cpus"])
+
+
+def build_src_list(body: dict[str, Any]) -> bytes:
+    """``src.sha256``: one ``<sha256>  ./<path>`` line per signed manifest
+    file, what ``sha256sum --check`` reads in the job (``./``: no line can
+    name the standard input)."""
+    files = body["src_manifest"]["files"]
+    return "".join(f"{entry['sha256']}  ./{entry['path']}\n" for entry in files).encode("ascii")
+
+
+def _build_offer(profile: dict[str, Any]) -> dict[str, Any]:
+    offer = profile.get("build")
+    if not offer or not offer["enabled"]:
+        raise ContractError("build_not_offered", "the site profile offers no build")
+    return dict(offer)
+
+
+def _build_partition(offer: dict[str, Any], resources: dict[str, Any]) -> dict[str, Any]:
+    part = offer["partitions"].get(resources["partition"])
+    if part is None:
+        raise ContractError(
+            "resource_not_allowed", f"{resources['partition']}: not a build partition"
+        )
+    return dict(part)
+
+
+def _build_absent(home: str, absent: tuple[str, ...]) -> tuple[str, ...]:
+    paths = tuple(dict.fromkeys((home, *absent)))
+    if not all(_is_abs_path(path) and path != "/" for path in paths):
+        raise ValueError("the home and work directory must be plain absolute paths")
+    return paths
+
+
+def _build_job(
+    body: dict[str, Any],
+    profile: dict[str, Any],
+    wd_path: str,
+    login: str,
+    home: str,
+    absent: tuple[str, ...] = (),
+) -> _BuildJob:
+    validate_build(body)
+    validate_site_profile(profile)
+    offer = _build_offer(profile)
+    part = _build_partition(offer, body["resources"])
+    if not _is_abs_path(wd_path):
+        raise ValueError("the workdir must be a plain absolute path")
+    _require(_LOGIN_RE, login, "login")
+    step = {"name": BUILD_STEP_NAME, "gpus": 0, **body["resources"]}
+    bid = intent_id(canonical_bytes(body))
+    job = _Job(bid, body, step, profile, part, wd_path, login, home)
+    return _BuildJob(job, body, offer, _build_absent(home, (wd_path, *absent)))
+
+
+def _close_fds_function() -> list[str]:
+    """``_gate_close_fds``: close every descriptor above 2 this shell holds
+    (one a namespace launch inherited would be a way to the file behind it).
+    Called once at the start and again in the subshell of every launch."""
+    return [
+        "_gate_close_fds() {",
+        "    local f",
+        "    for f in /proc/self/fd/* /dev/fd/*; do",
+        '        f="${f##*/}"',
+        '        if [[ "${f}" =~ ^[0-9]+$ && "${f}" -gt 2 ]]; then',
+        '            eval "exec ${f}>&-" || true',
+        "        fi",
+        "    done",
+        "}",
+    ]
+
+
+def _build_prologue(build: _BuildJob) -> list[str]:
+    """Gate text only: the fixed paths, the workdir check and the two
+    directories a build may write."""
+    job = build.job
+    return [
+        "",
+        "set -euo pipefail",
+        "umask 077",
+        *_where_lines(),
+        "_step_fatal() {",
+        "    printf '[umrs-step] FATAL: %s\\n' \"$2\" >&2",
+        '    exit "$1"',
+        "}",
+        "trap 'exit 143' TERM",
+        "trap 'exit 130' INT",
+        *_close_fds_function(),
+        "_gate_close_fds",
+        f"_gate_login={_q(job.login)}",
+        _fatal('[[ "$(id -un)" == "${_gate_login}" ]]', _BUILD_FATAL_LOGIN),
+        '_gate_uid="$(id -u)"',
+        f"_wd={_q(job.wd)}",
+        '_src="${_wd}/src"',
+        '_bld="${_wd}/build"',
+        f'_pub="${{_wd}}/out/"{_q(build.body["output_bucket"])}',
+        '_art="${_pub}/artefact"',
+        *_safe_path_function(),
+        _fatal('_gate_safe_path "${_wd}"', _BUILD_FATAL_DIRS),
+        _fatal(
+            'mkdir -m 700 "${_bld}" "${_bld}/b" "${_bld}/prefix" "${_wd}/ns" '
+            '&& mkdir -p -m 700 "${_art}"',
+            _BUILD_FATAL_DIRS,
+        ),
+        "",
+    ]
+
+
+def _build_tool_function() -> list[str]:
+    dirs = " ".join(_q(directory) for directory in BUILD_TOOL_DIRS)
+    return [
+        "_gate_tool() {",
+        "    local d",
+        f"    for d in {dirs}; do",
+        '        if [[ -f "${d}/$1" && -x "${d}/$1" ]]; then',
+        "            printf '%s\\n' \"${d}/$1\"",
+        "            return 0",
+        "        fi",
+        "    done",
+        "    return 1",
+        "}",
+    ]
+
+
+def _build_src_lines(build: _BuildJob) -> list[str]:
+    """The staged source is the signed manifest, checked before anything
+    else: the list's own digest is a literal of this script (Slurm keeps its
+    copy of the script from submit), then every file against the list, then
+    that nothing else is there."""
+    listing = build_src_list(build.body)
+    digest = hashlib.sha256(listing).hexdigest()
+    count = len(build.body["src_manifest"]["files"])
+    return [
+        *_build_tool_function(),
+        _fatal('_sum="$(_gate_tool sha256sum)"', _BUILD_FATAL_SRC),
+        _fatal('[[ -d "${_src}" && ! -L "${_src}" ]]', _BUILD_FATAL_SRC),
+        _fatal(
+            f'[[ "$("${{_sum}}" < "${{_wd}}/src.sha256" | cut -c1-64)" == {_q(digest)} ]]',
+            _BUILD_FATAL_SRC,
+        ),
+        _fatal(
+            '( cd "${_src}" && "${_sum}" --check --strict --status "${_wd}/src.sha256" )',
+            _BUILD_FATAL_SRC,
+        ),
+        _fatal(
+            f"[[ \"$(find \"${{_src}}\" -type f | wc -l | tr -d ' ')\" == {count} "
+            '&& -z "$(find "${_src}" ! -type f ! -type d -print -quit)" ]]',
+            _BUILD_FATAL_SRC,
+        ),
+        "",
+    ]
+
+
+def _selftest_fd_lines(directory: str = "/proc/self/fd") -> list[str]:
+    """No descriptor above 2 is open in the stage's shell. The listing's own
+    descriptor is gone when the loop body runs, so any that still exists was
+    inherited."""
+    return [
+        f"for _p in {directory}/*; do",
+        '    _p="${_p##*/}"',
+        '    [[ "${_p}" =~ ^[0-9]+$ ]] || _no descriptors',
+        '    if [[ "${_p}" -gt 2 ]]; then',
+        f'        [[ ! -e "{directory}/${{_p}}" && ! -L "{directory}/${{_p}}" ]] || _no descriptors',
+        "    fi",
+        "done",
+    ]
+
+
+def _stage_selftest(build: _BuildJob) -> list[str]:
+    """What every namespace launch runs first: the five namespaces are not
+    the job's own, the home and the work directory do not exist, no runtime
+    socket directory, the source is read-only, the build directory writable,
+    no descriptor above 2, no capability and no way to gain one. Any miss
+    exits 90 with one fixed word on stderr."""
+    ns = BUILD_NS_ROOT
+    absent = [*build.absent, f"{ns}/home/.umrs", f"{ns}/home/.ssh", "/run/user", "/run/munge"]
+    return [
+        "set -eu",
+        "umask 022",
+        "_no() {",
+        "    printf '[umrs-build] namespace self-test failed: %s\\n' \"$1\" >&2",
+        f"    exit {BUILD_NS_REFUSED}",
+        "}",
+        'read -r -a _o <<<"${UMRS_NS_OUTER:-}" || _no namespaces',
+        "[[ ${#_o[@]} -eq 5 ]] || _no namespaces",
+        "_i=0",
+        "for _n in mnt pid net user ipc; do",
+        '    _v="$(readlink "/proc/self/ns/${_n}")" || _no namespaces',
+        '    [[ "${_o[${_i}]}" == "${_n}:["*"]" && "${_v}" == "${_n}:["*"]" ]] || _no namespaces',
+        '    [[ "${_v}" != "${_o[${_i}]}" ]] || _no namespaces',
+        "    _i=$((_i + 1))",
+        "done",
+        f"for _p in {' '.join(_q(path) for path in absent)}; do",
+        '    [[ ! -e "${_p}" && ! -L "${_p}" ]] || _no absent',
+        "done",
+        f"if ( : > {ns}/src/.umrs-probe ) 2>/dev/null; then _no source; fi",
+        f"rm -f {ns}/build/.umrs-probe || _no build",
+        f"( set -C; : > {ns}/build/.umrs-probe ) && rm -f {ns}/build/.umrs-probe || _no build",
+        *_selftest_fd_lines(),
+        "grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || _no privileges",
+        "grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status || _no privileges",
+        "unset UMRS_NS_OUTER _o _i _n _v _p",
+        '_st="${1:-}"',
+    ]
+
+
+def _stage_modules(build: _BuildJob) -> list[str]:
+    """The site's module setup and the signed loads, inside the namespace
+    only; then the signed compilers and flags, which win over a module's."""
+    spec = build.spec
+    failed = f"exit {BUILD_MODULES_FAILED}"
+    lines = [
+        "set +eu",
+        f"source {_q(build.offer['module_init'])} >&2 || {failed}",
+        f"module purge >&2 || {failed}",
+        *(f"module load {_q(name)} >&2 || {failed}" for name in spec["modules"]),
+        "set -eu",
+    ]
+    for key, name, _tag in _BUILD_ENV_COMPILERS:
+        if spec["compilers"][key]:
+            lines.append(f"export {name}={_q(spec['compilers'][key])}")
+    for key, name in _BUILD_ENV_FLAGS:
+        lines.append(f"export {name}={_q(' '.join(spec['flags'][key]))}")
+    return lines
+
+
+def _stage_facts(build: _BuildJob) -> list[str]:
+    """Toolchain facts, printed as ``<tag> <value>`` rows before any file of
+    the tree is executed (the outer script filters every row)."""
+    rows = [
+        f'    printf \'{tag} %s\\n\' "$(_ver "${{{name}}}" --version)"'
+        for key, name, tag in _BUILD_ENV_COMPILERS
+        if build.spec["compilers"][key]
+    ]
+    return [
+        "    set +e",
+        "    _ver() {",
+        '        command -v "$1" >/dev/null 2>&1 || return 0',
+        "        \"$@\" 2>&1 | head -n 1 | tr ' ' '\\n' | grep -m 1 -E '^[0-9][0-9A-Za-z.+_-]*$'",
+        "    }",
+        "    module -t list 2>&1 | sed -e 's/^/module /'",
+        *rows,
+        "    printf 'cmake %s\\n' \"$(_ver cmake --version)\"",
+        "    printf 'make %s\\n' \"$(_ver make --version)\"",
+        "    printf 'arch %s\\n' \"$(uname -m)\"",
+        "    printf 'cpu %s\\n' \"$(grep -m 1 'model name' /proc/cpuinfo | cut -d: -f2- | sed -e 's/^ *//')\"",
+        "    printf 'cores %s\\n' \"$(nproc)\"",
+        "    exit 0 ;;",
+    ]
+
+
+def _build_defines(spec: dict[str, Any], prefix: str = "") -> list[str]:
+    return [_q(f"{prefix}{define['name']}={define['value']}") for define in spec["defines"]]
+
+
+def _cmake_commands(build: _BuildJob, source: str) -> dict[str, list[str]]:
+    """The gate's own install prefix is the last argument: a later ``-D`` wins."""
+    ns, spec = BUILD_NS_ROOT, build.spec
+    targets = [word for target in spec["targets"] for word in ("--target", _q(target))]
+    return {
+        "configure": [
+            "cmake", "-S", _q(source), "-B", f"{ns}/build/b", *_build_defines(spec, "-D"),
+            f"-DCMAKE_INSTALL_PREFIX={ns}/build/prefix",
+        ],
+        "build": ["cmake", "--build", f"{ns}/build/b", "--parallel", str(build.cpus), *targets],
+        "install": ["cmake", "--install", f"{ns}/build/b"],
+    }
+
+
+def _make_commands(build: _BuildJob, source: str) -> dict[str, list[str]]:
+    ns, spec = BUILD_NS_ROOT, build.spec
+    defines = _build_defines(spec)
+    make = ["make", "-C", f"{ns}/build/b"]
+    return {
+        "configure": ["cp", "-R", _q(source + "/."), f"{ns}/build/b/"],
+        "build": [*make, f"-j{build.cpus}", *defines, *(_q(t) for t in spec["targets"])],
+        "install": [*make, "install", *defines, f"PREFIX={ns}/build/prefix"],
+    }
+
+
+def _stage_commands(build: _BuildJob) -> dict[str, list[str]]:
+    ns, spec = BUILD_NS_ROOT, build.spec
+    source = f"{ns}/src" if spec["source_dir"] == "." else f"{ns}/src/{spec['source_dir']}"
+    if spec["system"] == "cmake":
+        return _cmake_commands(build, source)
+    return _make_commands(build, source)
+
+
+def build_stage_script(build: _BuildJob) -> str:
+    """The text every namespace launch runs (``$1`` is the stage): the
+    self-test, then exactly one command. ``probe`` and ``package`` load no
+    module: ``package`` is the gate's own ``tar`` on the fixed ``PATH``."""
+    ns = BUILD_NS_ROOT
+    packed = "prefix" if build.spec["install"] else "b"
+    commands = _stage_commands(build)
+    cases = [f"    {stage}) exec {' '.join(commands[stage])} ;;" for stage in _BUILD_STAGES[:3]]
+    lines = [
+        *_stage_selftest(build),
+        'case "${_st}" in',
+        "    probe) exit 0 ;;",
+        f"    package) exec tar --numeric-owner --owner=0 --group=0 -cf {ns}/out/artefact.tar "
+        f"-C {ns}/build/{packed} . ;;",
+        "esac",
+        *_stage_modules(build),
+        'case "${_st}" in',
+        "    facts)",
+        *_stage_facts(build),
+        *cases,
+        "esac",
+        "_no stage",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _bwrap_function(build: _BuildJob) -> list[str]:
+    """``_ns_bwrap <mode> <stage>``: bubblewrap with an allow-list root."""
+    ns = BUILD_NS_ROOT
+    trees = [f"--ro-bind {_q(tree)} {_q(tree)}" for tree in build.offer["ro_trees"]]
+    links = " ".join(f"--ro-bind-try {path} {path}" for path in _BUILD_SYSTEM_LINKS)
+    return [
+        "_ns_bwrap() {",
+        "    local out=()",
+        '    if [[ "$1" == package ]]; then',
+        f'        out=(--bind "${{_art}}" {ns}/out)',
+        "    fi",
+        "    (",
+        "    _gate_close_fds",
+        '    exec /usr/bin/env -i "${_ns_env[@]}" "${_bwrap}" \\',
+        "        --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-net \\",
+        "        --unshare-cgroup-try --die-with-parent --new-session --hostname umrs-build \\",
+        f"        --ro-bind /usr /usr {links} --ro-bind /etc /etc \\",
+        *(f"        {tree} \\" for tree in trees),
+        "        --proc /proc --dev /dev --tmpfs /tmp --tmpfs /var/tmp --tmpfs /run \\",
+        f"        --dir {ns} --tmpfs {ns}/home \\",
+        f'        --ro-bind "${{_src}}" {ns}/src --bind "${{_bld}}" {ns}/build \\',
+        '        ${out[@]+"${out[@]}"} \\',
+        f"        --remount-ro / --chdir {ns}/build \\",
+        '        -- /bin/bash -p -c "${_stage}" umrs-build "$2"',
+        "    )",
+        "}",
+    ]
+
+
+def _unshare_function(build: _BuildJob) -> list[str]:
+    """``_ns_unshare <mode> <stage>``: the util-linux fallback."""
+    trees = " ".join(_q(tree) for tree in build.offer["ro_trees"])
+    return [
+        "_ns_unshare() {",
+        "    (",
+        "    _gate_close_fds",
+        '    exec /usr/bin/env -i "${_ns_env[@]}" "${_unshare}" \\',
+        "        --user --map-root-user --mount --pid --fork --ipc --uts --net \\",
+        "        --propagation private --kill-child=KILL \\",
+        '        /bin/bash -p -c "${_ns_setup}" umrs-ns \\',
+        f'        "$1" "${{_wd}}/ns" "${{_src}}" "${{_bld}}" "${{_art}}" {trees} -- \\',
+        '        /bin/bash -p -c "${_stage}" umrs-build "$2"',
+        "    )",
+        "}",
+    ]
+
+
+def _ns_env_lines(build: _BuildJob) -> list[str]:
+    """The namespace's whole environment: eight fixed names. Nothing of the
+    job's own (no ``SLURM_*``, no agent or runtime socket name)."""
+    login = build.job.login
+    fixed = [
+        f"PATH={CLEAN_PATH}",
+        f"HOME={BUILD_NS_ROOT}/home",
+        "LANG=C.UTF-8",
+        f"USER={login}",
+        f"LOGNAME={login}",
+        "TMPDIR=/tmp",
+        "SHELL=/bin/bash",
+    ]
+    return [
+        '_ns_outer=""',
+        "for _n in mnt pid net user ipc; do",
+        '    _v="$(readlink "/proc/self/ns/${_n}" 2>/dev/null)" || _v=""',
+        '    _ns_outer="${_ns_outer}${_v} "',
+        "done",
+        f'_ns_env=({" ".join(_q(item) for item in fixed)} "UMRS_NS_OUTER=${{_ns_outer}}")',
+    ]
+
+
+def _ns_probe_lines(build: _BuildJob) -> list[str]:
+    """Each declared tool in order: the first whose namespace passes the
+    self-test is used for every stage; with none, nothing of the build runs."""
+    order = " ".join(build.offer["isolation"])
+    return [
+        '_bwrap="$(_gate_tool bwrap)" || _bwrap=""',
+        '_unshare="$(_gate_tool unshare)" || _unshare=""',
+        "_ns_run() {",
+        '    if [[ "${_iso}" == bwrap ]]; then',
+        '        _ns_bwrap "$@"',
+        "    else",
+        '        _ns_unshare "$@"',
+        "    fi",
+        "}",
+        "_ns_try() {",
+        '    local tool="${_unshare}"',
+        '    if [[ "$1" == bwrap ]]; then',
+        '        tool="${_bwrap}"',
+        "    fi",
+        '    [[ -n "${tool}" ]] || return 1',
+        '    _iso="$1"',
+        "    _ns_run base probe </dev/null >&2",
+        "}",
+        '_iso=""',
+        f"for _t in {order}; do",
+        '    if _ns_try "${_t}"; then',
+        "        break",
+        "    fi",
+        '    _iso=""',
+        "done",
+        _fatal('[[ -n "${_iso}" ]]', _BUILD_FATAL_NS),
+        "",
+    ]
+
+
+def _build_ns_lines(build: _BuildJob) -> list[str]:
+    return [
+        f"_stage={_q(build_stage_script(build))}",
+        f"_ns_setup={_q(BUILD_NS_SETUP)}",
+        *_ns_env_lines(build),
+        *_bwrap_function(build),
+        *_unshare_function(build),
+        *_ns_probe_lines(build),
+    ]
+
+
+def _build_log_lines() -> list[str]:
+    """One capped copy of every stage's output: to ``log/build.log`` and to
+    the job's stderr while it runs (``tail-log`` shows a build that timed
+    out). The stages write to a pipe; the outer script reads no build file."""
+    return [
+        '_log="${_wd}/log/build.log"',
+        '_facts="${_wd}/log/build.facts"',
+        "if command -v stdbuf >/dev/null 2>&1; then",
+        "    _step_head=(stdbuf -o0 head)",
+        "else",
+        "    _step_head=(head)",
+        "fi",
+        "_step_log() {",
+        f'    "${{_step_head[@]}}" -c {LOG_HEAD_BYTES}',
+        f"    tail -c {LOG_TAIL_BYTES}",
+        "}",
+        _fatal('mkfifo -m 600 "${_wd}/log/build.pipe"', _BUILD_FATAL_DIRS),
+        '{ _step_log | tee "${_log}" >&2; } < "${_wd}/log/build.pipe" &',
+        "_log_pid=$!",
+        _fatal('exec 3> "${_wd}/log/build.pipe"', _BUILD_FATAL_DIRS),
+        'rm -f "${_wd}/log/build.pipe"',
+        "",
+    ]
+
+
+def _build_run_lines(build: _BuildJob) -> list[str]:
+    """Facts, then each stage as its own namespace launch; the first
+    non-zero status ends the sequence. A failed stage is a result, not a
+    failed job: the report says which stage and its status."""
+    stages = [s for s in _BUILD_STAGES if s != "install" or build.spec["install"]]
+    return [
+        "_outcome=built",
+        "_failed=done",
+        "_status=0",
+        *(f"_s_{stage}=0" for stage in _BUILD_STAGES),
+        "set +e",
+        f'_ns_run base facts 2>&3 3>&- </dev/null | head -c {BUILD_FACTS_BYTES} > "${{_facts}}"',
+        '_rc="${PIPESTATUS[0]}"',
+        "set -e",
+        'if [[ "${_rc}" != 0 ]]; then',
+        "    _outcome=failed",
+        "    _failed=modules",
+        '    _status="${_rc}"',
+        "fi",
+        f"for _st in {' '.join(stages)}; do",
+        '    if [[ "${_outcome}" != built ]]; then',
+        "        break",
+        "    fi",
+        "    _mode=base",
+        '    if [[ "${_st}" == package ]]; then',
+        "        _mode=package",
+        "    fi",
+        '    _t0="$(date +%s)"',
+        "    set +e",
+        '    _ns_run "${_mode}" "${_st}" </dev/null >&3 2>&3 3>&-',
+        "    _rc=$?",
+        "    set -e",
+        '    printf -v "_s_${_st}" \'%d\' "$(( $(date +%s) - _t0 ))"',
+        '    if [[ "${_rc}" != 0 ]]; then',
+        "        _outcome=failed",
+        '        _failed="${_st}"',
+        '        _status="${_rc}"',
+        "    fi",
+        "done",
+        "exec 3>&-",
+        'wait "${_log_pid}" || true',
+        "",
+    ]
+
+
+def _fact_function() -> list[str]:
+    return [
+        "_fact() {",
+        "    local v",
+        '    v="$(grep -m 1 "^$1 " "${_facts}" | cut -d" " -f2- | tr -cd "$2" | cut -c1-"$3")" || true',
+        "    printf '%s' \"${v}\"",
+        "}",
+        "_mods=()",
+        "_dropped=0",
+        f"_mod_re={_q('^' + BUILD_MODULE_RE.pattern.replace('(?:', '(') + '$')}",
+        "while IFS= read -r _row; do",
+        '    _row="${_row#module }"',
+        f"    if [[ ${{#_mods[@]}} -lt {BUILD_MAX_MODULE_ROWS} && ${{#_row}} -le 120 "
+        '&& "${_row}" =~ ${_mod_re} ]]; then',
+        '        _mods+=("${_row}")',
+        "    else",
+        "        _dropped=$((_dropped + 1))",
+        "    fi",
+        "done < <(grep '^module ' \"${_facts}\" || true)",
+        '_mods_json=""',
+        'for _row in ${_mods[@]+"${_mods[@]}"}; do',
+        '    _mods_json="${_mods_json:+${_mods_json},}\\"${_row}\\""',
+        "done",
+    ]
+
+
+def _report_values(build: _BuildJob) -> list[tuple[str, str]]:
+    """``(format, shell word)`` of every report field, in order: closed-set
+    words, integers and filtered facts only."""
+    version, cpu = _q(_BUILD_VERSION_CHARS), _q(_BUILD_CPU_CHARS)
+    compilers = []
+    for key, _name, tag in _BUILD_ENV_COMPILERS:
+        fmt = f'"{key}":{{"name":"%s","version":"%s"}}'
+        compilers.append((fmt, f'{_q(build.spec["compilers"][key])} "$(_fact {tag} {version} 40)"'))
+    seconds = ",".join(f'"{stage}":%d' for stage in _BUILD_STAGES)
+    return [
+        ('"v":1,"type":"build-report","isolation":"%s"', '"${_iso}"'),
+        ('"node":%d', '"${_node}"'),
+        ('"outcome":"%s","stage":"%s","exit_status":%d', '"${_outcome}" "${_failed}" "${_status}"'),
+        (f'"seconds":{{{seconds}}}', " ".join(f'"${{_s_{stage}}}"' for stage in _BUILD_STAGES)),
+        ('"modules_loaded":[%s]', '"${_mods_json}"'),
+        ('"compilers":{' + ",".join(fmt for fmt, _ in compilers) + "}", " ".join(w for _, w in compilers)),
+        (
+            '"tools":{"cmake":"%s","make":"%s"}',
+            f'"$(_fact cmake {version} 40)" "$(_fact make {version} 40)"',
+        ),
+        (
+            '"cpu":{"arch":"%s","model":"%s","cores":%d}',
+            f'"$(_fact arch A-Za-z0-9_ 16)" "$(_fact cpu {cpu} 80)" "${{_cores}}"',
+        ),
+        ('"module_init_sha256":"%s","dropped":%d', '"${_init_sha}" "${_dropped}"'),
+    ]
+
+
+def _build_report_lines(build: _BuildJob) -> list[str]:
+    """The log copy and ``reply/output.json``, written outside the namespace
+    into directories no namespace launch ever had: ``printf`` of closed-set
+    words, integers and filtered rows. Nothing under the build or artefact
+    directories is opened."""
+    values = _report_values(build)
+    fmt = "{" + ",".join(part for part, _ in values) + "}\\n"
+    words = " ".join(word for _, word in values)
+    return [
+        *_fact_function(),
+        "_node=0",
+        'if [[ "${SLURM_NODEID:-}" =~ ^[0-9]{1,6}$ ]]; then',
+        "    _node=$((10#${SLURM_NODEID}))",
+        "fi",
+        '_cores="$(_fact cores 0-9 6)"',
+        "_cores=$((10#${_cores:-0}))",
+        f'_init_sha="$("${{_sum}}" < {_q(build.offer["module_init"])} 2>/dev/null | cut -c1-64)" || true',
+        '[[ "${_init_sha}" =~ ^[0-9a-f]{64}$ ]] || _init_sha=' + "0" * 64,
+        _fatal('cp -- "${_log}" "${_pub}/build.log"', _BUILD_FATAL_REPORT),
+        _fatal(
+            f"( set -C; printf {_q(fmt)} {words} > \"${{_wd}}/reply/output.json\" )",
+            _BUILD_FATAL_REPORT,
+        ),
+        "exit 0",
+        "",
+    ]
+
+
+def render_build_script(
+    body: dict[str, Any],
+    profile: dict[str, Any],
+    wd_path: str,
+    login: str,
+    home: str,
+    absent: tuple[str, ...] = (),
+) -> str:
+    """The gated job script of a signed build message (gate v6).
+
+    Composed only from the signed message and the site profile. Only
+    ``resources`` and ``account`` reach ``#SBATCH`` lines, through the step
+    template's own directives; every ``build`` value is a shell-quoted word
+    of the script body. ``home`` and ``absent`` (the gate's resolved work
+    directory) are asserted absent inside the namespace before each command.
+    The job exits 0 when the build ran, whatever its outcome
+    (``reply/output.json`` says which); 78 when it could not start."""
+    build = _build_job(body, profile, wd_path, login, home, absent)
+    lines = _directives(build.job) + _clean_env_lines(build.job) + _build_prologue(build)
+    lines += _build_src_lines(build) + _build_ns_lines(build) + _build_log_lines()
+    lines += _build_run_lines(build) + _build_report_lines(build)
     return "\n".join(lines)
 
 
@@ -4792,7 +5809,8 @@ class _Submit:
     job_id: str = ""
     # a grant submit (plan section 6 "C/D.0", C2): ``payload`` and
     # ``armored`` are the signed grant, ``body`` the unsigned run spec and
-    # ``iid`` the run key
+    # ``iid`` the run key. A build submit (gate v6): ``kind`` is "build",
+    # ``body`` the signed build message and ``iid`` the build id
     kind: str = "intent"
     spec: bytes = b""
     steps_raw: bytes = b""
@@ -4821,8 +5839,12 @@ def _read_submit_json(s: _Session) -> dict[str, Any]:
 
 def _submit_envelope(s: _Session, wd: str, step: str, rec: dict[str, Any]) -> _Submit:
     """Steps 4-6: stdin cap, envelope keys and payload size, ``ssh-keygen``.
-    An envelope with a ``grant`` key is a grant submit (C2)."""
+    An envelope with a ``grant`` key is a grant submit (C2); one with a
+    ``build`` key is a build submit (gate v6), which only step ``build``
+    takes."""
     envelope = _read_submit_json(s)
+    if "build" in envelope:
+        return _build_envelope(s, wd, step, rec, envelope)
     if "grant" in envelope:
         return _grant_envelope(s, wd, step, rec, envelope)
     if not set(envelope) <= {"payload", "signature", "endpoint_credential"}:
@@ -5017,6 +6039,10 @@ def _check_src(sub: _Submit) -> None:
     want = {entry["path"]: [entry["sha256"], entry["size"]] for entry in manifest["files"]}
     if sub.rec["src"] != want or sub.step not in manifest["entrypoints"]:
         raise refuse("src_mismatch", "the staged src/ is not the signed src_manifest")
+    _walk_staged_src(sub, want)
+
+
+def _walk_staged_src(sub: _Submit, want: dict[str, list[Any]]) -> None:
     sizes = {path: int(entry[1]) for path, entry in want.items()}
     wd_fd = _open_wd_fd(sub.s, sub.wd)
     try:
@@ -5286,14 +6312,22 @@ def _release_nonce(sub: _Submit) -> None:
         _save_record(sub.s, sub.wd, sub.rec)
 
 
+def _write_step_files(sub: _Submit, wd_fd: int) -> None:
+    _write_new(wd_fd, ["in", "manifest.json"], sub.files["manifest.json"])
+    _write_new(wd_fd, ["input.json"], sub.files["input.json"])
+    if sub.credential is not _ABSENT:
+        _write_new(wd_fd, [ENDPOINT_CREDENTIAL_FILE], canonical_bytes(sub.credential))
+
+
 def _write_job_files(sub: _Submit) -> None:
-    """Step 21: write the gate's files and seal the workdir."""
+    """Step 21: write the gate's files and seal the workdir. A build gets
+    ``src.sha256`` (the signed manifest as a checksum list) and its script."""
     wd_fd = _open_wd_fd(sub.s, sub.wd)
     try:
-        _write_new(wd_fd, ["in", "manifest.json"], sub.files["manifest.json"])
-        _write_new(wd_fd, ["input.json"], sub.files["input.json"])
-        if sub.credential is not _ABSENT:
-            _write_new(wd_fd, [ENDPOINT_CREDENTIAL_FILE], canonical_bytes(sub.credential))
+        if sub.kind == "build":
+            _write_new(wd_fd, ["src.sha256"], sub.files["src.sha256"])
+        else:
+            _write_step_files(sub, wd_fd)
         _write_new(wd_fd, ["job.sbatch"], sub.files["job.sbatch"])
     finally:
         os.close(wd_fd)
@@ -5357,10 +6391,168 @@ def _submit_signed(sub: _Submit) -> None:
     if sub.kind == "grant":
         _submit_grant(sub)
         return
+    if sub.kind == "build":
+        _submit_build(sub)
+        return
     _parse_intent(sub)
     _bind_intent(sub)
     with _intent_lock(sub.s, sub.iid):
         _submit_checks(sub)
+        _submit_act(sub)
+
+
+# -- a signed build (gate v6, ADR-141) ------------------------------------------
+
+
+def _build_envelope(
+    s: _Session, wd: str, step: str, rec: dict[str, Any], envelope: dict[str, Any]
+) -> _Submit:
+    """Exactly ``{"build": {"payload", "signature"}}``, submitted as step
+    ``build``, signed under the build namespace."""
+    inner = envelope["build"]
+    if set(envelope) != {"build"} or not isinstance(inner, dict):
+        raise refuse("bad_envelope", 'expected {"build": {"payload", "signature"}}')
+    if not set(inner) <= {"payload", "signature"}:
+        raise refuse("bad_envelope", 'build must be {"payload", "signature"}')
+    if step != BUILD_STEP_NAME:
+        raise refuse("wrong_step", "a build message is submitted as step build")
+    payload, armored = _envelope_values(inner.get("payload"), inner.get("signature"))
+    if len(payload) > INTENT_MAX_BYTES:
+        raise refuse("too_large", f"the build message exceeds {INTENT_MAX_BYTES} bytes")
+    ns = namespace("build", s.cfg.domain)
+    signers = os.path.join(s.root, "allowed_signers")
+    ssh_keygen_verify(signers, s.cfg.principal, ns, armored, payload, _state(s.root))
+    return _Submit(s, wd, step, rec, payload, armored, _ABSENT, kind="build")
+
+
+def _parse_build(sub: _Submit) -> None:
+    """SSHSIG policy, strict canonical JSON (no floats), ``validate_build``."""
+    sub.signer = _signature_policy(sub.s.cfg, sub.armored, "build").signer_fingerprint
+    try:
+        body = parse_strict(sub.payload)
+    except ValueError as exc:
+        raise refuse("not_canonical", str(exc)) from None
+    sub.body = validate_build(body)
+    sub.iid = intent_id(sub.payload)
+
+
+def _bind_build(sub: _Submit) -> None:
+    """Site, principal, login, the full build id, the profile sha."""
+    s, body = sub.s, sub.body
+    if body["site"] != s.cfg.site:
+        raise refuse("wrong_site", f"build is for site {body['site']}")
+    if body["principal"] != s.cfg.principal:
+        raise refuse("wrong_principal", "build is for another principal")
+    if body["login"] != s.login:
+        raise refuse("wrong_login", f"build is for login {body['login']}")
+    if sub.iid != sub.rec["intent_id"]:
+        raise refuse("wrong_intent", "the workdir was made for another build")
+    if body["site_profile_sha256"] != s.profile_sha:
+        raise refuse("profile_mismatch", "the build was proposed against another site.json")
+
+
+def _path_under(path: str, tree: str) -> bool:
+    """``path`` is ``tree`` or below it (``/`` holds every path)."""
+    return path == tree or path.startswith(tree.rstrip("/") + "/")
+
+
+def _paths_overlap(one: str, other: str) -> bool:
+    return _path_under(one, other) or _path_under(other, one)
+
+
+def _build_path_problem(path: str, is_dir: bool, owners: set[int], private: list[str]) -> str:
+    """Why a declared build path cannot be trusted ('' when it can): it and
+    every ancestor belong to root or a listed owner and nobody else can
+    change them, and it is apart from the home and the work directory."""
+    if path == "/":
+        return "/ is not a tree a build may be given"
+    problem = _entry_problem(path, owners, sticky_ok=False, is_dir=is_dir)
+    problem = problem or ancestors_problem(path, owners)
+    if not problem and any(_paths_overlap(path, mine) for mine in private):
+        problem = f"{path} overlaps the home or the work directory"
+    return problem
+
+
+def _check_build_profile(sub: _Submit) -> None:
+    """The profile offers builds, and the module setup file and every
+    declared tree are the site's own: a tree another account can change, or
+    one that holds the home or the work directory, would undo the namespace.
+    The module setup file is the resolved regular file (no link), under
+    ``/usr``, ``/etc`` or a declared tree: the namespace sources that path."""
+    s = sub.s
+    offer = _build_offer(s.profile)
+    owners = {0, *s.profile["slurm"]["owner_uids"]}
+    private = [s.home, os.path.realpath(s.home), s.work]
+    paths = [(offer["module_init"], False), *((tree, True) for tree in offer["ro_trees"])]
+    for path, is_dir in paths:
+        problem = _build_path_problem(path, is_dir, owners, private)
+        if problem:
+            raise refuse("profile_unsafe", f"build: {problem}")
+    shown = (*_BUILD_SYSTEM_TREES, *offer["ro_trees"])
+    if not any(_path_under(offer["module_init"], tree) for tree in shown):
+        raise refuse("profile_unsafe", "build: module_init is in no tree the namespace has")
+
+
+def _build_resource_problem(resources: dict[str, Any], part: dict[str, Any]) -> str:
+    if resources["cpus"] > part["max_cpus"]:
+        return "cpus above the partition maximum"
+    if resources["time"] > part["max_time"]:
+        return "time above the partition maximum"
+    if resources["mem"] and not part["mem"]:
+        return "the partition takes no --mem"
+    return ""
+
+
+def _check_build_resources(sub: _Submit) -> None:
+    """The profile's build partition limits, then the login's associations."""
+    resources = sub.body["resources"]
+    part = _build_partition(_build_offer(sub.s.profile), resources)
+    problem = _build_resource_problem(resources, part)
+    if problem:
+        raise refuse("resource_not_allowed", f"{resources['partition']}: {problem}")
+    if sub.body["account"] not in _profile_assocs(sub.s):
+        raise refuse(
+            "account_not_held", f"login {sub.s.login} holds no account {sub.body['account']}"
+        )
+
+
+def _check_build_src(sub: _Submit) -> None:
+    """The ``src`` record is the signed manifest, nothing else was staged,
+    and the disk holds exactly those files."""
+    files = sub.body["src_manifest"]["files"]
+    want = {entry["path"]: [entry["sha256"], entry["size"]] for entry in files}
+    if sub.rec["src"] != want:
+        raise refuse("src_mismatch", "the staged src/ is not the signed src_manifest")
+    if sub.rec["blobs"]:
+        raise refuse("input_mismatch", "a build takes no staged inputs")
+    _walk_staged_src(sub, want)
+
+
+def _compose_build(sub: _Submit) -> None:
+    """``src.sha256`` and the build script."""
+    s = sub.s
+    sub.files["src.sha256"] = build_src_list(sub.body)
+    absent = (os.path.realpath(s.home), s.work)
+    script = render_build_script(
+        sub.body, s.profile, _wd_path(s, sub.wd), s.login, s.home, absent
+    )
+    sub.files["job.sbatch"] = script.encode("utf-8")
+
+
+def _submit_build(sub: _Submit) -> None:
+    """A build whose signature ``ssh-keygen`` verified: parse, bind, then
+    under the build's lock the checks and steps 20-23. A build is never a
+    grant run and never an intent step."""
+    _parse_build(sub)
+    _bind_build(sub)
+    with _intent_lock(sub.s, sub.iid):
+        _check_times(sub)
+        _check_build_profile(sub)
+        _check_build_resources(sub)
+        _check_build_src(sub)
+        _compose_build(sub)
+        if sub.s.time_left() < SUBMIT_RESERVE:
+            raise _failed("deadline")
         _submit_act(sub)
 
 
@@ -5390,18 +6582,25 @@ def _submit_logged(
 
 def _submit_detail(sub: _Submit) -> str:
     """The fixed-form ``submit ok`` detail; a grant run's carries the
-    reservation, for the witness (K17)."""
+    reservation, for the witness (K17). Each names the plan the request was
+    committed from (``plan=-`` for a run started without one; gate v6)."""
+    plan = sub.body["plan_digest"] or "-"
+    tail = f"wd={sub.wd} job={sub.job_id}"
+    if sub.kind == "build":
+        return f"build={sub.iid} plan={plan} step={sub.step} {tail} signer={sub.signer}"
     if not sub.gid:
-        return f"intent={sub.iid} step={sub.step} wd={sub.wd} job={sub.job_id} signer={sub.signer}"
+        return f"intent={sub.iid} step={sub.step} {tail} signer={sub.signer} plan={plan}"
     gpu_s, core_s = sub.reserved
     return (
         f"grant={sub.gid} run={sub.body['run_id']} spec={sub.spec_id} step={sub.step} "
-        f"wd={sub.wd} job={sub.job_id} gpu_s={gpu_s} core_s={core_s} signer={sub.signer}"
+        f"{tail} gpu_s={gpu_s} core_s={core_s} signer={sub.signer} plan={plan}"
     )
 
 
 def _submit_answer(sub: _Submit, head: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"job_id": sub.job_id, "wd": sub.wd, "step": sub.step, "log_head": head}
+    if sub.kind == "build":
+        return {**out, "build_id": sub.iid}
     if not sub.gid:
         return {**out, "intent_id": sub.iid}
     reserved = {"gpu_seconds": sub.reserved[0], "core_seconds": sub.reserved[1]}

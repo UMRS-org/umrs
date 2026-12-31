@@ -16,6 +16,9 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# An omitted combined-result limit defaults to a finite cap.
+_DEFAULT_TOTAL_MAX_RESULTS = 100
+
 
 @dataclass
 class FederatedResult:
@@ -74,7 +77,7 @@ class FederatedSearcher:
         credentials: dict[str, dict[str, str]],
         sources: list[str] | None = None,
         limit: int = 10,
-        total_max_results: int | None = None,
+        total_max_results: int | None = _DEFAULT_TOTAL_MAX_RESULTS,
         filters: dict[str, Any] | None = None,
     ) -> list[FederatedResult]:
         """Search across registered sources.
@@ -84,7 +87,8 @@ class FederatedSearcher:
             credentials: Mapping of source_name → credentials dict.
             sources: Subset of sources to search. None = all; [] = none.
             limit: Max results per source.
-            total_max_results: Max combined results. None = unbounded.
+            total_max_results: Max combined results (default: 100).
+                None = unbounded.
             filters: Source-specific filters forwarded to each selected source.
         """
         target_sources = sources if sources is not None else list(self._sources.keys())

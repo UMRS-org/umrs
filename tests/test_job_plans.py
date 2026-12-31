@@ -263,7 +263,9 @@ def test_a_commit_queues_the_planned_job(server):
     body = answer.json()
     assert (body["status"], body["existing_job"]) == ("queued", False)
     job = server.store.jobs[body["job_id"]]
-    assert (job.job_type, job.spec) == (JobType.HPC_SCRIPT, SPEC)
+    # The commit adds its seal (ADR-139 D-6); the rest is the planned spec.
+    sealed = {**SPEC, "plan_commit_seal": job.spec.get("plan_commit_seal")}
+    assert (job.job_type, job.spec) == (JobType.HPC_SCRIPT, sealed)
     assert job.idempotency_key == plan["plan_id"] == body["plan_id"]
     assert (job.project_id, job.user_id) == ("proj-a", "alice")
     assert (job.priority, job.desired_max_attempts) == (5, 2)

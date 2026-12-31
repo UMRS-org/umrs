@@ -341,6 +341,70 @@ def test_cancelled_batch_survives_partial_result_upload_failure():
     assert _run(registry.get(ctx.attempt_id), registry) is None
 
 
+def test_cancel_during_final_result_upload_keeps_batch_cancelled():
+    registry = BatchTaskRegistry()
+    backend, checker = _backend_and_checker(registry)
+    ctx = _context()
+    ctx.prompts = ["only prompt"]
+    attempt = _attempt()
+    job = _job()
+    result_key = "jobs/job-final/attempt_1/results.jsonl"
+    upload_partial = AsyncMock(return_value=result_key)
+
+    async def execute_cancel_and_check():
+        await registry.register(ctx)
+        upload_started = asyncio.Event()
+        release_upload = asyncio.Event()
+
+        async def upload_results(*_args, **_kwargs):
+            upload_started.set()
+            await release_upload.wait()
+            return result_key
+
+        with (
+            patch(
+                "umrs.jobs.batch_infer._run_one_row",
+                new=AsyncMock(return_value={"ok": True, "output": "done"}),
+            ),
+            patch("umrs.jobs.batch_infer._upload_results", new=upload_results),
+            patch(
+                "umrs.jobs.batch_infer._upload_partial_results",
+                new=upload_partial,
+            ),
+        ):
+            execution = asyncio.create_task(backend._execute(ctx))
+            await upload_started.wait()
+            backend.cancel_attempt(ctx.attempt_id)
+            release_upload.set()
+            await execution
+
+        assert await registry.get(attempt.attempt_id) is ctx
+        return await _check_then_commit(checker, attempt, job)
+
+    result = _run(execute_cancel_and_check(), registry)
+
+    assert (result.status, result.exit_reason) == (
+        "cancelled",
+        "cancelled: attempt attempt-final cancelled",
+    )
+    upload_partial.assert_awaited_once()
+    metrics = dict(result.metrics)
+    size_bytes = metrics.pop("size_bytes")
+    assert {
+        key: metrics[key]
+        for key in ("rows_total", "rows_done", "rows_ok", "rows_failed", "s3_key")
+    } == {
+        "rows_total": 1,
+        "rows_done": 1,
+        "rows_ok": 1,
+        "rows_failed": 0,
+        "s3_key": result_key,
+    }
+    assert size_bytes > 0
+    assert ctx.attempt_id not in backend._cancelled
+    assert _run(registry.get(attempt.attempt_id), registry) is None
+
+
 def test_monitor_applies_backend_cancellation_to_the_durable_job():
     registry = BatchTaskRegistry()
     _backend, checker = _backend_and_checker(registry)
@@ -376,6 +440,53 @@ def test_monitor_applies_backend_cancellation_to_the_durable_job():
     )
     store.mark_attempt_failed.assert_not_called()
     assert _run(registry.get(ctx.attempt_id), registry) is None
+
+
+def test_cancelled_execution_releases_cancel_marker():
+    registry = BatchTaskRegistry()
+    backend, checker = _backend_and_checker(registry)
+    store = _FakeObjectStore()
+    config = SimpleNamespace(bucket="results", get_client=lambda: store)
+    job = _job()
+    job.spec["prompts"] = ["first prompt", "second prompt"]
+    attempt = _attempt()
+
+    with (
+        patch("umrs.jobs.batch_infer.get_s3_config", return_value=config),
+        patch("umrs.jobs.batch_infer.get_registry") as get_registry,
+    ):
+        endpoint = MagicMock(model="test-model", host="endpoint", port=8000)
+        endpoint.metadata = {}
+        get_registry.return_value.list_all.return_value = [endpoint]
+
+        async def execute_cancel_and_check():
+            second_row_started = asyncio.Event()
+            never = asyncio.Event()
+
+            async def run_row(_client, _ctx, prompt_text):
+                if prompt_text == "second prompt":
+                    second_row_started.set()
+                    await never.wait()
+                return {"ok": True, "prompt": prompt_text, "output": "done"}
+
+            with patch("umrs.jobs.batch_infer._run_one_row", new=run_row):
+                attempt_id = await backend.submit_job(job, attempt)
+                task = backend._handles[attempt_id]
+                await second_row_started.wait()
+                assert backend.cancel_attempt(attempt_id) is True
+                await task
+                assert attempt_id not in backend._cancelled
+            return await _check_then_commit(checker, attempt, job)
+
+        result = _run(execute_cancel_and_check(), registry)
+
+    assert result.status == "cancelled"
+    assert result.exit_reason == "cancelled: cancelled mid-loop"
+    assert result.metrics["rows_done"] == 1
+    assert result.metrics["s3_key"] == "jobs/job-final/attempt_1/results.jsonl"
+    result_body = store.objects[("results", result.metrics["s3_key"])]
+    assert result.metrics["size_bytes"] == len(result_body)
+    assert _run(registry.get(attempt.attempt_id), registry) is None
 
 
 @pytest.mark.parametrize(

@@ -175,7 +175,10 @@ def test_probes_from_a_different_registered_space_with_the_same_basename_are_ref
     probe = EmbeddingSpace(space_id="probe_space", model_name="/models/probe/shared", dimension=2)
     pool = _Pool(spaces=[query, probe])
 
-    assert null_for(pool, _spec(), _Encoder(model=probe.model_name), query.model_name, vectors=500) is None
+    assert (
+        null_for(pool, _spec(), _Encoder(model=probe.model_name), query.model_name, vectors=500)
+        is None
+    )
     assert not any("unnest(" in sql for sql, _params in pool.calls)
 
 
@@ -231,12 +234,7 @@ def _assert_modality_count_reads(pools):
 
 
 def _assert_modality_probe_reads(pools):
-    calls = [
-        (sql, params)
-        for pool in pools
-        for sql, params in pool.calls
-        if "unnest(" in sql
-    ]
+    calls = [(sql, params) for pool in pools for sql, params in pool.calls if "unnest(" in sql]
     assert len(calls) == 2
     literals = ["[1.0," + repr(float(i)) + "]" for i in range(30)]
     scope_params = ("p1", "", [])
@@ -278,7 +276,11 @@ def test_the_cache_separates_resolved_spaces_with_the_same_model_basename():
     second_pool = _Pool(spaces=[second_space], cosines=[value + 0.01 for value in _COSINES])
 
     first = null_for(
-        first_pool, _spec(), _Encoder(model=first_space.model_name), first_space.model_name, vectors=500
+        first_pool,
+        _spec(),
+        _Encoder(model=first_space.model_name),
+        first_space.model_name,
+        vectors=500,
     )
     second = null_for(
         second_pool,
@@ -314,10 +316,8 @@ def test_the_cli_prints_the_null_of_a_project(capsys):
 
 
 def test_cli_forwards_requested_modality(capsys):
-    pool = _Pool()
-    code = calibrate.main(
-        ["--project", "p1", "--modality", "image"], pool=pool, encode=_Encoder()
-    )
+    pool = _Pool(spaces=[replace(BUNDLED_SPACE, modalities=("text", "image"))])
+    code = calibrate.main(["--project", "p1", "--modality", "image"], pool=pool, encode=_Encoder())
     out = json.loads(capsys.readouterr().out)
 
     assert code == 0 and out["modality"] == "image"
