@@ -154,7 +154,7 @@ def test_the_signed_class_is_the_message_and_the_digest_of_its_source_list() -> 
     import hashlib
 
     signed = _built_receipt()["signed"]
-    listed = ("1" * 64 + "  CMakeLists.txt\n").encode()
+    listed = ("1" * 64 + "  ./CMakeLists.txt\n").encode()
     assert signed["src_manifest_sha256"] == hashlib.sha256(listed).hexdigest()
     body = _body()
     keys = (
