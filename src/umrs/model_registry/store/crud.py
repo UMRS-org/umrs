@@ -968,6 +968,7 @@ class ModelStore:
             active_predicate = """
                 AND invalidated_at IS NULL
                 AND certified_at IS NOT NULL
+                AND certified_at <= CURRENT_TIMESTAMP
                 AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
                 AND smoke_test_result -> 'passed' = 'true'::jsonb
             """

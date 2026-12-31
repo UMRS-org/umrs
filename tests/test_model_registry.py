@@ -665,6 +665,25 @@ class TestModelStore:
         assert omitted_params == disabled_params == ("mdl-1", 7, 11)
         assert all(predicate not in disabled_sql for predicate in active_predicates)
 
+    def test_list_certifications_active_only_excludes_future_certified_at(self):
+        self.store.list_certifications("mdl-1", limit=7, offset=11, active_only=True)
+
+        sql, params = self.mock_cursor.execute.call_args.args
+        normalized_sql = " ".join(sql.split())
+        active_filter = normalized_sql.split("WHERE model_id = %s", 1)[1].split("ORDER BY", 1)[0]
+        active_predicates = (
+            "invalidated_at IS NULL",
+            "certified_at IS NOT NULL",
+            "certified_at <= CURRENT_TIMESTAMP",
+            "(expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)",
+            "smoke_test_result -> 'passed' = 'true'::jsonb",
+        )
+        assert all(predicate in active_filter for predicate in active_predicates)
+        assert normalized_sql.endswith(
+            "ORDER BY certified_at DESC, cert_id DESC LIMIT %s OFFSET %s"
+        )
+        assert params == ("mdl-1", 7, 11)
+
     def test_list_models_filters_by_visibility(self):
         """Test list_models returns only visible models."""
         # Mock multiple rows - includes model_ref_json, execution_authority_default
