@@ -46,6 +46,47 @@ def test_artifact_diff_reports_checksum_gain_and_loss() -> None:
     assert diff.summary["artifact_changes"] == 2
 
 
+def test_artifact_diff_reports_media_type_and_size_changes() -> None:
+    prov_a = _provenance(
+        "job-a",
+        [
+            {
+                "uri": "s3://artifacts/result",
+                "media_type": "application/octet-stream",
+                "size_bytes": 128,
+                "sha256": "same-checksum",
+            }
+        ],
+    )
+    prov_b = _provenance(
+        "job-b",
+        [
+            {
+                "uri": "s3://artifacts/result",
+                "media_type": "text/plain",
+                "size_bytes": 256,
+                "sha256": "same-checksum",
+            }
+        ],
+    )
+
+    diff = compute_provenance_diff(prov_a, prov_b)
+
+    assert diff.artifact_diffs == [
+        FieldDiff(
+            field="s3://artifacts/result:media_type",
+            old="application/octet-stream",
+            new="text/plain",
+        ),
+        FieldDiff(
+            field="s3://artifacts/result:size_bytes",
+            old=128,
+            new=256,
+        ),
+    ]
+    assert diff.summary["artifact_changes"] == 2
+
+
 def test_artifact_diff_preserves_added_and_removed_behavior() -> None:
     prov_a = _provenance("job-a", [{"uri": "s3://artifacts/removed", "sha256": "old-checksum"}])
     prov_b = _provenance("job-b", [{"uri": "s3://artifacts/added", "sha256": "new-checksum"}])

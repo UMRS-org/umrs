@@ -137,9 +137,7 @@ def _artifact_diffs(prov_a: dict[str, Any], prov_b: dict[str, Any]) -> list[Fiel
     arts_b = _artifact_map(prov_b)
     diffs: list[FieldDiff] = []
     for uri in sorted(set(arts_a) | set(arts_b)):
-        artifact_diff = _artifact_diff_for_uri(uri, arts_a, arts_b)
-        if artifact_diff is not None:
-            diffs.append(artifact_diff)
+        diffs.extend(_artifact_diff_for_uri(uri, arts_a, arts_b))
     return diffs
 
 
@@ -154,16 +152,17 @@ def _artifact_diff_for_uri(
     uri: str,
     arts_a: dict[str, dict[str, Any]],
     arts_b: dict[str, dict[str, Any]],
-) -> FieldDiff | None:
+) -> list[FieldDiff]:
     if uri in arts_a and uri not in arts_b:
-        return FieldDiff(field=uri, old="present", new="absent")
+        return [FieldDiff(field=uri, old="present", new="absent")]
     if uri not in arts_a and uri in arts_b:
-        return FieldDiff(field=uri, old="absent", new="present")
-    a_hash = arts_a[uri].get("sha256")
-    b_hash = arts_b[uri].get("sha256")
-    if a_hash != b_hash:
-        return FieldDiff(field=f"{uri}:sha256", old=a_hash, new=b_hash)
-    return None
+        return [FieldDiff(field=uri, old="absent", new="present")]
+    return _changed_fields(
+        arts_a[uri],
+        arts_b[uri],
+        ["sha256", "media_type", "size_bytes"],
+        prefix=f"{uri}:",
+    )
 
 
 def _step_diffs(
