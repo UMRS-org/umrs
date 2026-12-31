@@ -114,6 +114,78 @@ def test_plan_backfill_keeps_every_model_for_a_chunk_hash() -> None:
     assert pool.returned == [pool.conn]
 
 
+def _assert_text_upserts(
+    first_application: list[tuple[str, Any]], executions: list[tuple[str, Any]]
+) -> None:
+    assert [
+        (params["node_id"], params["model_name"], params["modality"])
+        for _, params in first_application
+    ] == [
+        ("node-1", "registered/model-a", "text"),
+        ("node-1", "registered/model-b", "text"),
+    ]
+    assert all("ON CONFLICT (node_id, model_name) DO UPDATE" in sql for sql, _ in executions)
+
+
+def test_apply_backfill_writes_every_model_and_repeats_idempotently(monkeypatch) -> None:
+    plan_pool = _Pool(
+        [
+            [
+                ("node-1", "project-1", "shared-hash"),
+                ("node-without-vector", "project-1", "missing-hash"),
+            ],
+            [
+                ("shared-hash", "registered/model-a", [0.1, 0.2, 0.3]),
+                ("shared-hash", "registered/model-b", "[0.4,0.5]"),
+                ("shared-hash", "registered/model-a", [9.0, 9.0, 9.0]),
+            ],
+        ]
+    )
+    plan = backfill.plan_backfill(plan_pool, ["vector_xp_text_1"])
+    assert [(row["node_id"], row["model_name"]) for row in plan] == [
+        ("node-1", "registered/model-a"),
+        ("node-1", "registered/model-b"),
+    ]
+
+    pool = _Pool()
+    admitted_models: list[str] = []
+    dimensions = {"registered/model-a": 3, "registered/model-b": 2}
+
+    def admit_space(
+        conn: Any, model_name: str, *, site_spaces: Any, modality: str
+    ) -> EmbeddingSpace:
+        assert conn is pool.conn
+        assert site_spaces is site_embedding_spaces
+        assert modality == "text"
+        admitted_models.append(model_name)
+        return EmbeddingSpace(
+            space_id=f"test_{model_name.rsplit('/', 1)[-1]}",
+            model_name=model_name,
+            dimension=dimensions[model_name],
+            modalities=("image", "text"),
+        )
+
+    monkeypatch.setattr(backfill, "require_writer_space_sync", admit_space, raising=False)
+
+    assert backfill.apply_backfill(pool, plan) == 2
+    first_application = [(sql, dict(params)) for sql, params in pool.conn.cur.executions]
+    assert backfill.apply_backfill(pool, plan) == 2
+
+    assert admitted_models == [
+        "registered/model-a",
+        "registered/model-b",
+        "registered/model-a",
+        "registered/model-b",
+    ]
+    assert pool.conn.cur.executions == first_application + first_application
+    _assert_text_upserts(first_application, pool.conn.cur.executions)
+    assert (pool.conn.commits, pool.conn.rollbacks, pool.returned) == (
+        2,
+        0,
+        [pool.conn, pool.conn],
+    )
+
+
 def test_apply_backfill_refuses_unregistered_model_before_writing(monkeypatch) -> None:
     pool = _Pool()
     guard_calls: list[tuple[Any, str, Any, str]] = []
