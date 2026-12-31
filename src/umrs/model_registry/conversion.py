@@ -23,7 +23,9 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
+import signal
 import subprocess
 import threading
 from collections.abc import Callable, Iterable, Mapping
@@ -89,6 +91,14 @@ class ConversionExecutionError(RuntimeError):
         super().__init__(f"offline conversion {stage} failed: {message}")
 
 
+def _kill_converter_process_group(process: Any) -> None:
+    """Kill the converter's own session, unless it has already exited."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class _BoundedConverterOutput(threading.Thread):
     """Drain one converter pipe while retaining at most ``limit`` bytes."""
 
@@ -110,10 +120,7 @@ class _BoundedConverterOutput(threading.Thread):
                     self._data.extend(chunk[:remaining])
                 if len(chunk) > remaining and not self.overflow:
                     self.overflow = True
-                    try:
-                        self._process.kill()
-                    except ProcessLookupError:
-                        pass
+                    _kill_converter_process_group(self._process)
         except OSError as exc:
             self.error = exc
 
@@ -1134,6 +1141,7 @@ class ConversionPipeline:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=False,
+            start_new_session=True,
         ) as process:
             readers = [
                 _BoundedConverterOutput(
@@ -1146,7 +1154,7 @@ class ConversionPipeline:
             try:
                 returncode = process.wait(timeout=timeout)
             except BaseException:
-                process.kill()
+                _kill_converter_process_group(process)
                 process.wait()
                 raise
             finally:
