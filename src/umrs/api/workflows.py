@@ -4218,3 +4218,9 @@ async def approve_execution_gate(
 from .workflow_run_manifest import register as _register_manifest_route
 
 _register_manifest_route(router)
+
+# ADR-141 slice 4 (gate v6): POST /{workflow_name}/build/plan, /proposal and
+# /commit, a typed native build under the person's own account.
+from .workflow_builds import register as _register_build_routes
+
+_register_build_routes(router)
