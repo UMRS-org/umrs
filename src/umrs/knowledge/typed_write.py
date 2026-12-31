@@ -109,10 +109,11 @@ UPSERT_TYPED_EDGE_SQL = f"""INSERT INTO knowledge_edges
    {keep_established_sql("knowledge_edges")}"""
 
 # Endpoint classes for the relation domain/range check: the caller's project
-# only, so another project's row never informs (or leaks into) a decision.
+# and graph only, so another scope's row never informs (or leaks into) a decision.
 NODE_CLASSES_SQL = (
     "SELECT node_id, node_class FROM knowledge_nodes "
-    "WHERE node_id = ANY($1::text[]) AND project_id = $2"
+    "WHERE node_id = ANY($1::text[]) AND project_id = $2 "
+    "AND (graph_id = $3 OR (graph_id = '' AND $4))"
 )
 
 
@@ -180,6 +181,39 @@ def _edge_draft(edge: KnowledgeEdge) -> EdgeDraft:
         relation_class=edge.relation_class,
         content=dict(edge.content) if isinstance(edge.content, Mapping) else {},
     )
+
+
+def _prepare_typed_edge(
+    ctx: TypingContext, edge: KnowledgeEdge, classes: Mapping[str, str | None]
+) -> PreparedEdge:
+    """Prepare an edge, treating an endpoint outside its graph as missing."""
+    missing = tuple(
+        Violation("class_missing", edge.edge_id, node_id)
+        for node_id in (edge.source_id, edge.target_id)
+        if node_id not in classes
+    )
+    draft = _edge_draft(edge)
+    if missing:
+        return PreparedEdge(
+            relation_class=draft.relation_class or draft.relation_type,
+            content=draft.content,
+            violations=missing,
+        )
+    prepared = prepare_edge(
+        ctx,
+        draft,
+        source_class=classes.get(edge.source_id),
+        target_class=classes.get(edge.target_id),
+    )
+    return prepared
+
+
+def _refuse_missing_endpoints(
+    edges: Iterable[PreparedEdge], violations: Iterable[Violation]
+) -> None:
+    """Refuse graph-ownership failures in either mode, after preparation."""
+    if any(v.code == "class_missing" for edge in edges for v in edge.violations):
+        raise OntologyViolationError(tuple(violations))
 
 
 def untyped_fallback(node: KnowledgeNode) -> KnowledgeNode:
@@ -250,16 +284,22 @@ async def context_for(
 
 
 async def endpoint_classes(
-    db: Any, project_id: str, node_ids: Iterable[str], known: Mapping[str, str]
-) -> dict[str, str]:
+    db: Any,
+    project_id: str,
+    graph_id: str,
+    node_ids: Iterable[str],
+    known: Mapping[str, str | None],
+) -> dict[str, str | None]:
     """``node_id -> node_class`` for edge endpoints: ``known`` first (rows of
-    the same batch), then the project's stored rows."""
+    the same batch), then the graph's stored rows."""
     wanted = sorted({n for n in node_ids if n not in known})
     found = dict(known)
     if wanted:
-        for row in await db.fetch(NODE_CLASSES_SQL, wanted, project_id):
-            if row["node_class"]:
-                found[row["node_id"]] = row["node_class"]
+        is_default = graph_id == default_graph_id(project_id)
+        for row in await db.fetch(
+            NODE_CLASSES_SQL, wanted, project_id, graph_id, is_default
+        ):
+            found[row["node_id"]] = row["node_class"]
     return found
 
 
@@ -290,14 +330,10 @@ async def write_typed_edge(
     if ctx is None:
         return None
     classes = await endpoint_classes(
-        db, edge.project_id, (edge.source_id, edge.target_id), {}
+        db, edge.project_id, graph_id, (edge.source_id, edge.target_id), {}
     )
-    prepared = prepare_edge(
-        ctx,
-        _edge_draft(edge),
-        source_class=classes.get(edge.source_id),
-        target_class=classes.get(edge.target_id),
-    )
+    prepared = _prepare_typed_edge(ctx, edge, classes)
+    _refuse_missing_endpoints((prepared,), prepared.violations)
     refuse_if_enforcing(ctx, prepared.violations)
     status = await db.execute(UPSERT_TYPED_EDGE_SQL, *typed_edge_params(edge, prepared))
     await record_gaps(db, graph_id=graph_id, writer=writer, gaps=prepared.gaps)
@@ -347,16 +383,12 @@ async def _prepare_batch(db: Any, ctx: TypingContext, batch: WriteBatch) -> _Pre
         out.nodes.append((row, prepare_row(ctx, _draft(row))))
     known = {row.node_id: p.node_class for row, p in out.nodes}
     ends = [n for e in batch.edges for n in (e.source_id, e.target_id)]
-    classes = await endpoint_classes(db, batch.project_id, ends, known)
+    classes = await endpoint_classes(db, batch.project_id, batch.graph_id, ends, known)
     for edge in batch.edges:
         row = _in_graph(edge, batch.graph_id)
-        prepared = prepare_edge(
-            ctx,
-            _edge_draft(row),
-            source_class=classes.get(row.source_id),
-            target_class=classes.get(row.target_id),
-        )
+        prepared = _prepare_typed_edge(ctx, row, classes)
         out.edges.append((row, prepared))
+    _refuse_missing_endpoints((p for _, p in out.edges), out.violations())
     return out
 
 

@@ -47,12 +47,36 @@ def _fresh_probe_memos() -> Any:
     store_mod._search_text_probes.clear()
 
 
+def _endpoint_in_scope(
+    node_id: str,
+    project: str,
+    graph: str,
+    wanted: list[str],
+    project_id: str,
+    graph_id: str | None,
+    include_legacy: bool,
+) -> bool:
+    if node_id not in wanted or project != project_id:
+        return False
+    if graph_id is None:
+        return True
+    return graph == graph_id or (graph == "" and include_legacy)
+
+
 class _Conn:
     """Records writes; answers the typed-column probe and the registry reads."""
 
-    def __init__(self, typed: bool, seeded: bool) -> None:
+    def __init__(
+        self,
+        typed: bool,
+        seeded: bool,
+        *,
+        nodes: tuple[tuple[str, str, str, str | None], ...] = (),
+    ) -> None:
         self.typed, self.seeded = typed, seeded
+        self.nodes = nodes
         self.executed: list[tuple[str, tuple[Any, ...]]] = []
+        self.fetched: list[tuple[Any, ...]] = []
 
     async def fetchval(self, sql: str, *_a: Any) -> Any:
         if sql == tw.TYPED_COLUMNS_PROBE_SQL:
@@ -64,6 +88,26 @@ class _Conn:
     async def fetchrow(self, sql: str, *_a: Any) -> Any:
         assert sql == reg._GRAPH_SQL, sql[:80]
         return None
+
+    async def fetch(self, sql: str, *params: Any) -> list[dict[str, str | None]]:
+        assert sql == tw.NODE_CLASSES_SQL, sql[:80]
+        self.fetched.append(params)
+        wanted, project_id = params[:2]
+        graph_id = params[2] if len(params) >= 3 else None
+        include_legacy = params[3] if len(params) >= 4 else False
+        return [
+            {"node_id": node_id, "node_class": node_class}
+            for node_id, project, graph, node_class in self.nodes
+            if _endpoint_in_scope(
+                node_id,
+                project,
+                graph,
+                wanted,
+                project_id,
+                graph_id,
+                include_legacy,
+            )
+        ]
 
     async def execute(self, sql: str, *params: Any) -> str:
         self.executed.append((sql, params))
@@ -112,6 +156,14 @@ def _batch(**kw: Any) -> tw.WriteBatch:
         "origin_actor": "agent",
     }
     return tw.WriteBatch(**{**base, **kw})
+
+
+def _store_with_registry(
+    conn: _Conn, *, mode: str = "enforce", graph_id: str = "g"
+) -> KnowledgeStore:
+    store = KnowledgeStore(_Pool(conn))
+    store._snapshots.put(("p", graph_id), reg.bundled_snapshot(mode=mode))
+    return store
 
 
 # ── hermetic ─────────────────────────────────────────────────────────────────
@@ -179,6 +231,121 @@ def test_batch_with_an_unseeded_registry_writes_untyped_rows_and_no_audit():
     assert sqls[0] == store_mod._UPSERT_NODE_SQL
     assert conn.executed[0][1][9] == "g"  # '' graph -> the batch graph
     assert not any("knowledge_write_batches" in s for s in sqls)
+
+
+def _assert_no_insert_or_update(conn: _Conn) -> None:
+    assert not any(
+        sql.lstrip().upper().startswith(("INSERT", "UPDATE")) for sql, _ in conn.executed
+    )
+
+
+def test_typed_edge_rejects_endpoint_from_another_graph():
+    assert "graph_id = $3" in tw.NODE_CLASSES_SQL
+    conn = _Conn(
+        typed=True,
+        seeded=True,
+        nodes=(
+            ("n-source", "p", "g", "r4:Document"),
+            ("n-target", "p", "g-other", "r4:Document"),
+        ),
+    )
+    with pytest.raises(OntologyViolationError) as caught:
+        asyncio.run(
+            _store_with_registry(conn).upsert_edge(
+                _edge(
+                    graph_id="g",
+                    source_id="n-source",
+                    target_id="n-target",
+                    relation_class="r4:relatedTo",
+                )
+            )
+        )
+    assert [v.code for v in caught.value.violations] == ["class_missing"]
+    assert conn.fetched == [(["n-source", "n-target"], "p", "g", False)]
+    _assert_no_insert_or_update(conn)
+
+
+def test_typed_batch_rejects_cross_graph_endpoint():
+    conn = _Conn(
+        typed=True,
+        seeded=True,
+        nodes=(
+            ("n-source", "p", "g", "r4:Document"),
+            ("n-target", "p", "g-other", "r4:Document"),
+            ("n-other", "p", "g-other", "r4:Document"),
+        ),
+    )
+    batch = _batch(
+        nodes=(_node(node_id="n-new", node_class="r4:Document"),),
+        edges=(
+            _edge(
+                source_id="n-source",
+                target_id="n-target",
+                relation_class="r4:relatedTo",
+            ),
+            _edge(
+                edge_id="e-2",
+                source_id="n-source",
+                target_id="n-other",
+                relation_class="r4:relatedTo",
+            ),
+        ),
+    )
+    with pytest.raises(OntologyViolationError) as caught:
+        asyncio.run(_store_with_registry(conn).upsert_typed(batch))
+    assert [v.code for v in caught.value.violations] == ["class_missing", "class_missing"]
+    assert conn.fetched == [(["n-other", "n-source", "n-target"], "p", "g", False)]
+    _assert_no_insert_or_update(conn)
+
+
+def test_typed_edge_rejects_cross_graph_endpoint_in_warn_mode():
+    conn = _Conn(
+        typed=True,
+        seeded=True,
+        nodes=(
+            ("n-source", "p", "g", "r4:Document"),
+            ("n-target", "p", "g-other", "r4:Document"),
+        ),
+    )
+    with pytest.raises(OntologyViolationError) as caught:
+        asyncio.run(
+            _store_with_registry(conn, mode="warn").upsert_edge(
+                _edge(
+                    graph_id="g",
+                    source_id="n-source",
+                    target_id="n-target",
+                    relation_class="r4:relatedTo",
+                )
+            )
+        )
+    assert [v.code for v in caught.value.violations] == ["class_missing"]
+    assert conn.fetched == [(["n-source", "n-target"], "p", "g", False)]
+    _assert_no_insert_or_update(conn)
+
+
+def test_typed_edge_accepts_legacy_endpoints_in_the_default_graph():
+    graph_id = tw.default_graph_id("p")
+    conn = _Conn(
+        typed=True,
+        seeded=True,
+        nodes=(
+            ("n-source", "p", "", "r4:Document"),
+            ("n-target", "p", "", "r4:Document"),
+        ),
+    )
+    asyncio.run(
+        _store_with_registry(conn, graph_id=graph_id).upsert_edge(
+            _edge(
+                graph_id="",
+                source_id="n-source",
+                target_id="n-target",
+                relation_class="r4:relatedTo",
+            )
+        )
+    )
+    assert conn.fetched == [(["n-source", "n-target"], "p", graph_id, True)]
+    assert len(conn.executed) == 1
+    assert conn.executed[0][0].lstrip().startswith("INSERT INTO knowledge_edges")
 
 
 # ── composed (bundled vocabulary + typing rules) ──────────────────────────────────────
