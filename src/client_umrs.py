@@ -5746,6 +5746,19 @@ def _action_project_https(ctx) -> int:
     return 1
 
 
+def _source_pull_import_body(args) -> dict:
+    """Build a source pull body without changing its non-recursive default."""
+    body = {
+        "paths": args.paths,
+        "bucket": args.bucket,
+        "prefix": args.prefix,
+        "batch_id": args.batch_id,
+    }
+    if args.recursive:
+        body["recursive"] = True
+    return body
+
+
 def _source_https_request(transport, args) -> dict:
     """Create, read, disconnect, or import a source through the shared transport."""
     from umrs.client.http_reply import data_reply
@@ -5773,12 +5786,7 @@ def _source_https_request(transport, args) -> dict:
         )
         return data_reply(result, "job_id")
     if args.source_action == "pull":
-        body = {
-            "paths": args.paths,
-            "bucket": args.bucket,
-            "prefix": args.prefix,
-            "batch_id": args.batch_id,
-        }
+        body = _source_pull_import_body(args)
         result = transport.request(
             "POST", f"/umrs/sources/{source_id}/import", json_body=body
         )
@@ -10077,6 +10085,11 @@ def main():
         "--prefix", default="", help="Destination key prefix (default: server source prefix)"
     )
     source_pull_p.add_argument("--batch-id", help="Optional import batch identifier")
+    source_pull_p.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Recursively expand source directories before importing",
+    )
     source_pull_p.add_argument(
         "--json",
         dest="output",
