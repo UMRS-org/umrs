@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
 from umrs.connectors.notion import NotionConnector
+from umrs.connectors.sync_runner import ConnectorSyncRunner
+from umrs.connectors.sync_state import InMemorySyncStateStore
 
 _CUTOFF = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 _NEW_EDIT = "2024-01-03T04:05:06.000Z"
@@ -762,3 +764,91 @@ def test_notion_max_pages_counts_pages_not_result_batches(
         "https://api.notion.com/v1/blocks/page-3/children",
         "https://api.notion.com/v1/blocks/page-4/children",
     ]
+
+
+def test_notion_capped_sync_resumes_pending_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    now = datetime.now(timezone.utc)
+    old_page = _page("old-page", (now - timedelta(days=1)).isoformat())
+    search_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            {
+                "results": [
+                    _page("new-page", (now - timedelta(minutes=1)).isoformat())
+                ],
+                "next_cursor": "pending-search-page",
+                "has_more": True,
+            },
+            {
+                "results": [old_page],
+                "next_cursor": None,
+                "has_more": False,
+            },
+            {
+                "results": [
+                    old_page,
+                    _page("later-page", (now + timedelta(minutes=1)).isoformat()),
+                ],
+                "next_cursor": None,
+                "has_more": False,
+            },
+        ],
+    )
+    _install_fake_block_api(monkeypatch, connector)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    config = _config(max_pages=1)
+    ingested = []
+
+    first = runner.run(connector, config, ingest=ingested.append)
+
+    state = store.get("notion-test")
+    assert state is not None
+    assert (
+        first.status,
+        ingested[0].source_id,
+        state.checkpoint_json["search_next_cursor"],
+    ) == ("ok", "notion:new-page", "pending-search-page")
+
+    second = runner.run(connector, config, ingest=ingested.append)
+
+    state = store.get("notion-test")
+    assert state is not None
+    assert (
+        second.status,
+        (ingested[0].source_id, ingested[1].source_id),
+        search_calls[1][1].get("start_cursor"),
+        "sort" in search_calls[1][1],
+        state.checkpoint_json["search_next_cursor"],
+    ) == (
+        "ok",
+        ("notion:new-page", "notion:old-page"),
+        "pending-search-page",
+        False,
+        None,
+    )
+
+    third = runner.run(connector, config, ingest=ingested.append)
+
+    source_ids = [document.source_id for document in ingested]
+    state = store.get("notion-test")
+    assert state is not None
+    assert (
+        third.status,
+        source_ids,
+        source_ids.count("notion:old-page"),
+        "start_cursor" in search_calls[2][1],
+        search_calls[2][1]["sort"]["timestamp"],
+        state.checkpoint_json["search_next_cursor"],
+    ) == (
+        "ok",
+        ["notion:new-page", "notion:old-page", "notion:later-page"],
+        1,
+        False,
+        "last_edited_time",
+        None,
+    )

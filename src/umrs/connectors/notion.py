@@ -30,6 +30,8 @@ logger = logging.getLogger(__name__)
 _NOTION_API = "https://api.notion.com/v1"
 _NOTION_VERSION = "2022-06-28"
 _DEFAULT_MAX_PAGES = 100
+_SEARCH_CURSOR_KEY = "search_next_cursor"
+_DATABASE_CURSOR_KEY = "database_next_cursor"
 
 
 def _parse_last_edited(value: Any) -> datetime | None:
@@ -80,6 +82,34 @@ def _search_has_more(data: dict[str, Any], checkpoint_reached: bool) -> bool:
 
 def _within_page_limit(max_pages: int | None, fetched_pages: int) -> bool:
     return max_pages is None or fetched_pages < max_pages
+
+
+def _pending_cursor(
+    checkpoint: SyncCheckpoint | None, key: str
+) -> str | None:
+    metadata = getattr(checkpoint, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    cursor = metadata.get(key)
+    return cursor if isinstance(cursor, str) and cursor else None
+
+
+def _set_pending_cursor(
+    checkpoint: SyncCheckpoint | None, key: str, cursor: str | None
+) -> None:
+    if checkpoint is not None:
+        # The runner merges metadata with the prior checkpoint, so null clears it.
+        checkpoint.metadata[key] = cursor
+
+
+def _resume_pagination(
+    checkpoint: SyncCheckpoint | None, key: str, body: dict[str, Any]
+) -> tuple[datetime | None, set[str]]:
+    pending_cursor = _pending_cursor(checkpoint, key)
+    last_sync = checkpoint.last_sync if checkpoint and not pending_cursor else None
+    if pending_cursor:
+        body["start_cursor"] = pending_cursor
+    return last_sync, {pending_cursor} if pending_cursor else set()
 
 
 class NotionConnector(Connector):
@@ -134,14 +164,15 @@ class NotionConnector(Connector):
         max_pages: int | None = None,
     ) -> Iterator[Document]:
         """Search all pages accessible to the integration."""
-        last_sync = checkpoint.last_sync if checkpoint else None
         body: dict[str, Any] = {"filter": {"value": "page", "property": "object"}}
+        last_sync, seen_cursors = _resume_pagination(
+            checkpoint, _SEARCH_CURSOR_KEY, body
+        )
         if last_sync:
             body["sort"] = {
                 "direction": "descending",
                 "timestamp": "last_edited_time",
             }
-        seen_cursors = set()
         fetched_pages = 0
 
         while _within_page_limit(max_pages, fetched_pages):
@@ -160,9 +191,10 @@ class NotionConnector(Connector):
 
             # Descending edit times make every later result stale too. The
             # whole boundary page has still been processed before stopping.
-            if not _search_has_more(data, checkpoint_reached):
-                break
-            next_cursor = _next_cursor(data, seen_cursors)
+            next_cursor = None
+            if _search_has_more(data, checkpoint_reached):
+                next_cursor = _next_cursor(data, seen_cursors)
+            _set_pending_cursor(checkpoint, _SEARCH_CURSOR_KEY, next_cursor)
             if next_cursor is None:
                 break
             body["start_cursor"] = next_cursor
@@ -177,12 +209,13 @@ class NotionConnector(Connector):
     ) -> Iterator[Document]:
         """Query a specific Notion database for pages."""
         body: dict[str, Any] = {}
-        last_sync = checkpoint.last_sync if checkpoint else None
+        last_sync, seen_cursors = _resume_pagination(
+            checkpoint, _DATABASE_CURSOR_KEY, body
+        )
 
         filter_obj = _database_filter(config.settings.get("filter"), last_sync)
         if filter_obj:
             body["filter"] = filter_obj
-        seen_cursors = set()
         fetched_pages = 0
 
         while _within_page_limit(max_pages, fetched_pages):
@@ -198,9 +231,10 @@ class NotionConnector(Connector):
                 if doc:
                     yield doc
 
-            if not data.get("has_more"):
-                break
-            next_cursor = _next_cursor(data, seen_cursors)
+            next_cursor = None
+            if data.get("has_more"):
+                next_cursor = _next_cursor(data, seen_cursors)
+            _set_pending_cursor(checkpoint, _DATABASE_CURSOR_KEY, next_cursor)
             if next_cursor is None:
                 break
             body["start_cursor"] = next_cursor
