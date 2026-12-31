@@ -306,7 +306,8 @@ def _published_address(container: Mapping[str, Any]) -> str:
     if binding.get("HostIp") != PUBLISH_HOST:
         return ""
     port = str(binding.get("HostPort") or "")
-    return f"{PUBLISH_HOST}:{port}" if port.isdecimal() and int(port) else ""
+    valid = port.isascii() and port.isdecimal() and 1 <= int(port) <= 65535
+    return f"{PUBLISH_HOST}:{port}" if valid else ""
 
 
 def _state_of(container: Any, attempt_id: str) -> McpInstanceState:
