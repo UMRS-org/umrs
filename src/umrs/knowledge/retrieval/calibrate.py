@@ -145,14 +145,25 @@ def scope_key(
     stamp: str | None = None,
     space: EmbeddingSpace | None = None,
 ) -> tuple:
-    """(project, graph-set hash, space, vector count, last re-embed[, modality])
-    — the cache key. A resolved registry id distinguishes spaces with one
-    basename; the legacy text key keeps its original shape."""
+    """(project, graph-set hash, encoder identity, count, stamp[, modality])
+    — the cache key. A resolved registry row distinguishes encoder revisions
+    and settings; the legacy text key keeps its original shape."""
     graphs = "*" if spec.graph_ids is None else ",".join(sorted(spec.graph_ids))
     excluded = ",".join(sorted(spec.exclude_graph_ids))
     raw = f"{graphs}|-{excluded}|ambient={int(spec.include_ambient)}|{spec.reads}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-    space_key = space.space_id if space is not None else embedding_space(model)
+    space_key = (
+        (
+            space.space_id,
+            space.model_ref,
+            space.revision,
+            space.dimension,
+            space.query_prefix,
+            space.document_prefix,
+        )
+        if space is not None
+        else embedding_space(model)
+    )
     key = (spec.project_id, digest, space_key, int(vectors), stamp)
     if spec.modality != "text":
         key += (spec.modality,)
