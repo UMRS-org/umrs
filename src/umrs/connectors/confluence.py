@@ -52,7 +52,9 @@ def _start_offset(checkpoint: SyncCheckpoint | None) -> int:
 def _checkpoint_time(checkpoint: SyncCheckpoint | None) -> datetime | None:
     if checkpoint is None:
         return None
-    last_sync = checkpoint.last_sync
+    last_sync = _parse_last_modified(checkpoint.cursor)
+    if last_sync is None:
+        last_sync = checkpoint.last_sync
     if last_sync is not None and last_sync.tzinfo is None:
         last_sync = last_sync.replace(tzinfo=timezone.utc)
     return last_sync
@@ -77,7 +79,7 @@ def _request_url(
         cql_parts.append(f"space={space_key}")
     cql_parts.append(f'lastmodified >= "{last_sync.isoformat()}"')
     params = {
-        "cql": " AND ".join(cql_parts),
+        "cql": " AND ".join(cql_parts) + " ORDER BY lastmodified ASC",
         "start": str(start),
         "limit": str(limit),
         "expand": "body.storage,version,space",

@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, SyncCheckpoint
 from umrs.connectors.confluence import ConfluenceConnector
+from umrs.connectors.sync_runner import ConnectorSyncRunner
+from umrs.connectors.sync_state import InMemorySyncStateStore, SyncStateRecord
 
 _CUTOFF = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 _OLD_MODIFIED = "2024-01-01T00:00:00.000Z"
@@ -69,7 +71,8 @@ def test_confluence_sync_uses_lastmodified_and_checkpoint_cursor(
     documents = list(connector.fetch(_config(), checkpoint))
 
     assert cql_queries == [
-        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00"'
+        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00" '
+        "ORDER BY lastmodified ASC"
     ]
     assert [document.source_id for document in documents] == [
         "confluence:at-cutoff",
@@ -133,7 +136,8 @@ def test_confluence_naive_checkpoint_uses_utc(
     documents = list(connector.fetch(_config(), checkpoint))
 
     assert cql_queries == [
-        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00"'
+        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00" '
+        "ORDER BY lastmodified ASC"
     ]
     assert [document.source_id for document in documents] == [
         "confluence:at-cutoff",
@@ -247,6 +251,75 @@ def test_confluence_honors_max_pages(
 
     assert [document.source_id for document in documents] == ["confluence:first"]
     assert len(requested_urls) == 1
+
+
+def test_incremental_confluence_orders_pages_for_bounded_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = ConfluenceConnector()
+    config = _config()
+    config.settings["max_pages"] = 1
+    backlog = [
+        _page("oldest", "2024-01-02T04:00:00.000Z"),
+        _page("middle", "2024-01-02T05:00:00.000Z"),
+        _page("newest", "2024-01-02T06:00:00.000Z"),
+    ]
+    cql_queries = []
+
+    def api_get(url: str, email: str, api_token: str) -> dict[str, Any]:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        cql = query["cql"][0]
+        cql_queries.append(cql)
+        cutoff = datetime.fromisoformat(cql.split('lastmodified >= "', 1)[1].split('"', 1)[0])
+
+        def modified(page: dict[str, Any]) -> datetime:
+            return datetime.fromisoformat(page["version"]["when"].replace("Z", "+00:00"))
+
+        eligible = [page for page in backlog if modified(page) >= cutoff]
+        eligible.sort(key=modified, reverse="ORDER BY lastmodified ASC" not in cql)
+        results = eligible[:2]
+        return {
+            "results": results,
+            "size": len(results),
+            "_links": (
+                {"next": "/wiki/rest/api/content/search?start=2&limit=25"}
+                if len(eligible) > len(results)
+                else {}
+            ),
+        }
+
+    monkeypatch.setattr(connector, "_api_get", api_get)
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name=config.name,
+            connector_type=config.connector_type.value,
+            last_sync_at=_CUTOFF.isoformat(),
+        )
+    )
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+
+    first = runner.run(connector, config, ingest=ingested.append)
+    first_cursor = store.get(config.name).cursor
+    second = runner.run(connector, config, ingest=ingested.append)
+    second_cursor = store.get(config.name).cursor
+
+    assert first.status == second.status == "ok"
+    assert [document.source_id for document in ingested] == [
+        "confluence:oldest",
+        "confluence:middle",
+        "confluence:newest",
+    ]
+    assert first_cursor == "2024-01-02T05:00:00+00:00"
+    assert second_cursor == "2024-01-02T06:00:00+00:00"
+    assert second.docs_skipped_dup == 1
+    assert cql_queries == [
+        'type=page AND space=ENG AND lastmodified >= "2024-01-02T03:04:05+00:00" '
+        "ORDER BY lastmodified ASC",
+        'type=page AND space=ENG AND lastmodified >= "2024-01-02T05:00:00+00:00" '
+        "ORDER BY lastmodified ASC",
+    ]
 
 
 def test_confluence_default_pagination_is_bounded(monkeypatch):
