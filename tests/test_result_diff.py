@@ -47,6 +47,13 @@ class TestNumericDiff:
         entry = diff.compare_vectors("v", [1.0], [1.0, 2.0])
         assert entry.similarity == 0.0
 
+    def test_compare_empty_vectors(self):
+        diff = NumericDiff()
+        entry = diff.compare_vectors("v", [], [])
+        assert isinstance(entry, DiffEntry)
+        assert entry.delta == 0.0
+        assert entry.similarity == 1.0
+
     def test_compare_dicts(self):
         diff = NumericDiff()
         entries = diff.compare_dicts("", {"a": 1.0, "b": 2.0}, {"a": 1.0, "b": 3.0})
