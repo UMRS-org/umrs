@@ -69,7 +69,6 @@ def test_fragment_ignores_ambient_decimal_context() -> None:
     [
         {"time_start_s": 1.25},
         {"time_end_s": 4.5},
-        {"bbox": [10.0, 20.0, 30.0]},
         {"bbox": None},
     ],
 )
@@ -85,6 +84,7 @@ def test_incomplete_anchor_does_not_fabricate_fragment(anchor: dict[str, object]
     [
         ({"time_start_s": 5.0, "time_end_s": 1.0}, "time_start_s"),
         ({"time_start_s": float("nan"), "time_end_s": 1.0}, "time_start_s"),
+        ({"bbox": [10.0, 20.0, 30.0]}, "bbox"),
         ({"bbox": [2.0, 3.0, 1.0, 4.0]}, "bbox"),
         ({"bbox": [0.0, 0.0, float("inf"), 1.0]}, "bbox"),
     ],

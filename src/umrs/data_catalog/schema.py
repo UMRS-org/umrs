@@ -175,7 +175,7 @@ class CatalogRegion:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CatalogRegion:
-        _validate_polygon_shape(data)
+        _validate_anchor_shapes(data)
         _validate_finite_anchors(data)
         _validate_anchor_order(data)
         return cls(
@@ -200,7 +200,11 @@ class CatalogRegion:
         )
 
 
-def _validate_polygon_shape(data: dict[str, Any]) -> None:
+def _validate_anchor_shapes(data: dict[str, Any]) -> None:
+    bbox = data.get("bbox")
+    if bbox is not None and len(bbox) != 4:
+        raise ValueError("bbox must contain exactly four coordinates")
+
     polygon = data.get("polygon")
     if polygon is None:
         return
