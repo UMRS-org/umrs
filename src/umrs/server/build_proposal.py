@@ -125,6 +125,7 @@ class BuildTarget:
     record: dict[str, Any]
     build: dict[str, Any]
     resources: dict[str, Any]
+    surveyable: bool = True  # whether a check-up here can survey compute nodes
 
 
 def _gate() -> Any:
@@ -223,40 +224,61 @@ def _measured_facts(record: Any, partition: str) -> dict[str, Any] | None:
     return facts if isinstance(facts, dict) else None
 
 
-def isolation_refusal(
-    profile_build: dict[str, Any], record: Any, partition: str
-) -> str | None:
-    """``isolation_not_measured`` unless the site's check-up measured a
-    working build isolation on *partition*; None when it did.
+def site_surveys_compute(site: Any) -> bool:
+    """Whether a check-up at *site* can survey compute nodes at all: the
+    survey job runs under the service account only (ADR-141 D-2), so a site
+    that runs only under people's own accounts cannot measure isolation."""
+    from umrs.server.site_checkup import _remote_lane, _service_account_runs
 
-    The rule of ADR-141's amendment, as written, and the only place it
-    lives. A build is refused unless the record's compute entry for the
-    partition
+    return site is not None and _remote_lane(site) and _service_account_runs(site)
 
-    1. is measured,
-    2. does not name ``isolation`` in its facts' ``errors``, and
-    3. holds ``true`` for at least one tool the profile's ``build.isolation``
-       lists (``facts["isolation"] = {"bwrap": bool, "unshare": bool}``).
 
-    A tool measured ``true`` that the profile does not declare does not
-    count, and a facts object without the ``isolation`` part (a
-    ``slurm-node/1`` answer) says nothing, so it refuses.
-
-    The maintainer may later relax this for sites that run only under
-    people's own accounts, where the compute survey cannot run. That
-    relaxation belongs in this function and nowhere else: every route asks
-    it, and nothing else reads ``facts["isolation"]`` to admit a build.
-    """
+def _measured_isolation(record: Any, partition: str) -> dict[str, Any] | None:
+    """The partition's ``isolation`` part when the record measured it whole
+    (entry measured, part not named in errors, two booleans); else None."""
     facts = _measured_facts(record, partition)
     if facts is None or "isolation" in (facts.get("errors") or []):
-        return "isolation_not_measured"
-    measured = facts.get("isolation")
-    if not isinstance(measured, dict):
-        return "isolation_not_measured"
-    declared = profile_build.get("isolation") or []
-    if any(measured.get(tool) is True for tool in declared):
         return None
-    return "isolation_not_measured"
+    part = facts.get("isolation")
+    if not isinstance(part, dict):
+        return None
+    whole = all(isinstance(part.get(tool), bool) for tool in ("bwrap", "unshare"))
+    return part if whole else None
+
+
+def isolation_refusal(
+    profile_build: dict[str, Any],
+    record: Any,
+    partition: str,
+    *,
+    surveyable: bool = True,
+) -> str | None:
+    """``isolation_not_measured`` when a build on *partition* may not be
+    planned for want of a working build isolation; None when it may.
+
+    The rule of ADR-141's amendment and its addition of 2026-12-31, and the
+    only place it lives (nothing else reads ``facts["isolation"]`` to admit
+    a build):
+
+    1. Where the record measured the partition's isolation, the measurement
+       decides: the build is admitted only if a tool the profile's
+       ``build.isolation`` lists measured ``true``. A measured no refuses
+       everywhere.
+    2. Where it did not, a site that can survey its compute nodes
+       (*surveyable*) refuses: the operator runs a check-up first.
+    3. Where it did not and the site cannot survey (own accounts only), the
+       profile's declaration admits the plan. The job's own check when it
+       starts is then the control: it stops before any user command if no
+       namespace can be made.
+    """
+    declared = profile_build.get("isolation") or []
+    measured = _measured_isolation(record, partition)
+    if measured is not None:
+        admitted = any(measured.get(tool) is True for tool in declared)
+        return None if admitted else "isolation_not_measured"
+    if surveyable or not declared:
+        return "isolation_not_measured"
+    return None
 
 
 def _login(record: Any) -> dict[str, Any]:
@@ -298,7 +320,12 @@ def build_refusal(target: BuildTarget) -> str | None:
         return "bad_build"
     return (
         resource_refusal(target.resources, part)
-        or isolation_refusal(offer, target.record, target.resources["partition"])
+        or isolation_refusal(
+            offer,
+            target.record,
+            target.resources["partition"],
+            surveyable=target.surveyable,
+        )
         or module_refusal(modules, target.record)
         or compiler_refusal(compilers, target.record)
     )
@@ -614,6 +641,7 @@ __all__ = [
     "resource_refusal",
     "sign_build_plan",
     "site_record",
+    "site_surveys_compute",
     "stale_fields",
     "summary",
     "verify_build_plan",

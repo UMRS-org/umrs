@@ -43,6 +43,8 @@ def site(request, monkeypatch):
         return f"job-{len(enqueued)}"
 
     monkeypatch.setattr(workflow_builds, "_enqueue", enqueue)
+    # The site of these tests can survey its compute nodes unless a test says not.
+    monkeypatch.setattr(workflow_builds.bp, "site_surveys_compute", lambda _site: True)
     return client, store, records, enqueued, gate_dir
 
 
@@ -120,6 +122,17 @@ def test_no_plan_without_a_measured_declared_isolation(site, compute, reason):
     client, _store, records, _enqueued, _gate = site
     records["site-x"] = record(compute=compute)
     _refused(_post(client, "plan", REQUEST), reason)
+
+
+def test_an_own_account_only_site_plans_on_the_declaration_but_not_a_measured_no(site, monkeypatch):
+    """ADR-141, addition of 2026-12-31: no compute survey can run there."""
+    client, _store, records, _enqueued, _gate = site
+    monkeypatch.setattr(workflow_builds.bp, "site_surveys_compute", lambda _site: False)
+    records["site-x"] = record(compute={})
+    assert _post(client, "plan", REQUEST).status_code == 200
+    no = entry(isolation={"bwrap": False, "unshare": False})
+    records["site-x"] = record(compute={PARTITION: no})
+    _refused(_post(client, "plan", REQUEST), "isolation_not_measured")
 
 
 def test_no_plan_for_a_module_or_compiler_the_record_does_not_list(site):

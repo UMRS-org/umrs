@@ -314,6 +314,7 @@ def _target(resolved: Any, identity: Any, build: Any, resources: Any) -> bp.Buil
         record=bp.site_record(),
         build=bp.complete_build(build if isinstance(build, dict) else {}),
         resources=bp.complete_resources(resources, part, site),
+        surveyable=bp.site_surveys_compute(site),
     )
 
 

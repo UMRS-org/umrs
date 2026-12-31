@@ -68,6 +68,39 @@ def test_isolation_is_refused_unless_measured_true_for_a_declared_tool(held):
     assert bp.isolation_refusal(offer(), held, PARTITION) == "isolation_not_measured"
 
 
+@pytest.mark.parametrize(
+    "held",
+    [
+        record(compute={}),
+        _with(entry(state="not_measured")),
+        _with(entry(errors=["isolation"])),
+        _with({**entry(), "facts": {"errors": []}}),
+        _with(entry(isolation={"bwrap": "yes", "unshare": 1})),
+    ],
+    ids=["no-entry", "not-measured", "part-in-errors", "older-collector", "not-booleans"],
+)
+def test_a_site_that_cannot_survey_plans_on_the_profiles_declaration(held):
+    """ADR-141, addition of 2026-12-31: own-account-only sites."""
+    assert bp.isolation_refusal(offer(), held, PARTITION, surveyable=False) is None
+
+
+@pytest.mark.parametrize(
+    "part",
+    [{"bwrap": False, "unshare": False}, {"bwrap": False, "unshare": True}],
+    ids=["both-no", "yes-for-an-undeclared-tool"],
+)
+def test_a_measured_no_refuses_also_where_the_site_cannot_survey(part):
+    held = _with(entry(isolation=part))
+    refusal = bp.isolation_refusal(offer(), held, PARTITION, surveyable=False)
+    assert refusal == "isolation_not_measured"
+
+
+def test_a_profile_that_declares_no_tool_is_never_admitted_unmeasured():
+    bare = offer(isolation=[])
+    refusal = bp.isolation_refusal(bare, record(compute={}), PARTITION, surveyable=False)
+    assert refusal == "isolation_not_measured"
+
+
 def test_the_second_declared_tool_counts_when_it_measured_true():
     both = offer(isolation=["bwrap", "unshare"])
     held = _with(entry(isolation={"bwrap": False, "unshare": True}))
