@@ -27,6 +27,7 @@ def registry_row(
     dimension: int,
     *,
     legacy_names: tuple[str, ...] = (),
+    modalities: tuple[str, ...] = ("text",),
     status: str = "active",
 ) -> tuple[Any, ...]:
     """One registry row in ``embedding_spaces.COLUMNS`` order."""
@@ -36,7 +37,7 @@ def registry_row(
         "",
         "",
         dimension,
-        ["text"],
+        list(modalities),
         "cosine",
         "",
         "",
