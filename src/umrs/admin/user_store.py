@@ -485,14 +485,23 @@ class UserStore:
             return []
         return [e for e in sorted(self._dir.iterdir()) if _is_user_file(e)]
 
-    def json_records(self) -> builtins.list[UserRecord]:
+    def json_records(
+        self, *, unreadable: builtins.list[str] | None = None
+    ) -> builtins.list[UserRecord]:
         """Every readable user file, whichever store is the authority (the
-        ``json`` authority's ``list``; the drift check and the export)."""
+        ``json`` authority's ``list``; the drift check and the export).
+
+        When supplied, ``unreadable`` receives only the stems of files that
+        could not be read. The default remains the recovery-friendly list of
+        readable records.
+        """
         records: list[UserRecord] = []
         for entry in self.json_files():
             try:
                 records.append(UserRecord.from_json(self._read(entry)))
             except (json.JSONDecodeError, OSError) as exc:
+                if unreadable is not None:
+                    unreadable.append(entry.stem)
                 logger.warning("Skipping unreadable user file %s: %s", entry, exc)
         return records
 

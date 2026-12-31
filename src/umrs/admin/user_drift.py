@@ -62,23 +62,31 @@ class Drift:
 
     ``closed_in_pg`` is no drift: a disabled row without a file is what
     ``user delete --purge`` leaves under the ``json`` authority, and a
-    disabled account is refused under either authority."""
+    disabled account is refused under either authority. ``unreadable`` holds
+    only username/file stems; its reason category is always ``unreadable``."""
 
     venue: str
     missing_in_pg: tuple[str, ...] = ()
     missing_in_json: tuple[str, ...] = ()
     differing: tuple[tuple[str, tuple[str, ...]], ...] = ()
     closed_in_pg: tuple[str, ...] = ()
+    unreadable: tuple[str, ...] = ()
 
     @property
     def drifted(self) -> bool:
-        return bool(self.missing_in_pg or self.missing_in_json or self.differing)
+        return bool(
+            self.missing_in_pg
+            or self.missing_in_json
+            or self.differing
+            or self.unreadable
+        )
 
     def lines(self) -> list[str]:
-        """One line per user: its id and the names of the fields."""
+        """One line per user: its id, field names, or unreadable category."""
         out = [f"{name}: missing in PostgreSQL" for name in self.missing_in_pg]
         out += [f"{name}: missing in JSON" for name in self.missing_in_json]
         out += [f"{name}: differs in {', '.join(f)}" for name, f in self.differing]
+        out += [f"{name}: unreadable user file" for name in self.unreadable]
         return out
 
 
@@ -89,7 +97,11 @@ def differing_fields(on_file: UserRecord, row: UserRecord) -> tuple[str, ...]:
 
 
 def compare(
-    json_records: list[UserRecord], pg_records: list[UserRecord], venue: str
+    json_records: list[UserRecord],
+    pg_records: list[UserRecord],
+    venue: str,
+    *,
+    unreadable: tuple[str, ...] = (),
 ) -> Drift:
     files = {r.username: r for r in json_records}
     rows = {r.username: r for r in pg_records}
@@ -102,9 +114,14 @@ def compare(
     return Drift(
         venue=venue,
         missing_in_pg=tuple(sorted(set(files) - set(rows))),
-        missing_in_json=tuple(n for n in only_rows if not rows[n].disabled),
+        missing_in_json=tuple(
+            sorted(
+                {n for n in only_rows if not rows[n].disabled} - set(unreadable)
+            )
+        ),
         differing=tuple(differing),
         closed_in_pg=tuple(n for n in only_rows if rows[n].disabled),
+        unreadable=unreadable,
     )
 
 
@@ -113,7 +130,9 @@ def read_drift(store: UserStore, *, pool: Any = None) -> Drift:
     ``UserStoreUnavailable`` when the rows cannot be read."""
     venue = store.authority_venue()
     rows = pg_list_records(authority_pool() if pool is None else pool, venue)
-    return compare(store.json_records(), rows, venue)
+    unreadable: list[str] = []
+    records = store.json_records(unreadable=unreadable)
+    return compare(records, rows, venue, unreadable=tuple(unreadable))
 
 
 # ── PostgreSQL → JSON export ─────────────────────────────────────────────────
