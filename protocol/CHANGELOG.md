@@ -27,9 +27,10 @@ removals happen only at a major version (see `errors.py`).
     existing verb: `submit <wd> build` with stdin
     `{"build": {"payload", "signature"}}` and exactly that key; the answer is
     `{"job_id", "wd", "step": "build", "log_head", "build_id"}`. `VERBS` and
-    `hello` are unchanged in shape. Step name `build` takes only a build
-    message: an intent or grant envelope submitted as step `build`, or a build
-    envelope submitted as another step, refuses `wrong_step`.
+    `hello` are unchanged in shape. A build envelope submitted as another
+    step refuses `wrong_step`. The name is not reserved: an intent may still
+    have a step called `build`, and the two never meet (the `type` constant,
+    the signature namespace and the ids differ).
   - The build's fields are closed and typed (`BUILD_SYSTEMS`,
     `BUILD_COMPILERS`, module names with a version, a fixed set of flag
     forms, defines without reserved names, targets); none reaches an `#SBATCH`
@@ -41,11 +42,23 @@ removals happen only at a major version (see `errors.py`).
     network. Each launch tests the namespace before its command; when no
     namespace can be made the job ends with exit 78 and the fixed line
     "no isolated build namespace could be made…; nothing of the build ran".
+    The job closes every descriptor above 2 before each launch and the
+    namespace's self-test refuses one that is still open; the fallback binds
+    no terminal device and starts each stage in its own session.
+  - `src.sha256` lists each file as `<sha256>  ./<path>`, and no segment of a
+    manifest path or of `source_dir` may start with `-`. The reserved define
+    names now include the remaining ways to choose a program (`PATH`, `LD_*`,
+    `*_CC`, `CMAKE_LINKER`, `CMAKE_*_COMPILE_OBJECT`, `CMAKE_MODULE_PATH`, …),
+    and no flag may start with `-fplugin`.
     A stage that fails is a result (`reply/output.json`, `outcome: failed`),
     not a failed job.
   - Site profile: one optional key `build`
     (`enabled`, `isolation`, `module_init`, `ro_trees`, `partitions`). A
     profile without it validates as before and offers no build.
+    `module_init` names the resolved regular file (a link refuses
+    `profile_unsafe`: declare its target) and must lie under `/usr`, `/etc`
+    or a declared `ro_trees` entry, the only places the namespace shows. `/`
+    is never a tree.
   - One new gate refusal, appended to `REFUSALS`: `build_not_offered`.
   - The intent body (and a grant's run spec) has a new **required** key
     `plan_digest`: 64 lower-case hex digits, or `""` for a run started without

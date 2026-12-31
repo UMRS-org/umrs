@@ -39,6 +39,7 @@ SRC = {
     "CMakeLists.txt": b"project(demo C)\n",
     "src/main.c": b"int main(void){return 0;}\n",
 }
+STEP_SOURCE = b"class Step:\n    pass\n"
 IMAGE = {"ref": "localhost/umrs-step:abc", "image_id": "1" * 64, "archive_sha256": "2" * 64}
 
 FAKE_SLURM = """#!__PYTHON__
@@ -56,7 +57,8 @@ if tool == "sbatch":
     print("4242;fakecluster")
 """
 
-#: ``bwrap`` and ``unshare``: record the call, then stand in for the namespace.
+#: ``bwrap`` and ``unshare``: record the call (and which descriptors above 2
+#: it was started with), then stand in for the namespace.
 #: ``state/<tool>.mode`` holds ``fail`` to refuse. A stage runs the fake of the
 #: program its ``exec`` line names, so a test sees which programs ran.
 FAKE_NAMESPACE = """#!__PYTHON__
@@ -65,8 +67,18 @@ here = os.path.dirname(os.path.abspath(__file__))
 state = os.path.join(here, "state")
 tool = os.path.basename(__file__)
 argv = sys.argv[1:]
+def open_fds():
+    found = []
+    for number in range(3, 256):
+        try:
+            os.fstat(number)
+        except OSError:
+            continue
+        found.append(number)
+    return found
+call = {"argv": argv, "env": dict(os.environ), "fds": open_fds()}
 with open(os.path.join(state, tool + ".calls"), "a") as fh:
-    fh.write(json.dumps({"argv": argv, "env": dict(os.environ)}) + "\\n")
+    fh.write(json.dumps(call) + "\\n")
 mode_file = os.path.join(state, tool + ".mode")
 if os.path.exists(mode_file) and open(mode_file).read().strip() == "fail":
     sys.stderr.write(tool + ": no namespace\\n")
@@ -265,7 +277,7 @@ def intent_step(name: str = "a") -> dict[str, Any]:
 
 def intent_body(step: str = "a", **over: Any) -> dict[str, Any]:
     now = int(time.time())
-    files = [g.src_file_entry("pkg/step.py", b"class Step:\n    pass\n")]
+    files = [g.src_file_entry("pkg/step.py", STEP_SOURCE)]
     body = {
         "v": 1, "type": "intent", "site": SITE, "principal": PRINCIPAL, "login": LOGIN,
         "account": "acct1", "project": "proj-1", "workflow": "demo", "version": "1.0.0",
@@ -411,7 +423,8 @@ def make_world(tmp_path: Path) -> World:
     (root / "gate.json").write_text(json.dumps(config))
     line = g.allowed_signers_line(PRINCIPAL, DOMAIN, "ssh-ed25519", signer)
     (root / "allowed_signers").write_text(line + "\n")
-    profile = site_profile(str(bindir), build=build_offer(str(module_init)))
+    offer = build_offer(str(module_init), ro_trees=[str(bindir)])
+    profile = site_profile(str(bindir), build=offer)
     world = World(tmp_path, home, tmp_path / "signer", profile)
     world.write_profile()
     return world

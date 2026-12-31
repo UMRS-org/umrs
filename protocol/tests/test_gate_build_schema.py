@@ -112,6 +112,9 @@ BAD = [
     ("build.flags.c", ["-Wa,x"]),
     ("build.flags.c", ["-o", "x"]),
     ("build.flags.c", ["-fplugin=../x"]),
+    ("build.flags.c", ["-fplugin=x.so"]),
+    ("build.flags.cxx", ["-fplugin-arg-x-y=1"]),
+    ("build.source_dir", "-src"),
     ("build.flags.c", ["-DX=a/b"]),
     ("build.flags.c", ["-DX=$(id)"]),
     ("build.flags.c", ["@file"]),
@@ -147,6 +150,16 @@ def test_validate_build_refuses_a_missing_key_and_a_long_window() -> None:
     assert [_refused(missing), _refused(late), _refused(None)] == [True, True, True]
 
 
+MAKE_RESERVED_MORE = [
+    "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "MPICH_CC", "OMPI_CXX", "I_MPI_FC",
+    "CPP", "AR", "AS", "prefix", "VPATH",
+]  # fmt: skip
+CMAKE_RESERVED_MORE = [
+    "CMAKE_USER_MAKE_RULES_OVERRIDE", "CMAKE_USER_MAKE_RULES_OVERRIDE_C", "CMAKE_LINKER",
+    "CMAKE_AR", "CMAKE_C_LINK_EXECUTABLE", "CMAKE_CXX_COMPILE_OBJECT", "CMAKE_RULE_LAUNCH_COMPILE",
+    "CMAKE_C_CLANG_TIDY", "CMAKE_CXX_CPPCHECK", "CMAKE_C_INCLUDE_WHAT_YOU_USE",
+    "CMAKE_CROSSCOMPILING_EMULATOR", "CMAKE_MODULE_PATH", "CMAKE_STAGING_PREFIX",
+]  # fmt: skip
 RESERVED = [
     ("cmake", "CMAKE_INSTALL_PREFIX"),
     ("cmake", "CMAKE_TOOLCHAIN_FILE"),
@@ -172,6 +185,8 @@ RESERVED = [
     ("make", "LD"),
     ("make", "CFLAGS"),
     ("make", "MY_LDFLAGS"),
+    *[("make", name) for name in MAKE_RESERVED_MORE],
+    *[("cmake", name) for name in CMAKE_RESERVED_MORE],
 ]
 
 
@@ -185,6 +200,7 @@ def test_reserved_define_names_refuse(system: str, name: str) -> None:
 
 
 BAD_PATHS = ["a b.c", "a\\b.c", "a'b.c", 'a".c', "a$b.c", "a;b", "a\nb", "é.c", "a/../b"]
+BAD_PATHS += ["-", "-x/a", "a/-b", "a/--help"]
 
 
 @pytest.mark.parametrize("path", BAD_PATHS, ids=[str(i) for i in range(len(BAD_PATHS))])
@@ -249,3 +265,12 @@ def test_a_bad_build_block_fails_the_profile(over: dict[str, Any]) -> None:
         g.validate_site_profile(profile)
     assert caught.value.error == "failed"
     assert "profile.build" in caught.value.detail
+
+
+def test_the_checksum_list_names_no_standard_input() -> None:
+    """Every line is ``<sha256>  ./<path>``: a path can be neither an option
+    nor ``-``, which ``sha256sum --check`` reads as its standard input."""
+    body = kit.build_body({"a-b/x-.c": b"1", "z": b"2"})
+    lines = g.build_src_list(body).decode().splitlines()
+    assert lines == [f"{kit.sha(b'1')}  ./a-b/x-.c", f"{kit.sha(b'2')}  ./z"]
+    assert g.validate_build(kit.build_body({"a-b/c-": b"1", "+x": b"2"}))

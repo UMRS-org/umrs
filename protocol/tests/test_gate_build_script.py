@@ -136,6 +136,50 @@ def test_the_stage_text_tests_itself_before_any_command() -> None:
     assert f"exit {g.BUILD_NS_REFUSED}" in selftest
 
 
+def _selftest_fds(planted: bool) -> subprocess.CompletedProcess[str]:
+    """The self-test's descriptor lines alone, under bash (``/dev/fd`` is the
+    same listing and also exists where the tests run without ``/proc``)."""
+    lines = ['_no() { echo "$1"; exit 90; }', *g._selftest_fd_lines("/dev/fd"), "echo clean"]
+    with open(os.devnull) as handle:
+        keep = (handle.fileno(),) if planted else ()
+        argv = ["/bin/bash", "-p", "-c", "\n".join(lines)]
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60, pass_fds=keep)
+
+
+def test_the_self_test_refuses_an_inherited_descriptor() -> None:
+    text = _stage_text(kit.build_body())
+    first_command = min(text.index("source "), text.index("exec "))
+    clean, planted = _selftest_fds(False), _selftest_fds(True)
+    assert "\n".join(g._selftest_fd_lines()) in text[:first_command]
+    assert "for _p in /proc/self/fd/*; do" in text[:first_command]
+    assert (clean.returncode, clean.stdout) == (0, "clean\n")
+    assert (planted.returncode, planted.stdout) == (g.BUILD_NS_REFUSED, "descriptors\n")
+
+
+@pytest.mark.parametrize("tool", ["bwrap", "unshare"])
+def test_no_launch_inherits_a_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    rig = _rig(tmp_path, monkeypatch)
+    if tool == "unshare":
+        rig.mode("bwrap", "fail")
+    secret = tmp_path / "planted"
+    secret.write_text("zz\n")
+    with open(secret) as handle:
+        done = rig.run(pass_fds=(handle.fileno(),))
+    calls = rig.calls(tool)
+    assert done.returncode == 0 and rig.report()["isolation"] == tool
+    assert [call["argv"][-1] for call in calls][:2] == ["probe", "facts"] and len(calls) >= 5
+    assert [call["fds"] for call in calls] == [[]] * len(calls)
+
+
+def test_the_fallback_has_no_terminal_and_its_own_session() -> None:
+    setup = g.BUILD_NS_SETUP
+    assert "for d in null zero full random urandom; do" in setup and "tty" not in setup
+    assert setup.rstrip().splitlines()[-2].endswith('-- setsid --wait "$@"')
+    assert "command -v setsid" in setup
+
+
 def test_modules_load_only_inside_the_namespace() -> None:
     script, text = _render(), _stage_text(kit.build_body())
     outer = script.replace(g._q(text), "")
@@ -177,7 +221,7 @@ class Rig:
         path = self.tools / "state" / f"{tool}.calls"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def run(self) -> subprocess.CompletedProcess[str]:
+    def run(self, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str]:
         env = {
             "UMRS_GATE_CLEAN": "1",
             "PATH": f"{self.tools}:/usr/bin:/bin",
@@ -187,7 +231,9 @@ class Rig:
             "SSH_AUTH_SOCK": "/tmp/zzagent",
         }
         argv = ["/bin/bash", "-p", str(self.script)]
-        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+        return subprocess.run(
+            argv, env=env, capture_output=True, text=True, timeout=120, pass_fds=pass_fds
+        )
 
     def report(self) -> dict[str, Any]:
         return json.loads((self.wd / "reply" / "output.json").read_text())

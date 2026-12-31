@@ -58,7 +58,8 @@ def test_the_gate_writes_the_checksum_list_and_the_script(world: kit.World) -> N
     script = (base / "job.sbatch").read_text()
     assert listing == g.build_src_list(body)
     assert (
-        listing.decode().splitlines()[0] == f"{kit.sha(kit.SRC['CMakeLists.txt'])}  CMakeLists.txt"
+        listing.decode().splitlines()[0]
+        == f"{kit.sha(kit.SRC['CMakeLists.txt'])}  ./CMakeLists.txt"
     )
     assert hashlib.sha256(listing).hexdigest() in script
     assert script.startswith("#!/bin/bash -p\n#SBATCH --job-name=umrs-gated-")
@@ -114,16 +115,43 @@ def test_a_build_and_any_other_key_is_a_bad_envelope(world: kit.World) -> None:
     assert world.submit_build(body, wd).code == 0
 
 
-def test_step_build_takes_only_a_build_message(world: kit.World) -> None:
+def test_a_build_message_is_only_ever_step_build(world: kit.World) -> None:
     body, wd = _staged(world)
     inner = world.envelope(body)
-    intent = kit.intent_body(step="build", site_profile_sha256=world.profile_sha)
+    intent = kit.intent_body(site_profile_sha256=world.profile_sha)
     iid = g.intent_id(g.canonical_bytes(intent, True))
     other = world.run(f"mkwd {iid} a").out["wd"]
-    grant = {"grant": inner, "run_spec": "", "workflow_steps": ""}
-    assert _refused(world.submit(wd, world.envelope(intent, "intent"))) == "wrong_step"
-    assert _refused(world.submit(wd, grant)) == "wrong_step"
     assert _refused(world.submit(other, {"build": inner}, step="a")) == "wrong_step"
+    assert world.submit_build(body, wd).code == 0
+
+
+def _intent_refusal(world: kit.World, step: str) -> str:
+    """How far an ordinary intent for ``step`` gets with its source staged
+    and no image archive at the site."""
+    intent = kit.intent_body(step=step, site_profile_sha256=world.profile_sha)
+    wd = world.run(f"mkwd {g.intent_id(g.canonical_bytes(intent, True))} {step}").out["wd"]
+    staged = world.run(f"stage-in {wd}", kit.tar_of({"src/pkg/step.py": kit.STEP_SOURCE}))
+    assert staged.code == 0, staged
+    return _refused(world.submit(wd, world.envelope(intent, "intent"), step=step))
+
+
+def test_an_intent_step_may_be_named_build(world: kit.World) -> None:
+    """The name ``build`` is no reserved word: an intent step of that name is
+    checked exactly as any other, up to the image this site does not hold."""
+    assert (_intent_refusal(world, "build"), _intent_refusal(world, "a")) == (
+        "image_absent",
+        "image_absent",
+    )
+
+
+def test_a_build_payload_is_never_accepted_as_an_intent(world: kit.World) -> None:
+    body, wd = _staged(world)
+    as_build, as_intent = world.envelope(body), world.envelope(body, "intent")
+    grant = {"grant": as_build, "run_spec": "", "workflow_steps": ""}
+    assert _refused(world.submit(wd, as_build)) == "bad_signature"
+    assert _refused(world.submit(wd, as_intent)) == "bad_schema"
+    assert world.submit(wd, grant).code == g.EXIT_REFUSED
+    assert not (world.tmp / "slurm" / "sbatch.calls").exists()
     assert world.submit_build(body, wd).code == 0
 
 
@@ -210,7 +238,7 @@ def test_a_declared_tree_that_could_undo_the_namespace_is_unsafe(
     world: kit.World, case: str
 ) -> None:
     assert world.run("mkwd " + "0" * 64 + " probe").code == 0  # makes work/
-    world.set_offer(ro_trees=_unsafe_trees(world)[case])
+    world.set_offer(ro_trees=sorted([*_unsafe_trees(world)[case], str(world.tmp / "bin")]))
     body, wd = _staged(world)
     assert _refused(world.submit_build(body, wd)) == "profile_unsafe"
 
@@ -222,6 +250,29 @@ def test_a_module_setup_file_others_can_write_is_unsafe(world: kit.World) -> Non
     world.set_offer(module_init=str(world.tmp / "bin"))
     body, wd = _staged(world)
     assert _refused(world.submit_build(body, wd)) == "profile_unsafe"
+
+
+def test_the_module_setup_file_lies_in_a_tree_the_namespace_has(world: kit.World) -> None:
+    """Sound in itself is not enough: the namespace sources the declared path,
+    so it must be under /usr, /etc or a declared tree."""
+    world.set_offer(ro_trees=[])
+    body, wd = _staged(world)
+    refused = world.submit_build(body, wd)
+    assert _refused(refused) == "profile_unsafe"
+    assert refused.err["detail"] == "build: module_init is in no tree the namespace has"
+    world.set_offer(ro_trees=[str(world.tmp / "bin")])
+    body, wd = _staged(world)
+    assert world.submit_build(body, wd).code == 0
+
+
+def test_the_root_is_never_a_tree() -> None:
+    assert g._paths_overlap("/", "/home/alice") and g._paths_overlap("/home/alice", "/")
+    assert g._paths_overlap("/a", "/a/b") and not g._paths_overlap("/a", "/ab")
+    assert g._path_under("/usr/share/x", "/usr") and not g._path_under("/usr", "/usr/share")
+    assert g._build_path_problem("/", True, {0}, []) == "/ is not a tree a build may be given"
+    for over in ({"ro_trees": ["/"]}, {"module_init": "/"}):
+        with pytest.raises(g.ContractError, match="neither a tree"):
+            g.validate_site_profile(kit.site_profile(build=kit.build_offer(**over)))
 
 
 def test_the_staged_source_must_be_the_signed_manifest(world: kit.World) -> None:

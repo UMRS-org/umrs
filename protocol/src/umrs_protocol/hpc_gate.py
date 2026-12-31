@@ -2074,8 +2074,9 @@ def validate_intent(body: Any) -> dict[str, Any]:
 # workflow version's source tree. Its own signed message type; never a step.
 # ---------------------------------------------------------------------------
 
-#: The step name of a build's workdir, nonce and job; no intent step may be
-#: submitted under it.
+#: The step name of a build's workdir, nonce and job. An intent may name a
+#: step ``build`` too: the message types are kept apart by their ``type``,
+#: their signature namespace and their ids, never by this name.
 BUILD_STEP_NAME = "build"
 BUILD_SYSTEMS = ("cmake", "make")
 #: Compiler driver and MPI wrapper names a build may name (a closed set: the
@@ -2100,12 +2101,15 @@ _BUILD_NAME = r"[A-Za-z_][A-Za-z0-9_]{0,63}"
 _BUILD_SEG = r"[A-Za-z0-9][A-Za-z0-9+_.@-]*"
 #: ``<name>/<version>``: a version segment is required.
 BUILD_MODULE_RE = re.compile(_BUILD_SEG + r"(?:/" + _BUILD_SEG + r"){1,3}")
-#: A manifest path the job can check with ``sha256sum --check`` without escapes.
-_BUILD_PATH_RE = re.compile(r"[A-Za-z0-9._+@%,=~-]+(?:/[A-Za-z0-9._+@%,=~-]+)*")
+#: A manifest path the job can check with ``sha256sum --check`` without
+#: escapes; no segment starts with ``-`` (no program reads one as an option
+#: or as its standard input).
+_BUILD_PATH_SEG = r"[A-Za-z0-9._+@%,=~][A-Za-z0-9._+@%,=~-]*"
+_BUILD_PATH_RE = re.compile(_BUILD_PATH_SEG + r"(?:/" + _BUILD_PATH_SEG + r")*")
 _BUILD_FLAG_RE = re.compile(
     r"-O[0-3sg]|-Ofast|-g[0-3]?|-pthread|-fopenmp"
     r"|-(?:std|march|mtune)=" + _BUILD_TOK + r"|-m" + _BUILD_TOK
-    + r"|-f" + _BUILD_TOK + r"(?:=" + _BUILD_TOK + r")?|-W" + _BUILD_TOK
+    + r"|-f(?!plugin)" + _BUILD_TOK + r"(?:=" + _BUILD_TOK + r")?|-W" + _BUILD_TOK
     + r"|-D" + _BUILD_NAME + r"(?:=" + _BUILD_TOK + r")?|-U" + _BUILD_NAME
     + r"|-l" + _BUILD_TOK
 )
@@ -2117,9 +2121,14 @@ _BUILD_RESERVED = {
     "cmake": re.compile(
         r"CMAKE_INSTALL_PREFIX|CMAKE_TOOLCHAIN_FILE|CMAKE_MAKE_PROGRAM|CMAKE_.*COMPILER.*"
         r"|CMAKE_.*LAUNCHER|CMAKE_PROJECT_.*INCLUDE.*|CMAKE_GENERATOR.*|CMAKE_.*_FLAGS.*"
+        r"|CMAKE_.*_OVERRIDE.*|CMAKE_LINKER|CMAKE_AR|CMAKE_.*_LINK_EXECUTABLE"
+        r"|CMAKE_.*_COMPILE_OBJECT|CMAKE_RULE_LAUNCH_.*"
+        r"|CMAKE_.*_(?:CLANG_TIDY|CPPCHECK|INCLUDE_WHAT_YOU_USE)"
+        r"|CMAKE_CROSSCOMPILING_EMULATOR|CMAKE_MODULE_PATH|CMAKE_STAGING_PREFIX"
     ),
     "make": re.compile(
         r"SHELL|MAKE|MAKEFLAGS|MAKEFILES|GNUMAKEFLAGS|PREFIX|DESTDIR|CC|CXX|FC|F77|LD|.*FLAGS"
+        r"|PATH|LD_.*|BASH_ENV|ENV|.*_CC|.*_CXX|.*_FC|CPP|AR|AS|prefix|VPATH"
     ),
 }
 
@@ -2504,6 +2513,8 @@ def _profile_build_rules(build: dict[str, Any]) -> None:
         raise _Invalid("profile.build.isolation must be distinct")
     if not build["partitions"]:
         raise _Invalid("profile.build.partitions must name a partition")
+    if "/" in (build["module_init"], *build["ro_trees"]):
+        raise _Invalid("profile.build: / is neither a tree nor a module setup file")
 
 
 def _profile_rules(obj: dict[str, Any]) -> None:
@@ -4162,7 +4173,7 @@ _BUILD_FATAL_NS = (
 _BUILD_FATAL_REPORT = "the build report could not be written${_step_where}"
 _BUILD_SYSTEM_TREES = ("/usr", "/etc")
 _BUILD_SYSTEM_LINKS = ("/bin", "/sbin", "/lib", "/lib64")
-_BUILD_DEVICES = ("null", "zero", "full", "random", "urandom", "tty")
+_BUILD_DEVICES = ("null", "zero", "full", "random", "urandom")
 _BUILD_ENV_FLAGS = (("c", "CFLAGS"), ("cxx", "CXXFLAGS"), ("fortran", "FFLAGS"), ("ld", "LDFLAGS"))
 #: ``(build key, exported name, facts tag)``
 _BUILD_ENV_COMPILERS = (("c", "CC", "cc"), ("cxx", "CXX", "cxx"), ("fortran", "FC", "fc"))
@@ -4172,7 +4183,8 @@ _BUILD_CPU_CHARS = "A-Za-z0-9 ()@.+_-"
 
 #: The util-linux fallback's namespace setup (gate text; runs as the mapped
 #: root of a fresh user namespace, before any command of the build). It makes
-#: the same view bubblewrap makes, then drops every capability. Arguments:
+#: the same view bubblewrap makes (no terminal device), then drops every
+#: capability and starts the command in a session of its own. Arguments:
 #: ``<mode> <root> <src> <build> <artefact> [<tree>...] -- <command...>``.
 #: Any failure exits 90.
 BUILD_NS_SETUP = r"""set -u
@@ -4259,8 +4271,8 @@ hostname umrs-build 2>/dev/null || true
 cd __NS__/build || exit 90
 PATH="${path}"
 unset OLDPWD
-command -v setpriv >/dev/null 2>&1 || exit 90
-exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- "$@"
+command -v setpriv >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1 || exit 90
+exec setpriv --no-new-privs --inh-caps=-all --bounding-set=-all -- setsid --wait "$@"
 exit 90
 """.replace("__TREES__", " ".join(_BUILD_SYSTEM_TREES)).replace(
     "__LINKS__", " ".join(_BUILD_SYSTEM_LINKS)
@@ -4288,10 +4300,11 @@ class _BuildJob:
 
 
 def build_src_list(body: dict[str, Any]) -> bytes:
-    """``src.sha256``: one ``<sha256>  <path>`` line per signed manifest file,
-    what ``sha256sum --check`` reads in the job."""
+    """``src.sha256``: one ``<sha256>  ./<path>`` line per signed manifest
+    file, what ``sha256sum --check`` reads in the job (``./``: no line can
+    name the standard input)."""
     files = body["src_manifest"]["files"]
-    return "".join(f"{entry['sha256']}  {entry['path']}\n" for entry in files).encode("ascii")
+    return "".join(f"{entry['sha256']}  ./{entry['path']}\n" for entry in files).encode("ascii")
 
 
 def _build_offer(profile: dict[str, Any]) -> dict[str, Any]:
@@ -4338,6 +4351,23 @@ def _build_job(
     return _BuildJob(job, body, offer, _build_absent(home, (wd_path, *absent)))
 
 
+def _close_fds_function() -> list[str]:
+    """``_gate_close_fds``: close every descriptor above 2 this shell holds
+    (one a namespace launch inherited would be a way to the file behind it).
+    Called once at the start and again in the subshell of every launch."""
+    return [
+        "_gate_close_fds() {",
+        "    local f",
+        "    for f in /proc/self/fd/* /dev/fd/*; do",
+        '        f="${f##*/}"',
+        '        if [[ "${f}" =~ ^[0-9]+$ && "${f}" -gt 2 ]]; then',
+        '            eval "exec ${f}>&-" || true',
+        "        fi",
+        "    done",
+        "}",
+    ]
+
+
 def _build_prologue(build: _BuildJob) -> list[str]:
     """Gate text only: the fixed paths, the workdir check and the two
     directories a build may write."""
@@ -4353,6 +4383,8 @@ def _build_prologue(build: _BuildJob) -> list[str]:
         "}",
         "trap 'exit 143' TERM",
         "trap 'exit 130' INT",
+        *_close_fds_function(),
+        "_gate_close_fds",
         f"_gate_login={_q(job.login)}",
         _fatal('[[ "$(id -un)" == "${_gate_login}" ]]', _BUILD_FATAL_LOGIN),
         '_gate_uid="$(id -u)"',
@@ -4417,12 +4449,27 @@ def _build_src_lines(build: _BuildJob) -> list[str]:
     ]
 
 
+def _selftest_fd_lines(directory: str = "/proc/self/fd") -> list[str]:
+    """No descriptor above 2 is open in the stage's shell. The listing's own
+    descriptor is gone when the loop body runs, so any that still exists was
+    inherited."""
+    return [
+        f"for _p in {directory}/*; do",
+        '    _p="${_p##*/}"',
+        '    [[ "${_p}" =~ ^[0-9]+$ ]] || _no descriptors',
+        '    if [[ "${_p}" -gt 2 ]]; then',
+        f'        [[ ! -e "{directory}/${{_p}}" && ! -L "{directory}/${{_p}}" ]] || _no descriptors',
+        "    fi",
+        "done",
+    ]
+
+
 def _stage_selftest(build: _BuildJob) -> list[str]:
     """What every namespace launch runs first: the five namespaces are not
     the job's own, the home and the work directory do not exist, no runtime
     socket directory, the source is read-only, the build directory writable,
-    no capability and no way to gain one. Any miss exits 90 with one fixed
-    word on stderr."""
+    no descriptor above 2, no capability and no way to gain one. Any miss
+    exits 90 with one fixed word on stderr."""
     ns = BUILD_NS_ROOT
     absent = [*build.absent, f"{ns}/home/.umrs", f"{ns}/home/.ssh", "/run/user", "/run/munge"]
     return [
@@ -4447,6 +4494,7 @@ def _stage_selftest(build: _BuildJob) -> list[str]:
         f"if ( : > {ns}/src/.umrs-probe ) 2>/dev/null; then _no source; fi",
         f"rm -f {ns}/build/.umrs-probe || _no build",
         f"( set -C; : > {ns}/build/.umrs-probe ) && rm -f {ns}/build/.umrs-probe || _no build",
+        *_selftest_fd_lines(),
         "grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || _no privileges",
         "grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status || _no privileges",
         "unset UMRS_NS_OUTER _o _i _n _v _p",
@@ -4574,7 +4622,9 @@ def _bwrap_function(build: _BuildJob) -> list[str]:
         '    if [[ "$1" == package ]]; then',
         f'        out=(--bind "${{_art}}" {ns}/out)',
         "    fi",
-        '    /usr/bin/env -i "${_ns_env[@]}" "${_bwrap}" \\',
+        "    (",
+        "    _gate_close_fds",
+        '    exec /usr/bin/env -i "${_ns_env[@]}" "${_bwrap}" \\',
         "        --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-net \\",
         "        --unshare-cgroup-try --die-with-parent --new-session --hostname umrs-build \\",
         f"        --ro-bind /usr /usr {links} --ro-bind /etc /etc \\",
@@ -4585,6 +4635,7 @@ def _bwrap_function(build: _BuildJob) -> list[str]:
         '        ${out[@]+"${out[@]}"} \\',
         f"        --remount-ro / --chdir {ns}/build \\",
         '        -- /bin/bash -p -c "${_stage}" umrs-build "$2"',
+        "    )",
         "}",
     ]
 
@@ -4594,12 +4645,15 @@ def _unshare_function(build: _BuildJob) -> list[str]:
     trees = " ".join(_q(tree) for tree in build.offer["ro_trees"])
     return [
         "_ns_unshare() {",
-        '    /usr/bin/env -i "${_ns_env[@]}" "${_unshare}" \\',
+        "    (",
+        "    _gate_close_fds",
+        '    exec /usr/bin/env -i "${_ns_env[@]}" "${_unshare}" \\',
         "        --user --map-root-user --mount --pid --fork --ipc --uts --net \\",
         "        --propagation private --kill-child=KILL \\",
         '        /bin/bash -p -c "${_ns_setup}" umrs-ns \\',
         f'        "$1" "${{_wd}}/ns" "${{_src}}" "${{_bld}}" "${{_art}}" {trees} -- \\',
         '        /bin/bash -p -c "${_stage}" umrs-build "$2"',
+        "    )",
         "}",
     ]
 
@@ -5786,13 +5840,11 @@ def _read_submit_json(s: _Session) -> dict[str, Any]:
 def _submit_envelope(s: _Session, wd: str, step: str, rec: dict[str, Any]) -> _Submit:
     """Steps 4-6: stdin cap, envelope keys and payload size, ``ssh-keygen``.
     An envelope with a ``grant`` key is a grant submit (C2); one with a
-    ``build`` key is a build submit (gate v6), the only kind step ``build``
+    ``build`` key is a build submit (gate v6), which only step ``build``
     takes."""
     envelope = _read_submit_json(s)
     if "build" in envelope:
         return _build_envelope(s, wd, step, rec, envelope)
-    if step == BUILD_STEP_NAME:
-        raise refuse("wrong_step", "step build takes a signed build message")
     if "grant" in envelope:
         return _grant_envelope(s, wd, step, rec, envelope)
     if not set(envelope) <= {"payload", "signature", "endpoint_credential"}:
@@ -6399,14 +6451,21 @@ def _bind_build(sub: _Submit) -> None:
         raise refuse("profile_mismatch", "the build was proposed against another site.json")
 
 
+def _path_under(path: str, tree: str) -> bool:
+    """``path`` is ``tree`` or below it (``/`` holds every path)."""
+    return path == tree or path.startswith(tree.rstrip("/") + "/")
+
+
 def _paths_overlap(one: str, other: str) -> bool:
-    return one == other or one.startswith(other + "/") or other.startswith(one + "/")
+    return _path_under(one, other) or _path_under(other, one)
 
 
 def _build_path_problem(path: str, is_dir: bool, owners: set[int], private: list[str]) -> str:
     """Why a declared build path cannot be trusted ('' when it can): it and
     every ancestor belong to root or a listed owner and nobody else can
     change them, and it is apart from the home and the work directory."""
+    if path == "/":
+        return "/ is not a tree a build may be given"
     problem = _entry_problem(path, owners, sticky_ok=False, is_dir=is_dir)
     problem = problem or ancestors_problem(path, owners)
     if not problem and any(_paths_overlap(path, mine) for mine in private):
@@ -6417,7 +6476,9 @@ def _build_path_problem(path: str, is_dir: bool, owners: set[int], private: list
 def _check_build_profile(sub: _Submit) -> None:
     """The profile offers builds, and the module setup file and every
     declared tree are the site's own: a tree another account can change, or
-    one that holds the home or the work directory, would undo the namespace."""
+    one that holds the home or the work directory, would undo the namespace.
+    The module setup file is the resolved regular file (no link), under
+    ``/usr``, ``/etc`` or a declared tree: the namespace sources that path."""
     s = sub.s
     offer = _build_offer(s.profile)
     owners = {0, *s.profile["slurm"]["owner_uids"]}
@@ -6427,6 +6488,9 @@ def _check_build_profile(sub: _Submit) -> None:
         problem = _build_path_problem(path, is_dir, owners, private)
         if problem:
             raise refuse("profile_unsafe", f"build: {problem}")
+    shown = (*_BUILD_SYSTEM_TREES, *offer["ro_trees"])
+    if not any(_path_under(offer["module_init"], tree) for tree in shown):
+        raise refuse("profile_unsafe", "build: module_init is in no tree the namespace has")
 
 
 def _build_resource_problem(resources: dict[str, Any], part: dict[str, Any]) -> str:
