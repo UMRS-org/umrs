@@ -10,18 +10,17 @@ from __future__ import annotations
 
 import contextvars
 import os
-import re
 
 from fastapi import HTTPException, Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 
 from umrs.config.venues import venue_map, venues_file
+from umrs.issuer.config import _SITE_NAME as _VENUE_RE
 
 from . import _verified_headers
 
 VENUE_HEADER = "x-umrs-venue"
-_VENUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _request_venue: contextvars.ContextVar[str] = contextvars.ContextVar(
     "umrs_request_venue", default=""
 )
