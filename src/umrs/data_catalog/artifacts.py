@@ -101,8 +101,14 @@ def load_artifact_content(
     """Load bytes for an artifact, preferring catalog extracted text."""
     if meta.extracted_text_ref:
         try:
-            response = s3_client.get_object(Bucket=bucket, Key=meta.extracted_text_ref)
-            return response["Body"].read()
+            content, _ = get_object_range(
+                s3_client,
+                bucket,
+                meta.extracted_text_ref,
+                offset=0,
+                length=max_bytes,
+            )
+            return content
         except Exception as exc:
             logger.warning(
                 "Failed to read extracted text for %s: %s",
