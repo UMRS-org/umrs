@@ -3518,6 +3518,8 @@ async def get_execution_status(
         # Slice 5a: the run's serving status (the status routes only).
         # Registry and release-store reads: off the event loop.
         execution["serving"] = await asyncio.to_thread(safe_serving, record, linked_job)
+        # ADR-139 D-5: how far a cancel of the run got, as the cancel answer.
+        execution = _with_cancel_state(execution, _run_cancel_state(record))
         return {"status": "ok", "execution": execution}
     execution = _execution_payload_from_job(job)
     execution["serving"] = job_only_serving()
