@@ -154,6 +154,47 @@ class TestBuildContext:
             )
 
 
+@pytest.mark.parametrize("lane", ["default", "inline", "file"])
+def test_rejects_invalid_regex_metric_before_model_calls(lane):
+    row = {"prompt": "question", "expected": "("}
+    run_one_row = AsyncMock(return_value={"ok": True, "output": "anything", "usage": {}})
+    upload = AsyncMock(return_value="jobs/job-e1/attempt_1/eval_results.jsonl")
+
+    if lane == "file":
+        row["metric"] = "regex"
+        ctx = _ctx(bench_file="s3://eval-bench/suite.jsonl")
+        config = MagicMock(bucket="test-results")
+        client = config.get_client.return_value
+        body = MagicMock()
+        body.read.return_value = (json.dumps(row) + "\n").encode("utf-8")
+        client.get_object.return_value = {"Body": body}
+        with (
+            patch("umrs.jobs.model_eval.get_s3_config", return_value=config),
+            patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+            patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+            pytest.raises(ValueError, match="invalid regex pattern"),
+        ):
+            asyncio.run(ModelEvalBackend()._drive_rows(ctx))
+    else:
+        if lane == "default":
+            spec = {"target_model": "m", "bench": [row], "metric_default": "regex"}
+        else:
+            row["metric"] = "regex"
+            spec = {"target_model": "m", "bench": [row]}
+        registry = MagicMock()
+        registry.list_all.return_value = [_endpoint(model="m")]
+        with (
+            patch("umrs.jobs.model_eval.get_registry", return_value=registry),
+            patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+            patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+            pytest.raises(ValueError, match="invalid regex pattern"),
+        ):
+            _build_context(_job(spec), _attempt())
+
+    run_one_row.assert_not_awaited()
+    upload.assert_not_awaited()
+
+
 def _ctx(**kw) -> __import__("umrs.jobs.model_eval", fromlist=["EvalTaskContext"]).EvalTaskContext:
     from umrs.jobs.model_eval import EvalTaskContext
 
