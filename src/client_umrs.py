@@ -5214,7 +5214,11 @@ def _model_certification_request(args):
         )
     if args.certification_action == "list":
         return lambda transport: model_http.list_certifications(
-            transport, args.model_id, limit=args.limit, offset=args.offset
+            transport,
+            args.model_id,
+            limit=args.limit,
+            offset=args.offset,
+            active_only=args.active_only,
         )
     if args.certification_action == "show":
         return lambda transport: model_http.get_certification(
@@ -9676,6 +9680,11 @@ def main():
     )
     mcl_p.add_argument(
         "--offset", type=int, default=0, metavar="N", help="Pagination offset"
+    )
+    mcl_p.add_argument(
+        "--active-only",
+        action="store_true",
+        help="List only currently active certification evidence",
     )
     mcs_p = mcert_sub.add_parser("show", help="Show one model certification")
     mcs_p.add_argument("model_id", help="Model identifier")

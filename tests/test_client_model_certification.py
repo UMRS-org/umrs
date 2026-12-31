@@ -560,6 +560,31 @@ def test_model_certification_list_over_https(umrs, gateway):
     _assert_bounded_certification_list_text(umrs, gateway)
 
 
+def test_model_certification_list_active_only_over_https(umrs, gateway):
+    records = _certification_list_records()
+    gateway.answer = HTTPResult(200, records)
+
+    code, out, err = umrs.command(
+        "--output",
+        "json",
+        "model",
+        "certification",
+        "list",
+        _MODEL_ID,
+        "--active-only",
+    )
+
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {"status": "ok", "certifications": records}
+    assert len(gateway.sent) == 2
+    request = gateway.sent[-1]
+    assert request.method == "GET"
+    assert request.full_url == (
+        f"{_GATEWAY}/gw/models/mdl-a%2Fb%20c/certifications"
+        "?limit=100&offset=0&active_only=true"
+    )
+
+
 def test_model_certification_list_refuses_an_ambiguous_name(umrs, gateway):
     gateway.model_rows = [
         {"model_id": "mdl-one", "name": "shared", "scope": "user"},

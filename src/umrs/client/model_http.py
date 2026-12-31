@@ -105,8 +105,9 @@ def list_certifications(
     *,
     limit: int = 100,
     offset: int = 0,
+    active_only: bool = False,
 ) -> dict[str, Any]:
-    """Read one page of certification history without filtering its evidence."""
+    """Read one page of certification history, optionally only active evidence."""
     try:
         resolved_id = find(transport, model_id)
     except UMRSError as exc:
@@ -118,9 +119,10 @@ def list_certifications(
             "request_id": exc.request_id,
         }
     path = f"{_MODELS}/{quote(resolved_id, safe='')}/certifications"
-    result = transport.request(
-        "GET", path, params={"limit": limit, "offset": offset}
-    )
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    if active_only:
+        params["active_only"] = "true"
+    result = transport.request("GET", path, params=params)
     if result.ok and isinstance(result.body, list):
         return {"status": "ok", "certifications": result.body}
     return data_reply(result, "certifications")
