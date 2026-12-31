@@ -931,3 +931,199 @@ def test_a_partition_gpu_request_still_wins_over_the_site_flag():
 def test_an_unknown_gpu_flag_refuses_to_render():
     with pytest.raises(StepExecutionError, match="gpu_flag"):
         render_staged_job_script(_job(needs_gpu=True, gres_gpus=1, gpu_flag="gpu"))
+
+
+# ── ADR-139 D-3: the loaded image is the one the run's plan signed ───────────
+
+#: The fake node's archive, its ``.id`` and the image podman loads agree on
+#: this id (the ``node`` fixture): what a replaced archive looks like to the
+#: job when the plan signed another one.
+ON_NODE = "f" * 64
+SIGNED_CHECK = (
+    '[[ "${_step_have}" == "${_step_signed}" ]] || _step_fatal 78 '
+    '"the step image on the cluster is not the one the plan signed${_step_where:-}: '
+    'expected ${_step_signed}, found ${_step_have}"'
+)
+NO_ARCH = (
+    '    *) _step_fatal 78 "the plan signed no step image id for this '
+    'architecture${_step_where:-} (${_step_arch})" ;;'
+)
+
+
+def _signed_here(image_id: str) -> tuple[tuple[str, str], ...]:
+    return ((platform.machine(), image_id),)
+
+
+def test_the_signed_id_is_compared_right_after_the_load_and_before_any_container():
+    ids = (("aarch64", "a" * 64), ("x86_64", "b" * 64))
+    lines = render_staged_job_script(_job(signed_image_ids=ids)).splitlines()
+    loaded = lines.index("    echo '[umrs-step] image loaded from archive'")
+    check = lines.index(SIGNED_CHECK)
+    first_container = min(i for i, x in enumerate(lines) if "podman run " in x)
+    assert (
+        lines[check - 7 : check],
+        loaded < check < first_container,
+        [x for x in lines if "uname" in x],
+    ) == (
+        [
+            '_step_arch="${_step_archive##*-}"',
+            '_step_arch="${_step_arch%.tar}"',
+            'case "${_step_arch}" in',
+            f"    aarch64) _step_signed={'a' * 64} ;;",
+            f"    x86_64) _step_signed={'b' * 64} ;;",
+            NO_ARCH,
+            "esac",
+        ],
+        True,
+        # The architecture is read from the archive's name: no second uname.
+        [x for x in lines if x.startswith("_step_archive=")],
+    )
+
+
+def test_a_job_without_a_signed_digest_is_the_script_it_was():
+    plain = render_staged_job_script(_job())
+    assert (
+        render_staged_job_script(_job(signed_image_ids=None)) == plain,
+        "_step_signed" in plain or "_step_arch=" in plain,
+    ) == (True, False)
+
+
+def test_a_signed_digest_with_no_usable_id_still_refuses_every_node():
+    script = render_staged_job_script(_job(signed_image_ids=()))
+    assert (NO_ARCH in script, SIGNED_CHECK in script) == (True, True)
+
+
+def test_the_signed_script_is_valid_bash_and_names_no_host():
+    script = render_staged_job_script(_job(signed_image_ids=_signed_here(ON_NODE)))
+    proc = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
+    fatal = [x for x in script.splitlines() if "plan signed" in x and "_step_fatal" in x]
+    named = [x for x in fatal if "hostname" in x or "NODENAME" in x or "NODELIST" in x]
+    assert (proc.returncode, proc.stderr, len(fatal), named) == (0, "", 2, [])
+
+
+def test_signed_image_ids_reads_what_the_plan_signed():
+    from umrs.server.slurm_step_executor import signed_image_ids
+
+    digest = {
+        "x86_64": {"image_id": "b" * 64, "archive_sha256": "c" * 64},
+        "aarch64": {"image_id": "a" * 64},
+        "riscv64": {"archive_sha256": "d" * 64},  # no image id: not covered
+        "ppc64le": {"image_id": "'; rm -rf / #"},  # never reaches the script
+        "x86_64; echo": {"image_id": "e" * 64},
+    }
+    assert (
+        signed_image_ids({"ref": IMAGE, "digest": digest}, IMAGE),
+        signed_image_ids({"ref": IMAGE, "digest": None}, IMAGE),
+        signed_image_ids(None, IMAGE),
+        # Signed, with nothing the job can compare: every node refuses.
+        signed_image_ids({"ref": IMAGE, "digest": {"riscv64": {}}}, IMAGE),
+    ) == ((("aarch64", "a" * 64), ("x86_64", "b" * 64)), None, None, ())
+
+
+def test_a_digest_signed_for_another_reference_submits_nothing():
+    from umrs.server.slurm_step_executor import SignedImageRefused, signed_image_ids
+
+    signed = {"ref": "localhost/umrs-step:ffffffffffff", "digest": {"x86_64": {}}}
+    with pytest.raises(SignedImageRefused) as refused:
+        signed_image_ids(signed, IMAGE)
+    assert (
+        refused.value.final,
+        refused.value.phase,
+        "the plan signed the image 'localhost/umrs-step:ffffffffffff'" in str(refused.value),
+        # Bound by name only: another reference with no digest is as before.
+        signed_image_ids({"ref": "other:1", "digest": None}, IMAGE),
+    ) == (True, "setup", True, None)
+
+
+def _signed_ctx(signed):
+    from umrs.server.step_executor import EXECUTOR_SIGNED_IMAGE_METADATA_KEY
+
+    meta = {} if signed is None else {EXECUTOR_SIGNED_IMAGE_METADATA_KEY: signed}
+    return StepContext(s3=None, input_bucket="b", input_keys=[], output_bucket="b-output",
+                       metadata=meta, run_id="wf-1")  # fmt: skip
+
+
+def _lane_executor() -> RemoteSlurmStepExecutor:
+    return RemoteSlurmStepExecutor(
+        ssh_config=SSHControlConfig(ssh_target="login"), time_limit="02:00:00",
+        timeout_seconds=0, workdir_root="/r", image=IMAGE, image_archive_dir="/a",
+        venue_script="/v.sh",
+    )  # fmt: skip
+
+
+def test_the_executor_hands_the_job_the_signed_ids_of_its_step():
+    ex = _lane_executor()
+    job = _StepJob("wf-1", "s1", 1, "umrs-step-wf-1-s1", "wf-1-s1-1-", workdir=WD)
+    digest = {"x86_64": {"image_id": "b" * 64, "archive_sha256": "c" * 64}}
+    signed = ex._job_script(job, _signed_ctx({"ref": IMAGE, "digest": digest}), IMAGE)
+    unsigned = ex._job_script(job, _signed_ctx(None), IMAGE)
+    by_name = ex._job_script(job, _signed_ctx({"ref": IMAGE, "digest": None}), IMAGE)
+    assert (
+        f"    x86_64) _step_signed={'b' * 64} ;;" in signed,
+        SIGNED_CHECK in signed,
+        "_step_signed" in unsigned,
+        by_name == unsigned,
+        ex.checks_signed_image,
+    ) == (True, True, False, True, True)
+
+
+def test_the_signed_image_never_reaches_the_steps_payload():
+    from umrs.server.step_executor import EXECUTOR_SIGNED_IMAGE_METADATA_KEY
+
+    ex = _lane_executor()
+    digest = {"x86_64": {"image_id": "b" * 64}}
+    signed = ex._payload("m:f", {}, _signed_ctx({"ref": IMAGE, "digest": digest}))
+    assert (
+        EXECUTOR_SIGNED_IMAGE_METADATA_KEY.encode() in signed,
+        signed == ex._payload("m:f", {}, _signed_ctx(None)),
+    ) == (False, True)
+
+
+def test_a_loaded_image_with_the_signed_id_runs_the_step(node):
+    proc = node["run"](signed_image_ids=_signed_here(ON_NODE))
+    assert (
+        proc.returncode,
+        "[umrs-step] image is the one the plan signed" in proc.stdout,
+        len(_step_runs(node["log"]())),
+    ) == (0, True, 1), proc.stderr
+
+
+def test_an_archive_replaced_with_its_id_runs_nothing_the_plan_did_not_sign(node):
+    # The archive, its .id and the loaded image agree with each other (the
+    # check the job always made passes); the plan signed another image.
+    proc = node["run"](signed_image_ids=_signed_here("a" * 64))
+    fatal = [x for x in proc.stderr.splitlines() if "FATAL" in x]
+    assert (
+        proc.returncode,
+        fatal,
+        [x for x in node["log"]() if x.startswith("run ")],
+    ) == (
+        78,
+        [
+            "[umrs-step] FATAL: the step image on the cluster is not the one the "
+            f"plan signed: expected {'a' * 64}, found {ON_NODE}"
+        ],
+        [],
+    )
+
+
+def test_a_node_whose_architecture_the_plan_did_not_sign_runs_nothing(node):
+    proc = node["run"](signed_image_ids=(("no_such_arch", ON_NODE),))
+    fatal = [x for x in proc.stderr.splitlines() if "FATAL" in x]
+    assert (
+        proc.returncode,
+        fatal,
+        [x for x in node["log"]() if x.startswith("run ")],
+    ) == (
+        78,
+        [
+            "[umrs-step] FATAL: the plan signed no step image id for this "
+            f"architecture ({platform.machine()})"
+        ],
+        [],
+    )
+
+
+def test_the_refusal_names_no_host(node):
+    proc = node["run"](signed_image_ids=_signed_here("a" * 64))
+    assert (platform.node() or "\0") not in proc.stderr

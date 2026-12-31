@@ -36,6 +36,17 @@ def _refuse_batch_parent(job: Job) -> None:
         raise ValueError("a chunked selection runs through its chunks, never itself")
 
 
+def _spec_signed_images(spec: dict[str, Any]) -> dict[str, Any]:
+    """The launcher's ``signed_step_images`` when the job's spec carries the
+    step images its plan signed (ADR-139 D-3; only a plan commit writes the
+    key, and no client creates a ``workflow_run`` job). Nothing otherwise,
+    so every other dispatch calls the launcher as before."""
+    from umrs.shared.workflow_execution_access import SIGNED_STEP_IMAGES_SPEC_KEY
+
+    images = spec.get(SIGNED_STEP_IMAGES_SPEC_KEY)
+    return {"signed_step_images": images} if isinstance(images, dict) else {}
+
+
 class WorkflowRunBackend(OrchestratorBackend):
     """Adapter hook for routing workflow_run jobs through JobService."""
 
@@ -85,6 +96,7 @@ class WorkflowRunBackend(OrchestratorBackend):
             # ADR-112 B2: a gated run's signed intent, handed to the gate at
             # every step's submit (the same payload on every dispatch).
             intent=_spec_intent(job.spec),
+            **_spec_signed_images(job.spec),
         )
         return f"workflow_run|execution_id={execution_id}"
 

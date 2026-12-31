@@ -710,3 +710,73 @@ def test_the_watchdog_stop_reaches_every_rank_and_fails_the_job(cluster):
     assert cluster["log"]("scancel")[0] == "--signal=TERM 4242"
     kills = {line for line in cluster["log"]() if line.startswith("kill ")}
     assert kills == {f"kill umrs-step-4242-r{rank}" for rank in range(4)}
+
+
+# ── ADR-139 D-3: every node's loaded image is the one the plan signed ────────
+
+ON_NODE = "f" * 64  # the id the fake cluster's archive, .id and load agree on
+
+
+def _signed_here(image_id: str) -> tuple[tuple[str, str], ...]:
+    return ((platform.machine(), image_id),)
+
+
+def test_every_rank_compares_its_nodes_image_with_the_signed_id():
+    job = _ranked(signed_image_ids=(("aarch64", "a" * 64),), venue_script="/opt/venue.sh")
+    body = render_rank_script(job, TWO_BY_FOUR).splitlines()
+    batch = render_staged_job_script(job)
+    check = (
+        '[[ "${_step_have}" == "${_step_signed}" ]] || _step_fatal 78 '
+        '"the step image on the cluster is not the one the plan signed${_step_where:-}: '
+        'expected ${_step_signed}, found ${_step_have}"'
+    )
+    no_arch = (
+        '    *) _step_fatal 78 "the plan signed no step image id for this '
+        'architecture${_step_where:-} (${_step_arch})" ;;'
+    )
+    first_container = min(i for i, x in enumerate(body) if "podman run " in x)
+    assert (
+        f"    aarch64) _step_signed={'a' * 64} ;;" in body,
+        no_arch in body,
+        body.index(check) < first_container,
+        # The rank script is embedded once: each node runs the comparison.
+        batch.count(check),
+        "_step_signed" in "\n".join(render_rank_script(_ranked(), TWO_BY_FOUR).splitlines()),
+    ) == (True, True, True, 1, False)
+
+
+def test_ranks_run_when_every_node_holds_the_signed_image(cluster):
+    proc = cluster["run"](signed_image_ids=_signed_here(ON_NODE))
+    assert (proc.returncode, len(_rank_runs(cluster["log"]()))) == (0, 4), proc.stderr
+
+
+#: The rank script gives its node lock back by ``BASHPID`` (bash 4): under an
+#: older bash (macOS ships 3.2) a rank that fails while it holds the lock
+#: leaves it, and the other ranks wait for it.
+needs_bash4 = pytest.mark.skipif(
+    platform.system() != "Linux", reason="a failed rank's lock release needs bash 4"
+)
+
+
+@needs_bash4
+def test_no_rank_runs_an_image_the_plan_did_not_sign(cluster):
+    proc = cluster["run"](signed_image_ids=_signed_here("a" * 64))
+    said = "the step image on the cluster is not the one the plan signed on node "
+    found = f": expected {'a' * 64}, found {ON_NODE}"
+    assert (
+        proc.returncode,
+        said in proc.stderr and found in proc.stderr,
+        _rank_runs(cluster["log"]()),
+        (platform.node() or "\0") in proc.stderr,
+    ) == (78, True, [], False), proc.stderr
+
+
+@needs_bash4
+def test_no_rank_runs_on_an_architecture_the_plan_did_not_sign(cluster):
+    proc = cluster["run"](signed_image_ids=(("no_such_arch", ON_NODE),))
+    said = "the plan signed no step image id for this architecture on node "
+    assert (
+        proc.returncode,
+        said in proc.stderr,
+        _rank_runs(cluster["log"]()),
+    ) == (78, True, []), proc.stderr
