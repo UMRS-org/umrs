@@ -5,7 +5,6 @@ No dependency on r4.
 
 from __future__ import annotations
 
-import json
 import logging
 import urllib.parse
 import urllib.request
@@ -15,12 +14,14 @@ from itertools import islice
 from typing import Any
 
 from . import (
+    _MAX_JSON_RESPONSE_SIZE,
     Connector,
     ConnectorConfig,
     ConnectorType,
     Document,
     DocumentStatus,
     SyncCheckpoint,
+    _read_json_response,
     register_connector,
 )
 
@@ -303,7 +304,7 @@ class SlackConnector(Connector):
             },
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode())
+            data = _read_json_response(resp, _MAX_JSON_RESPONSE_SIZE)
         if data.get("ok") is False:
             error = data.get("error", "unknown_error")
             raise RuntimeError(f"Slack API error: {error}")
