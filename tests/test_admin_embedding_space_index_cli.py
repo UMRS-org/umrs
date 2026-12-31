@@ -11,6 +11,7 @@ import contextlib
 import json
 from typing import Any
 
+import psycopg2
 import pytest
 from umrs.cli.admin import embedding_spaces as cli
 from umrs.cli.admin.main import build_parser
@@ -299,6 +300,20 @@ def test_no_database_exits_with_its_code(monkeypatch, capsys):
     monkeypatch.setattr(cli, "index_conn", missing)
     assert _run(["index"]) == cli.EXIT_NO_DB
     assert "no site database" in capsys.readouterr().err
+
+
+def test_index_catalog_read_failure_is_a_database_error(monkeypatch, calls, capsys):
+    _patch(
+        monkeypatch,
+        calls,
+        embedding_space_index,
+        "read_index_states",
+        psycopg2.Error("catalog unavailable"),
+    )
+
+    assert _run(["index"]) == cli.EXIT_NO_DB
+    assert _names(calls) == ["conn", "list_spaces", "read_index_states"]
+    assert capsys.readouterr().err.startswith("error: database:")
 
 
 # ── index_conn (designer plumbing) ──────────────────────────────────────────
