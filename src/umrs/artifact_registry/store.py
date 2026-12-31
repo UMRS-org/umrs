@@ -195,8 +195,13 @@ class ArtifactStore:
             param_idx += 1
 
         if query.name_prefix:
-            conditions.append("name LIKE %s")
-            params.append(f"{query.name_prefix}%")
+            conditions.append(r"name LIKE %s ESCAPE '\'")
+            escaped_prefix = (
+                query.name_prefix.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            params.append(f"{escaped_prefix}%")
             param_idx += 1
 
         sql = "SELECT * FROM artifacts"
