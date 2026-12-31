@@ -3,8 +3,8 @@
 One partial expression index per registered space, ``hnsw_<space_id>``
 (DDL in ``umrs.knowledge.embedding_spaces``: ``hnsw_index_ddl``,
 ``index_actions``). Each index carries a comment
-(``embedding_spaces.index_signature``) naming the space, its dimension and
-its names; a comment that no longer matches (legacy names changed) or an
+(``embedding_spaces.index_signature``) naming the space, its dimension, its
+modality declaration and its names; a comment that no longer matches or an
 invalid index (a failed CONCURRENTLY build) is dropped and rebuilt, and a
 retired space's index is dropped.
 
