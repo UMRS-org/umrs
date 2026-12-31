@@ -888,6 +888,26 @@ def test_offline_conversion_rejects_source_digest_mismatch_before_execution(tmp_
     assert calls == []
 
 
+def test_offline_conversion_rejects_symlinked_source(tmp_path):
+    source = tmp_path / "source"
+    output_dir = tmp_path / "output"
+    execute = _offline_executor(_config(), source, output_dir)
+    source_target = tmp_path / "source-target"
+    source.rename(source_target)
+    source.symlink_to(source_target)
+    calls = []
+
+    def forbidden_runner(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    error = _assert_offline_execution_error(
+        execute, "source_verification", runner=forbidden_runner
+    )
+
+    assert "symbolic link" in str(error)
+    assert calls == []
+
+
 def test_offline_conversion_accepts_matching_source_digest(tmp_path):
     source = tmp_path / "source"
     output_dir = tmp_path / "output"
@@ -1238,6 +1258,24 @@ def test_offline_conversion_rejects_missing_or_invalid_manifests(tmp_path, manif
 
     execute = _offline_executor(_config(), tmp_path / "source", output_dir)
     _assert_offline_execution_error(execute, "manifest", runner=fake_runner)
+
+
+def test_offline_conversion_rejects_symlinked_result_manifest(tmp_path):
+    output_dir = tmp_path / "output"
+
+    def fake_runner(argv, *, timeout):
+        _write_valid_offline_result(
+            _config(), SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+        )
+        manifest_path = Path(argv[argv.index("--result-manifest") + 1])
+        manifest_target = tmp_path / "manifest-target.json"
+        manifest_path.rename(manifest_target)
+        manifest_path.symlink_to(manifest_target)
+        return SimpleNamespace(returncode=0)
+
+    execute = _offline_executor(_config(), tmp_path / "source", output_dir)
+    error = _assert_offline_execution_error(execute, "manifest", runner=fake_runner)
+    assert "symbolic link" in str(error)
 
 
 def test_offline_rejects_oversized_result_manifest(tmp_path):
