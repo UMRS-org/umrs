@@ -344,9 +344,31 @@ def test_lookup_derivatives_applies_a_candidate_limit() -> None:
         for clause in (
             "DISTINCT ON (bucket, key)",
             "ORDER BY bucket, key, created_at DESC",
-            ") newest WHERE derivative_of = %s ORDER BY created_at DESC",
-            f") newest WHERE derivative_of = %s ORDER BY created_at DESC LIMIT {limit}",
+            (
+                ") newest WHERE derivative_of = %s "
+                "ORDER BY created_at DESC, bucket, key"
+            ),
+            (
+                f") newest WHERE derivative_of = %s "
+                f"ORDER BY created_at DESC, bucket, key LIMIT {limit}"
+            ),
         )
+    )
+
+
+def test_derivative_candidate_order_is_deterministic_for_equal_timestamps() -> None:
+    """Equal creation times still have one total newest-first candidate order."""
+    pool = _DerivativePool([])
+
+    provenance.lookup_derivatives_best_effort(pool, SHA)
+
+    ((sql, params),) = pool.conn.executed
+    assert params == (SHA,)
+    normalized = " ".join(sql.split())
+    assert normalized.endswith(
+        ") newest WHERE derivative_of = %s "
+        "ORDER BY created_at DESC, bucket, key "
+        f"LIMIT {provenance._DERIVATIVE_CANDIDATE_LIMIT}"
     )
 
 

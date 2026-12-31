@@ -497,7 +497,7 @@ _SELECT_DERIVATIVES = (
     "FROM object_provenance "
     f"WHERE etag <> '{RESERVED_ETAG}' "
     "ORDER BY bucket, key, created_at DESC"
-    ") newest WHERE derivative_of = %s ORDER BY created_at DESC "
+    ") newest WHERE derivative_of = %s ORDER BY created_at DESC, bucket, key "
     f"LIMIT {_DERIVATIVE_CANDIDATE_LIMIT}"
 )
 
