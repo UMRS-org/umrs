@@ -5,7 +5,6 @@ No dependency on r4.
 
 from __future__ import annotations
 
-import json
 import re
 import urllib.parse
 import urllib.request
@@ -14,12 +13,14 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import (
+    _MAX_JSON_RESPONSE_SIZE,
     Connector,
     ConnectorConfig,
     ConnectorType,
     Document,
     DocumentStatus,
     SyncCheckpoint,
+    _read_json_response,
     register_connector,
 )
 
@@ -319,7 +320,7 @@ class GoogleDriveConnector(Connector):
             },
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode())
+            return _read_json_response(resp, _MAX_JSON_RESPONSE_SIZE)
 
     @staticmethod
     def _api_get_text(
