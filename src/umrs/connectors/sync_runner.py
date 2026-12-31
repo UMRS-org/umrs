@@ -5,7 +5,8 @@ Executes one connector sync run end-to-end:
 1. Load durable checkpoint (``SyncCheckpoint.cursor`` + metadata) from the
    sync-state store (migration 0063) — survives restart.
 2. Stream ``Connector.fetch`` documents, applying **content-hash dedup**
-   (``sha256(source_id + content)`` against ``connector_seen_hashes``).
+   (``sha256(length-prefixed source_id + content)`` against
+   ``connector_seen_hashes``).
 3. Forward unseen documents to the ingest callback (knowledge ingestion or
    an operator-provided sink; default collects without side effects).
 4. Persist cursor, stats, errors, and dead letters (DLQ JSONB) — one
@@ -67,8 +68,12 @@ class SyncRunReport:
 
 
 def _doc_hash(doc: Document) -> str:
-    """Deterministic dedup key: identity (source id) + content payload."""
-    return hashlib.sha256(f"{doc.source_id}:{doc.content}".encode()).hexdigest()
+    """Deterministic dedup key with an unambiguous field boundary."""
+    source_id = doc.source_id.encode()
+    content = doc.content.encode()
+    return hashlib.sha256(
+        len(source_id).to_bytes(8, "big") + source_id + content
+    ).hexdigest()
 
 
 def _emit_metrics(
