@@ -259,6 +259,67 @@ def test_record_export_includes_rate_based_cost_estimates(monkeypatch):
     assert all(value == 0 for value in result["records"][2]["cost_breakdown"].values())
 
 
+class _RecordPageCursor:
+    description = [("id",), ("event_time",)]
+
+    def __init__(self, source_rows):
+        self.source_rows = source_rows
+        self.calls = []
+        self.page = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def execute(self, sql, params):
+        normalized_sql = " ".join(sql.split())
+        limit, offset = params[-2:]
+        self.calls.append((normalized_sql, list(params)))
+        ordered_rows = sorted(
+            self.source_rows,
+            key=lambda row: row[0],
+            reverse="ORDER BY event_time DESC, id DESC" in normalized_sql,
+        )
+        self.page = ordered_rows[offset : offset + limit]
+
+    def fetchall(self):
+        return self.page
+
+
+def test_query_records_orders_ties_by_id():
+    event_time = "2026-01-02T03:04:05+00:00"
+    source_rows = [
+        (1, event_time),
+        (2, event_time),
+        (3, event_time),
+        (4, event_time),
+    ]
+    cursor = _RecordPageCursor(source_rows)
+    connection = SimpleNamespace(cursor=lambda: cursor)
+    returned = []
+    pool = SimpleNamespace(getconn=lambda: connection, putconn=returned.append)
+
+    first_page = usage._query_records(pool, limit=2, offset=0)
+    second_page = usage._query_records(pool, limit=2, offset=2)
+
+    assert first_page == [
+        {"id": 4, "event_time": event_time},
+        {"id": 3, "event_time": event_time},
+    ]
+    assert second_page == [
+        {"id": 2, "event_time": event_time},
+        {"id": 1, "event_time": event_time},
+    ]
+    assert cursor.calls[0][1] == [2, 0]
+    assert cursor.calls[1][1] == [2, 2]
+    expected_order = "ORDER BY event_time DESC, id DESC LIMIT %s OFFSET %s"
+    assert expected_order in cursor.calls[0][0]
+    assert expected_order in cursor.calls[1][0]
+    assert returned == [connection, connection]
+
+
 def test_billing_rows_include_rate_based_cost_estimates(monkeypatch):
     defaults, override = _pricing()
     monkeypatch.setattr(
