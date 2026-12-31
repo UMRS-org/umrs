@@ -51,7 +51,9 @@ def validate_manifest(data: Any) -> dict[str, Any]:
     version = str(data.get("version") or "").strip()
     if not version:
         raise ManifestError(f"manifest {name!r} requires a version")
-    tools = _string_list(data.get("tools"), f"manifest {name!r} tools")
+    tools_label = f"manifest {name!r} tools"
+    tools = _string_list(data.get("tools"), tools_label)
+    _reject_duplicates(tools, tools_label)
     if not tools:
         raise ManifestError(f"manifest {name!r} requires at least one tool")
     caps_raw = _object(
@@ -72,16 +74,16 @@ def validate_manifest(data: Any) -> dict[str, Any]:
     network = _object(
         caps_raw.get("network", _MISSING), f"manifest {name!r} capabilities.network"
     )
-    caps["egress_allowlist"] = _string_list(
-        network.get("outbound"), f"manifest {name!r} capabilities.network.outbound"
-    )
+    egress_label = f"manifest {name!r} capabilities.network.outbound"
+    caps["egress_allowlist"] = _string_list(network.get("outbound"), egress_label)
+    _reject_duplicates(caps["egress_allowlist"], egress_label)
     fs = _object(
         caps_raw.get("filesystem", _MISSING),
         f"manifest {name!r} capabilities.filesystem",
     )
-    caps["readonly_mounts"] = _string_list(
-        fs.get("readonly"), f"manifest {name!r} capabilities.filesystem.readonly"
-    )
+    mounts_label = f"manifest {name!r} capabilities.filesystem.readonly"
+    caps["readonly_mounts"] = _string_list(fs.get("readonly"), mounts_label)
+    _reject_duplicates(caps["readonly_mounts"], mounts_label)
     caps["dangerous_tools"] = _dangerous_tools(caps_raw, tools, name)
     caps.update(_requires(caps_raw.get("requires"), name))
     return {"name": name, "version": version, "tools": tools, "capabilities": caps}
@@ -90,7 +92,8 @@ def validate_manifest(data: Any) -> dict[str, Any]:
 def _requires(raw: Any, name: str) -> dict[str, list[str]]:
     """``requires`` split by kind. A ``credential:`` entry whose key is not one
     plain word, or that is named twice, is refused: never read as another."""
-    entries = _string_list(raw, f"manifest {name!r} capabilities.requires")
+    label = f"manifest {name!r} capabilities.requires"
+    entries = _string_list(raw, label)
     credentials: list[str] = []
     for entry in entries:
         if not entry.startswith(CREDENTIAL_PREFIX):
@@ -103,6 +106,7 @@ def _requires(raw: Any, name: str) -> dict[str, list[str]]:
                 "named once"
             )
         credentials.append(key)
+    _reject_duplicates(entries, label)
     return {
         "requires": entries,
         "credentials": credentials,
@@ -141,16 +145,23 @@ def _dangerous_tools(
     approval = _object(
         caps_raw.get("approval", _MISSING), f"manifest {name!r} capabilities.approval"
     )
-    dangerous = _string_list(
-        approval.get("dangerous_tools"),
-        f"manifest {name!r} capabilities.approval.dangerous_tools",
-    )
+    label = f"manifest {name!r} capabilities.approval.dangerous_tools"
+    dangerous = _string_list(approval.get("dangerous_tools"), label)
     unknown = sorted(set(dangerous) - set(tools))
     if unknown:
         raise ManifestError(
             f"manifest {name!r} approval.dangerous_tools names tools absent from tools: {unknown}"
         )
+    _reject_duplicates(dangerous, label)
     return dangerous
+
+
+def _reject_duplicates(entries: list[str], label: str) -> None:
+    seen: set[str] = set()
+    for entry in entries:
+        if entry in seen:
+            raise ManifestError(f"{label} contains duplicate entry {entry!r}")
+        seen.add(entry)
 
 
 def _string_list(raw: Any, label: str) -> list[str]:
