@@ -28,7 +28,11 @@ from typing import Any
 import httpx
 
 from umrs.knowledge.access_scope import artifact_alive_predicate, visibility_predicate
-from umrs.knowledge.embedding_spaces import EmbeddingSpace
+from umrs.knowledge.embedding_spaces import (
+    CODE_MODALITY,
+    EmbeddingSpace,
+    EmbeddingSpaceError,
+)
 from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.text_embedder import embedding_space
 
@@ -300,6 +304,12 @@ def _scan(
             scan.merge(rows, variant, multi)
         return scan
     scan.space = ann.query_space(pool, model)
+    if spec.modality not in scan.space.modalities:
+        raise EmbeddingSpaceError(
+            CODE_MODALITY,
+            f"embedding space {scan.space.space_id!r} does not declare "
+            f"modality {spec.modality!r}",
+        )
     scan.in_scope, scan.stamp = _scope_count(pool, scan.space, spec)
     for variant, vector in enumerate(vectors):
         scan.merge(_ann_rows(pool, vector, scan.space, spec, limit), variant, multi)

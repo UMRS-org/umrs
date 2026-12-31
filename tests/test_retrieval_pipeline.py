@@ -626,9 +626,11 @@ def test_legacy_mode_returns_b0_ids_in_b0_order():
 # ── the dense lane ──────────────────────────────────────────────────────────
 
 
-def _space_pool(answers=(), *, model="m", dim=1):
+def _space_pool(answers=(), *, model="m", dim=1, modalities=("text",)):
     """A FakePool whose registry holds one active space for ``model``."""
-    return FakePool([(REGISTRY_MARKER, [registry_row("t_space", model, dim)]), *answers])
+    row = registry_row("t_space", model, dim)
+    row = (*row[:5], list(modalities), *row[6:])
+    return FakePool([(REGISTRY_MARKER, [row]), *answers])
 
 
 def _graph_scan():
@@ -672,7 +674,10 @@ def test_the_dense_read_is_an_hnsw_pool_re_sorted_exactly():
 
 def test_dense_lane_passes_spec_modality_to_candidate_and_scope_reads():
     pool = _space_pool(
-        [("SELECT count(*)", [(0, None)]), ("<=>", [])], model="m", dim=1
+        [("SELECT count(*)", [(0, None)]), ("<=>", [])],
+        model="m",
+        dim=1,
+        modalities=("image",),
     )
     lane = dense.dense_lane(pool, [[1.0]], "m", _spec(modality="image"), limit=5)
     assert lane.status == "ok"
