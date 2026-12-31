@@ -173,3 +173,70 @@ is_a: EX:2
     doc = parse_obo(text, ontology_id="mini")
     assert doc.terms[-1].parents == ("EX:1", "EX:2")
     assert ontology_from_obo(doc).subtype_of == (("EX:3", "EX:1"), ("EX:3", "EX:2"))
+
+
+def test_obo_subset_selects_requested_descendants():
+    text = """\
+idspace: EX http://example.org/EX_
+[Term]
+id: EX:0
+name: Ancestor
+[Term]
+id: EX:1
+name: Curated root
+is_a: EX:0
+[Term]
+id: EX:2
+name: First child
+is_a: EX:1
+[Term]
+id: EX:3
+name: Second child
+is_a: EX:1
+[Term]
+id: EX:4
+name: Shared descendant
+is_a: EX:2
+is_a: EX:3
+is_a: EX:6
+[Term]
+id: EX:5
+name: Unrelated
+[Term]
+id: EX:6
+name: External parent
+"""
+    doc = parse_obo(text, subset_root="EX:1")
+
+    terms = {term.term_id: term for term in doc.terms}
+    assert tuple(terms) == ("EX:1", "EX:2", "EX:3", "EX:4")
+    assert terms["EX:1"].parents == ()
+    assert terms["EX:4"].parents == ("EX:2", "EX:3")
+    assert all(
+        parent in terms
+        for term in doc.terms
+        for parent in term.parents
+    )
+    assert ontology_from_obo(doc).subtype_of == (
+        ("EX:2", "EX:1"),
+        ("EX:3", "EX:1"),
+        ("EX:4", "EX:2"),
+        ("EX:4", "EX:3"),
+    )
+
+
+def test_obo_subset_rejects_unknown_root_and_cycles():
+    with pytest.raises(OboParseError, match="unknown subset root 'EX:missing'"):
+        parse_obo(OBO, subset_root="EX:missing")
+
+    text = """\
+idspace: EX http://example.org/EX_
+[Term]
+id: EX:1
+is_a: EX:2
+[Term]
+id: EX:2
+is_a: EX:1
+"""
+    with pytest.raises(OboParseError, match="invalid OBO hierarchy:.*cycle"):
+        parse_obo(text, subset_root="EX:1")

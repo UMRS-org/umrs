@@ -429,6 +429,35 @@ def _source_bytes(text: str, limit: int) -> bytes:
     return encoded
 
 
+def _obo_subset(
+    doc: OntologyDoc,
+    root: str | None,
+    closure: dict[tuple[str, str], int],
+) -> OntologyDoc:
+    """Keep ``root`` and its descendants, with no links outside the subset."""
+    if root is None:
+        return doc
+    if root not in {term.term_id for term in doc.terms}:
+        _fail(f"unknown subset root {root!r}")
+    selected = {
+        descendant for (ancestor, descendant) in closure if ancestor == root
+    }
+    return replace(doc, terms=_obo_subset_terms(doc.terms, selected))
+
+
+def _obo_subset_terms(
+    terms: tuple[TermSpec, ...], selected: set[str]
+) -> tuple[TermSpec, ...]:
+    return tuple(
+        replace(
+            term,
+            parents=tuple(parent for parent in term.parents if parent in selected),
+        )
+        for term in terms
+        if term.term_id in selected
+    )
+
+
 def parse_obo(
     text: str,
     *,
@@ -440,13 +469,16 @@ def parse_obo(
     max_annotations: int | None = None,
     max_annotations_per_term: int | None = None,
     max_synonyms_per_term: int | None = None,
+    subset_root: str | None = None,
 ) -> OntologyDoc:
     """Parse bounded OBO text into an :class:`OntologyDoc`.
 
     ``source_iri`` and ``source_version`` are provenance supplied by the
     caller; the OBO header supplies fallbacks for the document identity.  The
     SHA-256 in ``doc.profile['source_sha256']`` covers ``text`` exactly as
-    supplied, including its line endings.
+    supplied, including its line endings.  When ``subset_root`` is a term id,
+    only that term and its transitive ``is_a`` descendants are returned, and
+    parent links to terms outside that subset are removed.
     """
     limits = _limits(
         max_source_bytes,
@@ -484,10 +516,10 @@ def parse_obo(
     except OntologyDocError as exc:
         raise OboParseError(str(exc)) from exc
     try:
-        build_closure(doc.terms)
+        closure = build_closure(doc.terms)
     except ClosureError as exc:
         raise OboParseError(f"invalid OBO hierarchy: {exc}") from exc
-    return doc
+    return _obo_subset(doc, subset_root, closure)
 
 
 def _obo_classes(doc: OntologyDoc) -> list[TermSpec]:
