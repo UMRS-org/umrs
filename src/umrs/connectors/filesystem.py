@@ -64,6 +64,8 @@ _DEFAULT_EXTENSIONS = {
 }
 
 _MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB default
+# Default per-sync document bound; an explicit null max_files stays unlimited.
+_DEFAULT_MAX_FILES = 1000
 
 
 def _is_before_checkpoint(mtime: datetime, checkpoint: SyncCheckpoint | None) -> bool:
@@ -148,7 +150,7 @@ class FilesystemConnector(Connector):
             for extension in config.settings.get("extensions", _DEFAULT_EXTENSIONS)
         }
         max_size = config.settings.get("max_file_size", _MAX_FILE_SIZE)
-        max_files = config.settings.get("max_files")
+        max_files = config.settings.get("max_files", _DEFAULT_MAX_FILES)
         emitted = 0
 
         for dirpath, _dirs, filenames in os.walk(root):
