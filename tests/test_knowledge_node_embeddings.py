@@ -9,20 +9,32 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+from umrs.knowledge.embedding_spaces import (
+    COLUMNS,
+    EmbeddingSpace,
+    UnregisteredEmbeddingModel,
+    space_to_row,
+)
 from umrs.knowledge.store import KnowledgeStore
 from umrs.migrations import get_migration_files
 
 
 class _Conn:
-    def __init__(self) -> None:
+    def __init__(self, spaces=()) -> None:
         self.executed: list[tuple] = []
         self.fetched: list[tuple] = []
+        self.registry_fetched: list[tuple] = []
+        self.spaces = list(spaces)
 
     async def execute(self, sql: str, *params: object) -> str:
         self.executed.append((sql, params))
         return "INSERT 0 1"
 
     async def fetch(self, sql: str, *params: object) -> list[dict]:
+        if "FROM knowledge_embedding_spaces" in sql:
+            self.registry_fetched.append((sql, params))
+            return self.spaces
         self.fetched.append((sql, params))
         if "query_id" in sql:
             return []
@@ -131,6 +143,74 @@ def test_nearest_node_ids_scopes_by_project_and_model():
     assert "e.model_name = $1" in sql and "n.project_id = $2" in sql
     assert params[0] == "e5-large" and params[1] == "spring8" and params[2] == 7
     assert rows == [("doc-1-chunk0", 0.01), ("doc-1-chunk1", 0.2)]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "registered_name", "expected_names"),
+    [
+        ("models/current", "models/current", "'models/current', 'models/legacy'"),
+        ("models/legacy", "models/current", "'models/current', 'models/legacy'"),
+        ("/srv/models/current", "current", "'current', 'models/legacy', '/srv/models/current'"),
+    ],
+)
+def test_nearest_node_ids_reads_registered_legacy_space_names(
+    model_name, registered_name, expected_names
+):
+    space = EmbeddingSpace(
+        space_id="canonical_test",
+        model_name=registered_name,
+        dimension=2,
+        legacy_names=("models/legacy",),
+    )
+    row = dict(zip(COLUMNS, space_to_row(space), strict=True))
+    conn = _Conn([row])
+    store = KnowledgeStore(_Pool(conn))
+    rows = _run(
+        store.nearest_node_ids(
+            [0.1, 0.2],
+            project_id="spring8",
+            model_name=model_name,
+            graph_id="graph-1",
+            modality="text",
+            limit=7,
+        )
+    )
+
+    assert rows == [("doc-1-chunk0", 0.01), ("doc-1-chunk1", 0.2)]
+    assert len(conn.registry_fetched) == 1
+    sql, params = conn.fetched[0]
+    normalized = " ".join(sql.split())
+    assert f"e.model_name IN ({expected_names}) AND e.modality = 'text'" in normalized
+    assert all(
+        fragment in normalized
+        for fragment in (
+            "(e.embedding)::vector(2)",
+            "($3::vector)::vector(2)",
+            "n.project_id = $1",
+            "($4::text[] IS NULL OR n.graph_id = ANY($4::text[]))",
+            "e.modality = $5",
+            "ORDER BY distance ASC",
+            "LIMIT $2",
+        )
+    )
+    assert params == ("spring8", 7, "[0.1,0.2]", ["graph-1"], "text")
+
+
+def test_nearest_node_ids_refuses_unregistered_model_before_vector_read():
+    space = EmbeddingSpace(space_id="canonical_test", model_name="models/current", dimension=2)
+    row = dict(zip(COLUMNS, space_to_row(space), strict=True))
+    conn = _Conn([row])
+    store = KnowledgeStore(_Pool(conn))
+
+    with pytest.raises(UnregisteredEmbeddingModel):
+        _run(
+            store.nearest_node_ids(
+                [0.1, 0.2], project_id="spring8", model_name="models/unknown"
+            )
+        )
+
+    assert len(conn.registry_fetched) == 1
+    assert conn.fetched == []
 
 
 def test_node_vector_reads_never_mix_modalities():
