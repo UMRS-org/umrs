@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -111,6 +112,7 @@ class _RegionCursor:
         self._pool.statements.append((statement, values))
         if statement.startswith("INSERT INTO catalog_regions"):
             self._upsert(values)
+            self._pool.rowcounts.append(self.rowcount)
         elif statement.startswith("SELECT ") and " FROM catalog_regions " in statement:
             self._list(statement, values)
         else:
@@ -176,12 +178,17 @@ class _RegionConnection:
     def commit(self) -> None:
         self._pool.commits += 1
 
+    def rollback(self) -> None:
+        self._pool.rollbacks += 1
+
 
 class _RegionPool:
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
         self.statements: list[tuple[str, tuple[Any, ...]]] = []
+        self.rowcounts: list[int] = []
         self.commits = 0
+        self.rollbacks = 0
 
     def getconn(self) -> _RegionConnection:
         return _RegionConnection(self)
@@ -197,7 +204,8 @@ def _assert_project_isolation(store: CatalogMetaStore, original: CatalogRegion) 
     assert store.list_regions(_PROJECT, _OBJECT_KEY) == [original]
 
     # A conflicting region_id cannot overwrite or expose the other project's row.
-    store.upsert_region(_region(attrs={"label": "foreign"}), _OTHER_PROJECT)
+    with pytest.raises(ValueError, match="region_id.*conflict"):
+        store.upsert_region(_region(attrs={"label": "foreign"}), _OTHER_PROJECT)
     assert store.list_regions(_PROJECT, _OBJECT_KEY) == [original]
     assert store.list_regions(_OTHER_PROJECT, _OBJECT_KEY) == [other]
 
@@ -218,7 +226,8 @@ def _assert_region_sql(pool: _RegionPool) -> None:
     assert "ON CONFLICT (region_id) DO UPDATE" in insert_sql
     assert "catalog_regions.project_id = EXCLUDED.project_id" in insert_sql
     assert "catalog_regions.derived_from_key = EXCLUDED.derived_from_key" in insert_sql
-    assert pool.commits == 5
+    # The rejected cross-project collision does not commit a transaction.
+    assert pool.commits == 4
 
 
 def _assert_region_ids(
@@ -300,6 +309,30 @@ def test_legacy_null_fragment_is_read_from_complete_coordinates() -> None:
 
     row["fragment"] = None
 
+    assert store.list_regions(_PROJECT, _OBJECT_KEY) == [original]
+
+
+def test_upsert_region_rejects_region_id_collision_without_overwriting() -> None:
+    pool = _RegionPool()
+    store = CatalogMetaStore(pool)
+    original = _region()
+    store.upsert_region(original, _PROJECT)
+    original_row = deepcopy(pool.rows[original.region_id])
+
+    conflicting = _region(
+        derived_from_key="other/media.mp4",
+        region_index=9,
+        time_start_s=20.0,
+        time_end_s=30.0,
+        attrs={"label": "collision"},
+    )
+    with pytest.raises(ValueError, match="region_id.*conflict"):
+        store.upsert_region(conflicting, _PROJECT)
+
+    assert pool.rowcounts == [1, 0]
+    assert pool.rollbacks == 1
+    assert pool.commits == 1
+    assert pool.rows == {original.region_id: original_row}
     assert store.list_regions(_PROJECT, _OBJECT_KEY) == [original]
 
 

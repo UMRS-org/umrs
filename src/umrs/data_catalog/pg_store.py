@@ -358,6 +358,11 @@ class CatalogMetaStore:
                 self._REGION_INSERT,
                 tuple(values[column] for column in self._REGION_COLUMNS),
             )
+            if cur.rowcount == 0:
+                conn.rollback()
+                raise ValueError(
+                    f"catalog region_id {region.region_id!r} conflicts with an existing region"
+                )
             conn.commit()
 
     def list_regions(
