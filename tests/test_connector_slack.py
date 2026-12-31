@@ -322,7 +322,8 @@ def test_slack_max_messages_stops_history_pagination(monkeypatch):
     ]
 
 
-def test_slack_max_messages_zero_is_unlimited(monkeypatch):
+def test_slack_zero_max_messages_uses_bounded_default(monkeypatch):
+    monkeypatch.setattr("umrs.connectors.slack._DEFAULT_MAX_MESSAGES", 2)
     connector = SlackConnector()
     config = _config()
     config.settings["channels"] = ["C1"]
@@ -334,15 +335,8 @@ def test_slack_max_messages_zero_is_unlimited(monkeypatch):
 
     monkeypatch.setattr(connector, "_api_get", _api_get)
 
-    assert [doc.content for doc in connector.fetch(config)] == [
-        "C1 first",
-        "C1 second",
-        "C1 third",
-    ]
-    assert calls == [
-        {"channel": "C1", "limit": "100"},
-        {"channel": "C1", "limit": "100", "cursor": "next-history"},
-    ]
+    assert [doc.content for doc in connector.fetch(config)] == ["C1 first", "C1 second"]
+    assert calls == [{"channel": "C1", "limit": "100"}]
 
 
 def test_slack_history_stops_on_repeated_cursor(monkeypatch):

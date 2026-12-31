@@ -28,6 +28,7 @@ from . import (
 logger = logging.getLogger(__name__)
 
 _SLACK_API = "https://slack.com/api"
+_DEFAULT_MAX_MESSAGES = 1000
 # Five default-sized conversations.list pages keep discovery bounded.
 _DEFAULT_MAX_CHANNELS = 1000
 
@@ -109,7 +110,9 @@ class SlackConnector(Connector):
         token = config.credentials["bot_token"]
         channels = config.settings.get("channels", [])
         include_threads = config.settings.get("include_threads", True)
-        max_messages = config.settings.get("max_messages", 1000)
+        max_messages = config.settings.get("max_messages", _DEFAULT_MAX_MESSAGES)
+        if max_messages == 0:
+            max_messages = _DEFAULT_MAX_MESSAGES
         max_channels = _validate_max_channels(
             config.settings.get("max_channels", _DEFAULT_MAX_CHANNELS)
         )
