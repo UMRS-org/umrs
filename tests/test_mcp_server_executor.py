@@ -560,6 +560,23 @@ async def test_an_unanswering_instance_fails_after_the_grace(site, tmp_path, age
     assert result.status == status
 
 
+@pytest.mark.asyncio
+async def test_an_attempt_without_a_start_time_does_not_get_unbounded_health_grace(
+    site, tmp_path
+) -> None:
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))  # bound, not listening: refused
+        port = closed.getsockname()[1]
+        podman, checker = _launched(site, tmp_path, port)
+        ref = f"mcp_server|id=mcp-1|instance=127.0.0.1:{port}"
+        attempt = _attempt(ref)
+        attempt.started_at = None
+        result = await checker().check_status(attempt, _job())
+    assert result.status == "failed"
+    assert result.exit_reason.startswith("mcp.instance_unhealthy:")
+    assert not podman.containers
+
+
 async def test_a_dead_instance_is_a_named_failure(site, tmp_path) -> None:
     podman, checker = _launched(site, tmp_path, 41231)
     ref = "mcp_server|id=mcp-1|instance=127.0.0.1:41231"

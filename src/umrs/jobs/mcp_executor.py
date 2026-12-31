@@ -429,7 +429,7 @@ def _not_running(state: McpInstanceState, recorded: str) -> AttemptCheckResult |
 def _in_grace(started_at: datetime | None) -> bool:
     """``started_at`` as the job store writes it: UTC, with or without a zone."""
     if started_at is None:
-        return True
+        return False
     if started_at.tzinfo is None:
         started_at = started_at.replace(tzinfo=timezone.utc)
     return datetime.now(timezone.utc) - started_at < START_GRACE
