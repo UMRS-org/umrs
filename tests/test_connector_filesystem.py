@@ -26,6 +26,36 @@ def _set_mtime(path, timestamp: float) -> None:
     os.utime(path, (timestamp, timestamp))
 
 
+def _write_files(root, filenames, timestamp: float) -> None:
+    for filename in filenames:
+        path = root / filename
+        path.write_text(filename, encoding="utf-8")
+        _set_mtime(path, timestamp)
+
+
+def _run_syncs(runner, config, ingested, count: int):
+    return [
+        runner.run(FilesystemConnector(), config, ingest=ingested.append)
+        for _ in range(count)
+    ]
+
+
+def _assert_capped_sync_result(reports, ingested) -> None:
+    assert [report.status for report in reports] == ["ok"] * 3
+    assert [document.source_id for document in ingested] == [
+        "a-first.txt",
+        "m-middle.txt",
+        "z-last.txt",
+    ]
+    assert len({document.source_id for document in ingested}) == 3
+
+
+def _assert_completed_state(state) -> None:
+    assert state.cursor == "filesystem:z-last.txt"
+    assert state.checkpoint_json["filesystem"]["complete"] is True
+    assert state.checkpoint_json["filesystem"]["position"] == "z-last.txt"
+
+
 def _content_hash(source_id: str, content: str) -> str:
     encoded_source_id = source_id.encode()
     return hashlib.sha256(
@@ -111,6 +141,39 @@ def test_filesystem_honors_max_files(tmp_path, monkeypatch):
     assert len(read_filenames) == 2
     assert {document.source_id for document in documents} == set(read_filenames)
     assert set(read_filenames) < filenames
+
+
+def test_filesystem_capped_sync_resumes_unprocessed_files(tmp_path, monkeypatch):
+    filenames = ["z-last.txt", "a-first.txt", "m-middle.txt"]
+    timestamp = 1_700_000_000
+    _write_files(tmp_path, filenames, timestamp)
+
+    def nonlexicographic_walk(root):
+        return [(str(root), [], filenames)]
+
+    monkeypatch.setattr(os, "walk", nonlexicographic_walk)
+    config = _config(tmp_path)
+    config.settings["max_files"] = 1
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+
+    reports = _run_syncs(runner, config, ingested, 3)
+
+    _assert_capped_sync_result(reports, ingested)
+    state = store.get(config.name)
+    _assert_completed_state(state)
+
+    # A completed traversal must not hide a later modification.
+    modified = tmp_path / "a-first.txt"
+    modified.write_text("modified", encoding="utf-8")
+    _set_mtime(modified, datetime.now(timezone.utc).timestamp() + 1)
+    report = runner.run(FilesystemConnector(), config, ingest=ingested.append)
+
+    assert report.status == "ok"
+    assert report.docs_synced == 1
+    assert [document.content for document in ingested].count("modified") == 1
+    assert len(ingested) == 4
 
 
 def test_filesystem_default_max_files_bounds_results(tmp_path):
