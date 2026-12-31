@@ -674,6 +674,35 @@ def test_lineage_depth_four_cycles_and_graph_misses(monkeypatch: Any) -> None:
     _assert_lineage_anonymous_refused(monkeypatch)
 
 
+def test_lineage_marks_frontier_cap_as_truncated(monkeypatch: Any) -> None:
+    monkeypatch.setattr("umrs.knowledge.agent_lineage.FRONTIER_MAX", 2)
+    nodes = [
+        _node("n-center"),
+        _node("n-child-0"),
+        _node("n-child-1"),
+        _node("n-child-2"),
+    ]
+    edges = [
+        _prov_edge("e-child-0", "n-child-0", "n-center"),
+        _prov_edge("e-child-1", "n-child-1", "n-center"),
+        _prov_edge("e-child-2", "n-child-2", "n-center"),
+    ]
+    client = _lineage_client(monkeypatch, nodes, edges)
+
+    response = _lineage_get(client, direction="descendants", max_depth=1)
+
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert [entry["node"]["id"] for entry in page["tree"]] == [
+        "n-center",
+        "n-child-0",
+        "n-child-1",
+    ]
+    assert [entry["depth"] for entry in page["tree"]] == [0, 1, 1]
+    assert page["truncated"] is True
+    assert page["omitted"] == 1
+
+
 def test_lineage_response_is_utf8_capped_and_deterministic(monkeypatch: Any) -> None:
     nodes = [_node("n-center")]
     edges = []
