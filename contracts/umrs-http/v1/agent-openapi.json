@@ -1382,6 +1382,9 @@
             "title": "Artifacts",
             "type": "array"
           },
+          "attribution": {
+            "$ref": "#/components/schemas/ReceiptAttribution"
+          },
           "build": {
             "anyOf": [
               {
@@ -1392,6 +1395,17 @@
               }
             ],
             "description": "Only for a native_build job that has ended"
+          },
+          "cancellation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReceiptCancellation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "null when the job is not cancelled or kept no record"
           },
           "commit_attempt": {
             "anyOf": [
@@ -1545,6 +1559,18 @@
               }
             ],
             "title": "Attempts"
+          },
+          "cancel_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a cancelled job (ADR-139 D-5), how far its cancel got: cancel_requested (the work may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler's accounting reports the job cancelled, or the work never reached a scheduler). Null for a job that was not cancelled and when it is not known. Only the read of one job fills it; the rows of a job list leave it null.",
+            "title": "Cancel State"
           },
           "commit_attempt_id": {
             "anyOf": [
@@ -2407,6 +2433,174 @@
           "backend"
         ],
         "title": "ReceiptAttempt",
+        "type": "object"
+      },
+      "ReceiptAttribution": {
+        "description": "Who started the job, as the server recorded it (ADR-139 D-6).",
+        "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "enum": [
+                  "user",
+                  "agent"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "agent: the server recorded an agent marker. user: a plan commit or a job type the server stamps, with no agent marker. null: nothing was recorded",
+            "title": "Actor"
+          },
+          "approved_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The person whose approval a plan commit verified; null without one, and for a job no plan commit provably started",
+            "title": "Approved By"
+          },
+          "plan_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The plan whose commit started the job; null otherwise",
+            "title": "Plan Id"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The session that named this job as its own",
+            "title": "Session Id"
+          }
+        },
+        "title": "ReceiptAttribution",
+        "type": "object"
+      },
+      "ReceiptCancellation": {
+        "description": "The job's cancel record, as stored (ADR-139 D-5).",
+        "properties": {
+          "acknowledged_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledged At"
+          },
+          "actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor"
+          },
+          "confirmed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed At"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The requester's reason, at most 500 characters",
+            "title": "Reason"
+          },
+          "requested_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested At"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "scheduler_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scheduler Job Id"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "cancel_requested, cancel_acknowledged or cancelled",
+            "title": "State"
+          },
+          "witness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What confirmed the end; null while nothing has",
+            "title": "Witness"
+          }
+        },
+        "title": "ReceiptCancellation",
         "type": "object"
       },
       "ReceiptKnowledgeJob": {
@@ -3599,7 +3793,7 @@
                 "type": "null"
               }
             ],
-            "description": "In the answer to a cancel (ADR-139 D-5), what is known at answer time: cancel_requested (work of the run may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler reports the jobs cancelled, or none reached a scheduler)",
+            "description": "In the answer to a cancel and in the status of a run whose cancel was requested (ADR-139 D-5), what is known at answer time: cancel_requested (work of the run may still run), cancel_acknowledged (the scheduler accepted the cancel; the end is not confirmed) or cancelled (the scheduler reports the jobs cancelled, or none reached a scheduler). Absent from the status of a run that only its durable job still describes",
             "title": "Cancel State"
           },
           "chunks": {
@@ -5481,7 +5675,7 @@
     },
     "/umrs/jobs/{job_id}/receipt": {
       "get": {
-        "description": "ADR-105 D-10: the job, its commit attempt's stored outputs (and whether each is ingested), its artifact-registry and a2l rows, and the knowledge ingest and understand jobs it chained, joined at read time. References only (ids, URIs, hashes), never content; a section that cannot be read is named in warnings. A native build adds `build`: what was signed, what UMRS recorded and what the job itself reported, kept apart; the last is the job's own word. Another user's job answers 404 like an unknown id.",
+        "description": "ADR-105 D-10: the job, its commit attempt's stored outputs (and whether each is ingested), its artifact-registry and a2l rows, and the knowledge ingest and understand jobs it chained, joined at read time. References only (ids, URIs, hashes), never content; a section that cannot be read is named in warnings. A native build adds `build`: what was signed, what UMRS recorded and what the job itself reported, kept apart; the last is the job's own word. ADR-139 D-6: who started the job (an approver and plan id only for a job a plan commit provably started and no retry or reproduce started again; a warning says why one is not shown) and the stored cancel record. Another user's job answers 404 like an unknown id.",
         "operationId": "job_receipt",
         "parameters": [
           {

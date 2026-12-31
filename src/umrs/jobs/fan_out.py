@@ -58,6 +58,25 @@ RUNS_ON = """
 
 _HAS_BLOCK = "jsonb_typeof(spec->'_fan_out') = 'object'"
 
+#: ``spec.origin`` key of the time an explicit retry (``JobStore.retry_job``:
+#: the reproduce and retry routes, a family's retry) started an approved job
+#: again. The approval of a plan commit covers the job's first start only, so
+#: the job receipt stops showing the approver once this is there (ADR-139 D-6).
+RESTARTED_AT_KEY = "restarted_at"
+
+#: Merge the mark into ``spec.origin`` (its other keys stay) of the rows that
+#: carry an approval; no other row is written.
+_MARK_RESTARTED_SQL = """
+    UPDATE jobs SET spec = jsonb_set(
+        spec,
+        '{origin}',
+        (CASE WHEN jsonb_typeof(spec->'origin') = 'object'
+              THEN spec->'origin' ELSE '{}'::jsonb END)
+        || jsonb_build_object(%s::text, %s::text)
+    )
+    WHERE job_id = ANY(%s) AND spec ? 'approved_by'
+"""
+
 Row = dict[str, Any]
 
 
@@ -294,7 +313,8 @@ def _end_attempts(cur: Any, rows: list[Row], reason: str) -> None:
 
 def _requeue_rows(cur: Any, job_ids: list[str], status: str) -> list[str]:
     """Set the failed and cancelled jobs among *job_ids* to *status*, with a
-    new budget of tries; their ids."""
+    new budget of tries; their ids. Those that carry an approval are marked
+    as started again (:data:`RESTARTED_AT_KEY`)."""
     now = _now()
     cur.execute(
         f"""
@@ -313,6 +333,10 @@ def _requeue_rows(cur: Any, job_ids: list[str], status: str) -> list[str]:
     requeued = [row["job_id"] for row in cur.fetchall()]
     if requeued:
         renew_tries(cur, requeued)
+        # In the requeue's own transaction: a restart that cannot be marked
+        # does not happen, so no restarted work keeps showing an approver.
+        at = now.replace(tzinfo=timezone.utc).isoformat()
+        cur.execute(_MARK_RESTARTED_SQL, (RESTARTED_AT_KEY, at, requeued))
     return requeued
 
 
@@ -410,6 +434,7 @@ def retry_family(conn: Any, job_id: str) -> str | None:
 
 
 __all__ = [
+    "RESTARTED_AT_KEY",
     "blocked_children",
     "cancel_family",
     "cancel_reason",

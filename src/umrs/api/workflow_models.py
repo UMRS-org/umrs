@@ -230,11 +230,13 @@ class WorkflowExecution(_OpenModel):
     cancel_state: str | None = Field(
         default=None,
         description=(
-            "In the answer to a cancel (ADR-139 D-5), what is known at answer "
+            "In the answer to a cancel and in the status of a run whose "
+            "cancel was requested (ADR-139 D-5), what is known at answer "
             "time: cancel_requested (work of the run may still run), "
             "cancel_acknowledged (the scheduler accepted the cancel; the end "
             "is not confirmed) or cancelled (the scheduler reports the jobs "
-            "cancelled, or none reached a scheduler)"
+            "cancelled, or none reached a scheduler). Absent from the status "
+            "of a run that only its durable job still describes"
         ),
     )
     identity_provenance: str | None = None

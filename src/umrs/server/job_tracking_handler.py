@@ -352,16 +352,81 @@ KNOWLEDGE_WRITING_JOB_TYPES = frozenset(
 def stamp_origin_actor(job_type: Any, spec: dict[str, Any], actor: Any) -> None:
     """Record who submits a knowledge-writing job: ``spec.origin_actor`` is
     ``agent``, or absent for the person (ADR-118 D-7). A client's own value is
-    kept only when it claims less (``agent``). Other job types are untouched:
-    the field would split their idempotency key. Shared by the HTTP and ZMQ
-    submits and the workflow run."""
+    kept only when it claims less (``agent``). Other job types get no stamp
+    (the field would split their idempotency key), and a value their client
+    put there is removed: ``spec.origin_actor`` is the server's word for every
+    job type, because the job receipt shows it (ADR-139 D-6). Shared by the
+    HTTP and ZMQ submits and the workflow run."""
     from umrs.knowledge.actors import AGENT_ACTOR, normalize_actor
 
+    claimed = spec.pop("origin_actor", None)
     if str(getattr(job_type, "value", job_type)) not in KNOWLEDGE_WRITING_JOB_TYPES:
         return
-    claimed = spec.pop("origin_actor", None)
     if AGENT_ACTOR in (normalize_actor(actor), normalize_actor(claimed)):
         spec["origin_actor"] = AGENT_ACTOR
+
+
+#: The spec key of the seal a script plan's commit puts on its job
+#: (``api.job_plans.commit_seal``).
+COMMIT_SEAL_KEY = "plan_commit_seal"
+
+#: Spec keys that only a plan commit writes: the verified approver and the
+#: commit's seal. The job receipt shows them as evidence (ADR-139 D-6), so a
+#: spec a client sent never keeps them.
+COMMIT_ONLY_SPEC_KEYS = ("approved_by", COMMIT_SEAL_KEY)
+
+
+#: Every spec key the server adds to the spec a script plan described: who
+#: asked (``origin_actor``, ``origin``) and the commit-only keys. The planned
+#: spec is the stored one without them (:func:`planned_spec`).
+SERVER_SPEC_STAMPS = ("origin_actor", "origin", *COMMIT_ONLY_SPEC_KEYS)
+
+#: What a client's idempotency key may not begin with.
+PLAN_KEY_REFUSAL = (
+    "an idempotency_key that begins with the plan id prefix is the server's: "
+    "a plan id keys only the job its commit starts"
+)
+
+
+def planned_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """*spec* as its plan described it: without :data:`SERVER_SPEC_STAMPS`."""
+    return {key: spec[key] for key in spec if key not in SERVER_SPEC_STAMPS}
+
+
+def is_plan_key(idempotency_key: Any) -> bool:
+    """*idempotency_key* is shaped like a plan id (``plan_id_for``). Only a
+    plan commit keys a job so: a client that could would hold a row ready
+    for a later commit of that plan to adopt (ADR-139 D-6)."""
+    from umrs.workflow_plans import PLAN_ID_PREFIX
+
+    return str(idempotency_key or "").startswith(PLAN_ID_PREFIX)
+
+
+def _client_idempotency_key(payload: dict[str, Any], internal: bool) -> Any:
+    """The key of a ZMQ submit. The internal submit of a workflow run may
+    carry its plan's id; a client's key may not look like one."""
+    key = payload.get("idempotency_key")
+    if not internal and is_plan_key(key):
+        raise ValueError(PLAN_KEY_REFUSAL)
+    return key
+
+
+def strip_commit_stamps(spec: dict[str, Any]) -> None:
+    """Remove what only a plan commit may write from a spec a client sent
+    (:data:`COMMIT_ONLY_SPEC_KEYS`), before the job is stored: a person who
+    creates a job directly cannot name an approver for it."""
+    for key in COMMIT_ONLY_SPEC_KEYS:
+        spec.pop(key, None)
+
+
+def _stamp_submitted_spec(job_type: Any, spec: dict[str, Any], internal: bool) -> None:
+    """The stamps of the ZMQ submit. A client's spec loses the commit-only
+    keys; the internal submit carries the spec the server built for a
+    workflow run, whose approver the commit route verified. The ZMQ lane
+    names no actor: a client may only say "agent"."""
+    if not internal:
+        strip_commit_stamps(spec)
+    stamp_origin_actor(job_type, spec, None)
 
 
 def _raise_for_spec_save(job_type: JobType, spec: Any) -> None:
@@ -617,14 +682,13 @@ class DurableJobCommandBackend:
             _raise_for_spec_project(job_type, spec, project_id)
             _raise_for_spec_save(job_type, spec)
             _raise_for_spec_venue(spec, self._job_store)
-            # The ZMQ lane names no actor: a client may only say "agent".
-            stamp_origin_actor(job_type, spec, None)
+            _stamp_submitted_spec(job_type, spec, internal)
             priority = int(payload.get("priority", 0))
             max_attempts = int(payload.get("max_attempts", 3))
             restart_policy = _parse_restart_policy(
                 payload.get("restart_policy", "on_crash")
             )
-            idempotency_key = payload.get("idempotency_key")
+            idempotency_key = _client_idempotency_key(payload, internal)
 
             job_id = self._job_store.create_job(
                 project_id=project_id,

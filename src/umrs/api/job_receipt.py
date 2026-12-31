@@ -13,6 +13,52 @@ hashes), never content, so a tool can hand an agent a receipt instead of a
 blob. Each section degrades on its own: a store that cannot be read becomes
 a named warning and an empty section, never a failed receipt.
 
+ADR-139 D-6 (2026-12-31) extends the same receipt, with no second store,
+by who started the job (``attribution``) and how far a cancel got
+(``cancellation``). Both are read from what the server stamped on the durable
+job and its attempts, never from the headers of the receipt request. Each is
+a section like the joined ones: one that cannot be read is empty and named in
+a warning, never a failed receipt.
+
+``attribution`` shows an approver and a plan id only for a job that a plan
+commit provably started (:func:`_commit_proof`), which needs a plan id as the
+job's key and one of two proofs.
+
+* A ``workflow_run`` job. Its trust rests on the type being server-only on
+  both create paths: ``api.jobs._enforce_client_job_types`` refuses it on
+  ``POST /umrs/jobs`` (fan-out children included) and
+  ``job_tracking_handler._check_submit_surface`` on the ZMQ client submit.
+  The server builds its spec and chooses its key, so runs are not sealed and
+  runs stored before this change keep their approver.
+* A script job that carries the commit's seal (``job_plans.commit_seal``),
+  an HMAC under the server's key over the job's project, user, plan id,
+  stamped attribution and planned spec.
+
+A job created directly satisfies neither, whatever its body claimed: the
+create routes remove an approver and a seal from a client's spec and refuse a
+key shaped like a plan id, and a row stored before they did has no valid
+seal. What is not shown is named in a warning with its cause: a script job
+without a seal (committed before 2026-12-31, or not by a commit), a seal that
+does not verify (the row was changed, or the server's signing key changed: a
+server without ``UMRS_SECRET_KEY`` signs with a per-process key), a copy or
+part of an approved run under another key, and a job that an explicit retry
+or reproduce started again (``fan_out.RESTARTED_AT_KEY``): the approval
+covered its first start. An automatic retry under the job's restart policy
+is that same approved start. What is not known is null, never guessed. The
+session id is the one the calling session named for its own job
+(client-asserted lineage).
+
+``cancellation`` is the cancel record of ``jobs.cancel_record`` as the cancel
+left it on the attempt it ended, state and witness as stored. Only text is
+served: a field that holds anything else is null and named in a warning, and
+the requester's reason is cut at 500 characters. A cancelled job with no
+record on that attempt, or with one that names no known state, gets null and
+a warning, not a made-up record. For a workflow run this is the run's own
+record; the scheduler cancels of its steps live in the run's execution record
+and are not read here. ``requested_by`` is the user id of who asked, which
+the job's owner already reads in the attempt metrics of
+``GET /umrs/jobs/{id}``.
+
 Access is the job's own (owner or admin, ``_enforce_job_access``): another
 user's or another project's job answers 404 like an unknown id, and every
 joined row is further bound to the job's project. The route is the same in
@@ -22,19 +68,25 @@ server's own database through the job store's pool.
 
 from __future__ import annotations
 
+import hmac
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from umrs_protocol import result_manifest as rm
 
+from ..jobs.cancel_record import CANCEL_KEY, at_cancel
+from ..jobs.cancel_record import STATES as CANCEL_STATES
+from ..jobs.job_events import valid_session_id
 from ..jobs.models import Job, JobAttempt
 from ..jobs.store import JobNotFoundError, JobStore
+from ..knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR, normalize_actor
 from ..pipeline_sdk.staged_s3 import split_s3_ref
 from ..shared.storage.s3_config import get_s3_config
+from ..workflow_plans import PLAN_ID_PREFIX
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -116,6 +168,52 @@ class BuildReceipt(BaseModel):
     reported_by_job: dict[str, Any] | None = None
 
 
+class ReceiptAttribution(BaseModel):
+    """Who started the job, as the server recorded it (ADR-139 D-6)."""
+
+    actor: Literal["user", "agent"] | None = Field(
+        None,
+        description=(
+            "agent: the server recorded an agent marker. user: a plan commit "
+            "or a job type the server stamps, with no agent marker. null: "
+            "nothing was recorded"
+        ),
+    )
+    session_id: str | None = Field(
+        None, description="The session that named this job as its own"
+    )
+    approved_by: str | None = Field(
+        None,
+        description=(
+            "The person whose approval a plan commit verified; null without "
+            "one, and for a job no plan commit provably started"
+        ),
+    )
+    plan_id: str | None = Field(
+        None, description="The plan whose commit started the job; null otherwise"
+    )
+
+
+class ReceiptCancellation(BaseModel):
+    """The job's cancel record, as stored (ADR-139 D-5)."""
+
+    state: str | None = Field(
+        None, description="cancel_requested, cancel_acknowledged or cancelled"
+    )
+    requested_at: str | None = None
+    requested_by: str | None = None
+    actor: str | None = None
+    reason: str | None = Field(
+        None, description="The requester's reason, at most 500 characters"
+    )
+    scheduler_job_id: str | None = None
+    acknowledged_at: str | None = None
+    confirmed_at: str | None = None
+    witness: str | None = Field(
+        None, description="What confirmed the end; null while nothing has"
+    )
+
+
 class JobReceiptResponse(BaseModel):
     """A job's results as references (ADR-105 D-10)."""
 
@@ -133,6 +231,10 @@ class JobReceiptResponse(BaseModel):
     a2l_artifacts: list[ReceiptA2LArtifact] = Field(default_factory=list)
     knowledge_jobs: list[ReceiptKnowledgeJob] = Field(default_factory=list)
     knowledge_artifact_ids: list[str] = Field(default_factory=list)
+    attribution: ReceiptAttribution = Field(default_factory=ReceiptAttribution)
+    cancellation: ReceiptCancellation | None = Field(
+        None, description="null when the job is not cancelled or kept no record"
+    )
     warnings: list[ReceiptWarning] = Field(default_factory=list)
     build: BuildReceipt | None = Field(
         None, description="Only for a native_build job that has ended"
@@ -283,7 +385,7 @@ def _outputs(attempt: JobAttempt | None) -> list[ReceiptOutput]:
 
 
 def _spec_text(job: Job, key: str) -> str | None:
-    value = (job.spec or {}).get(key)
+    value = job.spec.get(key) if isinstance(job.spec, dict) else None
     return value if isinstance(value, str) and value else None
 
 
@@ -413,7 +515,11 @@ def _pipeline_object_ref(artifact: dict[str, Any]) -> tuple[str, str] | None:
 
 def _pipeline_checksum(artifact: dict[str, Any]) -> rm.Checksum | None:
     """Describe a recorded digest without claiming a fresh verification."""
-    value = artifact.get("content_hash") or artifact.get("sha256") or artifact.get("checksum")
+    value = (
+        artifact.get("content_hash")
+        or artifact.get("sha256")
+        or artifact.get("checksum")
+    )
     if not isinstance(value, str) or not value:
         return None
     algorithm = artifact.get("checksum_algorithm") or "sha256"
@@ -444,9 +550,7 @@ def _pipeline_outputs(
     return outputs, warnings
 
 
-def _pipeline_output(
-    artifact: dict[str, Any], ref: tuple[str, str]
-) -> rm.OutputEntry:
+def _pipeline_output(artifact: dict[str, Any], ref: tuple[str, str]) -> rm.OutputEntry:
     """Build one output using only fields recorded with the artifact."""
     size = artifact.get("size_bytes")
     if not isinstance(size, int) or isinstance(size, bool) or size < 0:
@@ -559,10 +663,183 @@ def _build(attempt: JobAttempt | None) -> BuildReceipt | None:
         return None
 
 
+# ── attribution and cancellation (ADR-139 D-6) ──────────────────────────────
+
+_NOT_A_COMMIT = (
+    "an approval is recorded on this job, but no plan commit started it; "
+    "it is not shown"
+)
+_NO_SEAL = (
+    "this script job has a plan id as its key and no seal: committed before "
+    "the server sealed commits (2026-12-31), or not by a commit; its plan and "
+    "approval are not shown"
+)
+_BAD_SEAL = (
+    "this script job is keyed by a plan id, but the seal does not verify: the "
+    "stored attribution was changed, or the server's signing key changed "
+    "since the commit; its plan and approval are not shown"
+)
+_COPY_OF_RUN = (
+    "a copy or part of an approved run; the approval is on the run it came from"
+)
+_RESTARTED = (
+    "this job was started again by a retry or a reproduce after its approval; "
+    "the approval of its first start is not shown"
+)
+_NO_CANCEL_RECORD = "no cancel record is stored on the attempt this cancel ended"
+_UNUSABLE_CANCEL_RECORD = (
+    "the cancel record stored on the attempt this cancel ended names no known "
+    "state; it is not shown"
+)
+#: Characters of a cancel reason the receipt serves.
+REASON_LIMIT = 500
+
+
+def _spec(job: Job) -> dict[str, Any]:
+    """The job's spec; an empty one for a stored value that is no object."""
+    return job.spec if isinstance(job.spec, dict) else {}
+
+
+def _seal_refusal(job: Job) -> str | None:
+    """Why the seal of a plan-keyed script *job* proves no commit; None when
+    it is the one a commit computed for this row."""
+    from ..server.job_tracking_handler import COMMIT_SEAL_KEY
+    from .job_plans import commit_seal
+
+    carried = _spec_text(job, COMMIT_SEAL_KEY)
+    if carried is None:
+        return _NO_SEAL
+    expected = commit_seal(job.project_id, job.user_id, job.idempotency_key, _spec(job))
+    same = hmac.compare_digest(carried.encode("utf-8"), expected.encode("utf-8"))
+    return None if same else _BAD_SEAL
+
+
+def _commit_proof(job: Job) -> tuple[bool, str | None]:
+    """Whether a plan commit provably started *job*, and when not, the reason
+    worth a warning (None: nothing is withheld). The key alone proves nothing
+    (it only has to look like a plan id), so it counts only with evidence a
+    direct create cannot produce: the job type ``workflow_run``, which only
+    the server's trigger path creates and keys, or the commit's seal on a
+    script job. A plan-keyed script job without that proof always gets a
+    reason, with or without a stored approver: its unknown is not silent."""
+    planned = (job.idempotency_key or "").startswith(PLAN_ID_PREFIX)
+    kind = _status(job.job_type)
+    if kind == "workflow_run" and planned:
+        return True, None
+    if kind == "hpc_script" and planned:
+        why = _seal_refusal(job)
+        return why is None, why
+    if _spec_text(job, "approved_by") is None:
+        return False, None
+    return False, _COPY_OF_RUN if kind == "workflow_run" else _NOT_A_COMMIT
+
+
+def _restarted(job: Job) -> bool:
+    """An explicit retry or reproduce started *job* again after its commit."""
+    from ..jobs.fan_out import RESTARTED_AT_KEY
+
+    origin = _spec(job).get("origin")
+    return isinstance(origin, dict) and RESTARTED_AT_KEY in origin
+
+
+def _actor(job: Job, committed: bool) -> str | None:
+    """``agent`` when the server's stamp says so (the one actor rule,
+    ``normalize_actor``). ``user`` only where the server decides the actor
+    and stamped none: a committed plan, or a job type the create routes
+    stamp. For any other directly created job the server records no actor,
+    and the receipt does not call an unrecorded sender a person."""
+    from ..server.job_tracking_handler import KNOWLEDGE_WRITING_JOB_TYPES
+
+    if normalize_actor(_spec(job).get("origin_actor")) == AGENT_ACTOR:
+        return AGENT_ACTOR
+    decided = committed or _status(job.job_type) in KNOWLEDGE_WRITING_JOB_TYPES
+    return HUMAN_ACTOR if decided and job.user_id else None
+
+
+def _session_id(job: Job) -> str | None:
+    origin = _spec(job).get("origin")
+    if not isinstance(origin, dict):
+        return None
+    return valid_session_id(origin.get("session_id"))
+
+
+def _attribution(job: Job) -> tuple[ReceiptAttribution, list[ReceiptWarning]]:
+    proven, why = _commit_proof(job)
+    approved_by = _spec_text(job, "approved_by") if proven else None
+    if approved_by and _restarted(job):
+        approved_by, why = None, _RESTARTED
+    shown = ReceiptAttribution(
+        actor=_actor(job, proven),
+        session_id=_session_id(job),
+        approved_by=approved_by,
+        plan_id=job.idempotency_key if proven else None,
+    )
+    return shown, _warnings("attribution", why)
+
+
+def _warnings(section: str, reason: str | None) -> list[ReceiptWarning]:
+    return [ReceiptWarning(section=section, reason=reason)] if reason else []
+
+
+def _cancel_fields(record: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """The record's fields that are text, and a note that names the others.
+    A stored value of another type is not turned into text: what it holds
+    was never meant for a reader."""
+    names = list(ReceiptCancellation.model_fields)
+    odd = [n for n in names if not isinstance(record.get(n), (str, type(None)))]
+    fields = {n: record.get(n) or None for n in names if n not in odd}
+    if fields.get("reason"):
+        fields["reason"] = fields["reason"][:REASON_LIMIT]
+    note = f"not text, shown as null: {', '.join(odd)}" if odd else None
+    return fields, note
+
+
+def _cancel_record(store: JobStore, job: Job) -> Any:
+    """What is stored as the record on the attempt this cancel ended."""
+    ended = at_cancel(job, store.get_attempts_for_job(job.job_id)).ended
+    metrics = getattr(ended, "metrics", None)
+    return metrics.get(CANCEL_KEY) if isinstance(metrics, dict) else None
+
+
+def _cancellation(
+    store: JobStore, job: Job
+) -> tuple[ReceiptCancellation | None, list[ReceiptWarning]]:
+    """The record on the attempt this cancel ended (``at_cancel``), field by
+    field as stored. Nothing is derived: a state is never read from a time,
+    and a record without a known state is not shown at all."""
+    if _status(job.status) != "cancelled":
+        return None, []
+    record = _cancel_record(store, job)
+    if not isinstance(record, dict) or not record:
+        return None, _warnings("cancellation", _NO_CANCEL_RECORD)
+    if record.get("state") not in CANCEL_STATES:
+        return None, _warnings("cancellation", _UNUSABLE_CANCEL_RECORD)
+    fields, note = _cancel_fields(record)
+    return ReceiptCancellation(**fields), _warnings("cancellation", note)
+
+
+def _section(name: str, read: Callable[[], tuple], empty: Any) -> tuple:
+    """One of the two sections above, degraded like a joined one: a read
+    that raises gives the empty section and a warning that names it."""
+    try:
+        return read()
+    except Exception as exc:  # noqa: BLE001 — one section, named
+        logger.warning("job receipt section %s unreadable: %s", name, exc)
+        return empty, _warnings(name, type(exc).__name__)
+
+
 def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
     """The receipt of a job the caller may read."""
     built = _build_attempt(store, job)
     attempt = _commit_attempt(store, job)
+    attribution, unshown = _section(
+        "attribution", lambda: _attribution(job), ReceiptAttribution()
+    )
+    cancellation, unkept = _section(
+        "cancellation", lambda: _cancellation(store, job), None
+    )
+    joined = _joined(store, job)
+    joined["warnings"] = [*joined["warnings"], *unshown, *unkept]
     return JobReceiptResponse(
         build=_build(built),
         job_id=job.job_id,
@@ -575,7 +852,9 @@ def build_receipt(store: JobStore, job: Job) -> JobReceiptResponse:
         commit_attempt=_attempt_view(attempt) if attempt else None,
         result_manifest=_result_manifest(job, attempt),
         outputs=_outputs(attempt or built),
-        **_joined(store, job),
+        attribution=attribution,
+        cancellation=cancellation,
+        **joined,
     )
 
 
@@ -605,7 +884,11 @@ def register(router: APIRouter) -> None:
             "time. References only (ids, URIs, hashes), never content; a section "
             "that cannot be read is named in warnings. A native build adds "
             "`build`: what was signed, what UMRS recorded and what the job itself "
-            "reported, kept apart; the last is the job's own word. Another "
+            "reported, kept apart; the last is the job's own word. ADR-139 D-6: who "
+            "started the job (an approver and plan id only for a job a plan "
+            "commit provably started and no retry or reproduce started "
+            "again; a warning says why one is not shown) and the stored "
+            "cancel record. Another "
             "user's job answers 404 like an unknown id."
         ),
     )

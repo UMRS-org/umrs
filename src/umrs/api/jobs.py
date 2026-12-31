@@ -562,6 +562,18 @@ class JobResponse(BaseModel):
 
     # Included in detail view
     attempts: list[AttemptResponse] | None = None
+    cancel_state: str | None = Field(
+        default=None,
+        description=(
+            "For a cancelled job (ADR-139 D-5), how far its cancel got: "
+            "cancel_requested (the work may still run), cancel_acknowledged "
+            "(the scheduler accepted the cancel; the end is not confirmed) or "
+            "cancelled (the scheduler's accounting reports the job cancelled, "
+            "or the work never reached a scheduler). Null for a job that was "
+            "not cancelled and when it is not known. Only the read of one job "
+            "fills it; the rows of a job list leave it null."
+        ),
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -719,6 +731,25 @@ def _job_to_response(job: Job, include_attempts: bool = False) -> JobResponse:
     )
 
 
+def _job_cancel_state(job: Job, attempts: list[JobAttempt]) -> str | None:
+    """How far the cancel of *job* got (ADR-139 D-5), from the cancel record
+    in the metrics of the attempt the cancel ended; None for a job that is
+    not cancelled, and for one whose attempt holds no record (it was
+    cancelled before records were kept, or the record could not be written).
+    A job that had no attempt to end has no stored record: it is what the
+    record rule says of its attempts (``cancel_record.for_job``)."""
+    from ..jobs.cancel_record import CANCEL_KEY, STATES, at_cancel, for_job
+
+    if job.status != JobStatus.CANCELLED:
+        return None
+    seen = at_cancel(job, attempts)
+    record = for_job(job, None, seen)
+    if seen.ended is not None:
+        record = (seen.ended.metrics or {}).get(CANCEL_KEY)
+    state = record.get("state") if isinstance(record, dict) else None
+    return state if state in STATES else None
+
+
 def _attempt_to_response(attempt: JobAttempt) -> AttemptResponse:
     """Convert JobAttempt model to response."""
     return AttemptResponse(
@@ -868,6 +899,7 @@ async def create_job(
         _enforce_own_site_venue(
             job_type, spec, request.fan_out_jobs, getattr(store, "site_name", "")
         )
+        _refuse_plan_key(request.idempotency_key)
 
         create_method = (
             store.create_fan_out_graph if request.fan_out_jobs else store.create_job
@@ -1181,10 +1213,13 @@ def _stamp_origin_actors(
     actor: str,
 ) -> None:
     """``job_tracking_handler.stamp_origin_actor`` on the parent's spec and on
-    every fan-out child's (ADR-118 D-7). A child's spec must be an object: the
+    every fan-out child's (ADR-118 D-7), after ``strip_commit_stamps``: what
+    only a plan commit writes (the approver, the commit's seal) never comes
+    from a request body (ADR-139 D-6). A child's spec must be an object: the
     store also turned a list of pairs into one, past every spec check."""
-    from ..server.job_tracking_handler import stamp_origin_actor
+    from ..server.job_tracking_handler import stamp_origin_actor, strip_commit_stamps
 
+    strip_commit_stamps(spec)
     stamp_origin_actor(job_type, spec, actor)
     for child in fan_out_jobs or []:
         child["spec"] = child.get("spec") or {}
@@ -1192,7 +1227,18 @@ def _stamp_origin_actors(
             raise_typed(
                 PlatformError.jobs("bad_request", "a fan-out child's spec is an object")
             )
+        strip_commit_stamps(child["spec"])
         stamp_origin_actor(str(child.get("job_type") or ""), child["spec"], actor)
+
+
+def _refuse_plan_key(idempotency_key: str | None) -> None:
+    """A direct create may not key its job like a plan id: the later commit
+    of that plan would adopt the row and queue it (ADR-139 D-6). Fan-out
+    children carry no key of their own; the store computes theirs."""
+    from ..server.job_tracking_handler import PLAN_KEY_REFUSAL, is_plan_key
+
+    if is_plan_key(idempotency_key):
+        raise_typed(PlatformError.jobs("bad_request", PLAN_KEY_REFUSAL))
 
 
 def _enforce_own_site_venue(
@@ -1243,8 +1289,9 @@ def _parse_job_type_filter(job_type: str | None) -> JobType | None:
 
 
 #: ``fields=`` names on ``job_list`` (every ``JobResponse`` key but the
-#: detail-only ``attempts``); ``job_id`` is always kept.
-JOB_LIST_FIELDS = frozenset(JobResponse.model_fields) - {"attempts"}
+#: detail-only ``attempts`` and ``cancel_state``, which is read from the
+#: attempts); ``job_id`` is always kept.
+JOB_LIST_FIELDS = frozenset(JobResponse.model_fields) - {"attempts", "cancel_state"}
 _JOB_LIST_KEY_FIELDS = ("job_id",)
 
 
@@ -1599,8 +1646,13 @@ async def get_job(
 
         response = _job_to_response(job)
 
-        if include_attempts:
+        # A cancelled job's attempts are read also when they are not asked
+        # for: its cancel record is in their metrics.
+        attempts = None
+        if include_attempts or job.status == JobStatus.CANCELLED:
             attempts = store.get_attempts_for_job(job_id)
+            response.cancel_state = _job_cancel_state(job, attempts)
+        if include_attempts:
             response.attempts = [_attempt_to_response(a) for a in attempts]
 
         return response
