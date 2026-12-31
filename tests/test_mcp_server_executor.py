@@ -381,6 +381,31 @@ def test_an_address_other_than_loopback_is_not_recorded(site, tmp_path) -> None:
     assert runtime.mcp_state("job-1", "att-1") == McpInstanceState("running")
 
 
+@pytest.mark.parametrize("port", [65536, 70000, "１２３４"])
+def test_published_address_rejects_out_of_range_and_non_ascii_ports(
+    site, tmp_path, port
+) -> None:
+    podman = FakePodman(port=port)
+    runtime = InlineMcpRuntime(podman, tmp_path)
+
+    with pytest.raises(McpLaunchError) as raised:
+        runtime.launch_mcp(_config(site(_manifest())))
+
+    assert raised.value.code == "mcp.launch_failed"
+    assert "address" in str(raised.value)
+    assert not podman.containers and not podman.networks
+
+
+def test_published_address_accepts_upper_tcp_port_boundary(site, tmp_path) -> None:
+    podman = FakePodman(port=65535)
+    runtime = InlineMcpRuntime(podman, tmp_path)
+
+    address = runtime.launch_mcp(_config(site(_manifest())))
+
+    assert address == "127.0.0.1:65535"
+    assert f"http://{address}" == "http://127.0.0.1:65535"
+
+
 @pytest.mark.parametrize(
     "container",
     [
