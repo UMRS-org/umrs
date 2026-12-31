@@ -133,10 +133,10 @@ def seed_spaces(conn: Any, spaces: Sequence[EmbeddingSpace]) -> list[str]:
     retired row stays retired).
 
     Before any write, every space is checked against every row (any status)
-    with ``require_names_free``: a space reusing another row's name raises
-    ``CODE_NAME_TAKEN`` and nothing is inserted (review 2026-11-27: the
-    seed made that name ambiguous for every writer, or brought a retired
-    space's model back under a new id)."""
+    and every earlier input space with ``require_names_free``: a space
+    reusing another space's name raises ``CODE_NAME_TAKEN`` and nothing is
+    inserted (review 2026-11-27: the seed made that name ambiguous for every
+    writer, or brought a retired space's model back under a new id)."""
     rows = list_spaces(conn, include_retired=True)
     existing_by_id = {space.space_id: space for space in rows}
     for space in spaces:
@@ -149,6 +149,7 @@ def seed_spaces(conn: Any, spaces: Sequence[EmbeddingSpace]) -> list[str]:
                 f"embedding space {space.space_id!r} already exists with a different "
                 "encoder definition",
             )
+        rows.append(space)
     inserted: list[str] = []
     for space in spaces:
         cur = conn.cursor()
