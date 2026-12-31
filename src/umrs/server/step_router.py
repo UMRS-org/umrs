@@ -873,7 +873,13 @@ class StepRouter:
         # 3. Capability match via registry. Affinity (if any) is applied
         # as a tiebreaker among capability-satisfying candidates.
         wants_routing = bool(step.requires) or bool(step.model_type)
-        if wants_routing and self.find_models is not None:
+        if wants_routing:
+            if self.find_models is None:
+                raise StepRoutingError(
+                    f"Step '{step.name}' requires capabilities={list(step.requires)} "
+                    f"model_type={step.model_type!r}, but the model registry is unavailable "
+                    "(find_models hook is not configured); refusing environment fallback."
+                )
             decision = self._resolve_from_registry(
                 step,
                 project_id=project_id,
