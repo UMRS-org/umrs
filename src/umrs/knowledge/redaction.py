@@ -114,7 +114,7 @@ NOT_REACHED: dict[str, tuple[str, ...]] = {
     ),
     "job, run and loop records: the ledger of what ran, under its own retention": (
         "a2l_agent_executions", "a2l_artifacts", "a2l_decisions", "artifacts",
-        "checkpoints", "endpoint_registry", "endpoint_run_lease",
+        "build_sweeps", "checkpoints", "endpoint_registry", "endpoint_run_lease",
         "endpoint_run_release", "execution_traces", "experiment_results",
         "experiments", "hpc_usage_ledger", "hypotheses", "hypothesis_history",
         "job_attempts", "job_locks", "jobs", "loop_iterations", "reembed_jobs",

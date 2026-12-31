@@ -1535,6 +1535,11 @@ def _create_app():
 
     app.include_router(site_capabilities_router)
 
+    # ADR-141 D-6 (slice 5): the caller's toolchain sweeps and their tables.
+    from umrs.api.workflow_build_sweeps import router as build_sweeps_router
+
+    app.include_router(build_sweeps_router)
+
     # ADR-112 wave B1 (2026-11-08): the caller's own HPC account at this site
     # (transport key, gate verify, project links), beside /umrs/sites/me.
     from umrs.api.hpc_accounts import router as hpc_accounts_router
