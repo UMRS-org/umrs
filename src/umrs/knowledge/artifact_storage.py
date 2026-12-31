@@ -278,18 +278,26 @@ class ArtifactStorage:
         Returns list of (content_hash, size_bytes).
         """
         prefix = f"projects/{project_id}/knowledge/artifacts/"
+        artifacts = []
+        continuation_token = None
         try:
-            response = self._s3.list_objects_v2(Bucket=self._bucket, Prefix=prefix)
-            artifacts = []
-            for obj in response.get("Contents", []):
-                key = obj["Key"]
-                size = obj["Size"]
-                # Extract content_hash from key tail
-                content_hash = key.rsplit("/", 1)[-1]
-                artifacts.append((content_hash, size))
-            return artifacts
+            while True:
+                request = {"Bucket": self._bucket, "Prefix": prefix}
+                if continuation_token is not None:
+                    request["ContinuationToken"] = continuation_token
+                response = self._s3.list_objects_v2(**request)
+                for obj in response.get("Contents", []):
+                    key = obj["Key"]
+                    size = obj["Size"]
+                    # Extract content_hash from key tail
+                    content_hash = key.rsplit("/", 1)[-1]
+                    artifacts.append((content_hash, size))
+                if not response.get("IsTruncated", False):
+                    break
+                continuation_token = response["NextContinuationToken"]
         except self._s3.exceptions.ClientError:
             return []
+        return artifacts
 
     def _head_object(self, key: str) -> dict | None:
         """HEAD request to check object existence."""

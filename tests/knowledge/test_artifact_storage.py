@@ -76,6 +76,19 @@ class FakeBody:
         return self._data
 
 
+class PaginatedFakeS3Client(FakeS3Client):
+    """S3 client fake returning predetermined list pages."""
+
+    def __init__(self, pages: list[dict]) -> None:
+        super().__init__()
+        self._pages = pages
+        self.list_calls: list[dict] = []
+
+    def list_objects_v2(self, Bucket: str, Prefix: str, **kwargs) -> dict:
+        self.list_calls.append({"Bucket": Bucket, "Prefix": Prefix, **kwargs})
+        return self._pages[len(self.list_calls) - 1]
+
+
 PROJECT_ID = "test-project"
 
 
@@ -235,6 +248,39 @@ class TestListArtifacts:
         result_hashes = {item[0] for item in result}
         assert h1 in result_hashes
         assert h2 in result_hashes
+
+    def test_list_follows_continuation_tokens(self) -> None:
+        prefix = f"projects/{PROJECT_ID}/knowledge/artifacts/"
+        s3 = PaginatedFakeS3Client(
+            [
+                {
+                    "Contents": [{"Key": f"{prefix}hash-1", "Size": 1}],
+                    "IsTruncated": True,
+                    "NextContinuationToken": "page-2",
+                },
+                {
+                    "Contents": [{"Key": f"{prefix}hash-2", "Size": 2}],
+                    "IsTruncated": True,
+                    "NextContinuationToken": "page-3",
+                },
+                {
+                    "Contents": [{"Key": f"{prefix}hash-3", "Size": 3}],
+                    "IsTruncated": False,
+                },
+            ]
+        )
+        storage = ArtifactStorage(s3, "test-bucket")
+
+        assert storage.get_all_artifacts(PROJECT_ID) == [
+            ("hash-1", 1),
+            ("hash-2", 2),
+            ("hash-3", 3),
+        ]
+        assert s3.list_calls == [
+            {"Bucket": "test-bucket", "Prefix": prefix},
+            {"Bucket": "test-bucket", "Prefix": prefix, "ContinuationToken": "page-2"},
+            {"Bucket": "test-bucket", "Prefix": prefix, "ContinuationToken": "page-3"},
+        ]
 
 
 class TestDelete:
