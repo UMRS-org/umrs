@@ -90,12 +90,46 @@ class TestResolveLocalDir:
 
         result = resolver.resolve("local_dir", str(d))
         assert result.resolved is True
-        assert len(result.files) == 3
+        assert [f.relative_path for f in result.files] == [
+            "notes.txt",
+            "readme.md",
+            "subdir/code.py",
+        ]
 
-        paths = {f.relative_path for f in result.files}
-        assert "readme.md" in paths
-        assert "notes.txt" in paths
-        assert "subdir/code.py" in paths
+    def test_symlinked_file_outside_root_is_not_included(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        (root / "ordinary.txt").write_text("ordinary")
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside")
+        (root / "linked.txt").symlink_to(outside)
+
+        result = SourceResolver().resolve("local_dir", str(root))
+
+        assert [f.relative_path for f in result.files] == ["ordinary.txt"]
+        assert str(outside.resolve()) not in {f.absolute_path for f in result.files}
+
+    def test_symlinked_directory_is_not_included(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("secret")
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+
+        result = SourceResolver().resolve("local_dir", str(root))
+
+        assert result.files == []
+
+    def test_symlinked_file_inside_root_is_not_included(self, tmp_path: Path) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        (root / "target.txt").write_text("target")
+        (root / "alias.txt").symlink_to(root / "target.txt")
+
+        result = SourceResolver().resolve("local_dir", str(root))
+
+        assert [f.relative_path for f in result.files] == ["target.txt"]
 
     def test_skips_dot_dirs(self, tmp_path: Path) -> None:
         """Hidden directories are skipped during glob."""

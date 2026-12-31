@@ -375,6 +375,7 @@ class SourceResolver:
             logger.warning("Local directory not found: %s", uri)
             return ResolvedSource(kind="local_dir", path=str(uri), resolved=False)
 
+        root = root.resolve()
         files = self._glob_files(root)
         return ResolvedSource(
             kind="local_dir",
@@ -402,25 +403,32 @@ class SourceResolver:
 
     @staticmethod
     def _glob_files(root: Path) -> list[ResolvedFile]:
-        """Recursively glob files under *root*, skipping dot-dir and binary suffixes."""
+        """Glob files under *root*, skipping ignored entries and symlinks."""
         results: list[ResolvedFile] = []
 
         for dirpath, dirnames, filenames in os.walk(root):
             SourceResolver._prune_dirs(dirnames)
+            dirnames[:] = [
+                d for d in dirnames if not (Path(dirpath) / d).is_symlink()
+            ]
 
             for fname in filenames:
                 if not SourceResolver._accept_file(fname):
                     continue
 
                 full = Path(dirpath) / fname
-                rel = SourceResolver._relative(full, root)
+                if full.is_symlink():
+                    continue
+
+                resolved = full.resolve()
+                rel = SourceResolver._relative(resolved, root)
                 if rel is None:
                     continue
 
                 results.append(
                     ResolvedFile(
                         relative_path=str(rel),
-                        absolute_path=str(full.resolve()),
+                        absolute_path=str(resolved),
                     )
                 )
 
