@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import signal
 import subprocess
 from types import SimpleNamespace
 
@@ -301,6 +302,90 @@ def test_timeout_is_named():
     emb = es.SandboxChunkEmbedder(CONFIG, prefix_model_name="", max_tokens=8, runner=slow)
     with pytest.raises(es.EmbeddingSandboxError, match="timed out"):
         emb.chunk_and_embed(["x"])
+
+
+def test_timeout_kills_the_sandbox_process_group(monkeypatch):
+    class FakeProcess:
+        def __init__(self, reply=None):
+            self.pid = 4242
+            self.reply = reply
+            self.returncode = 0
+            self.communicate_calls = []
+            self.wait_calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def communicate(self, *, input, timeout):
+            self.communicate_calls.append((input, timeout))
+            if self.reply is None:
+                raise subprocess.TimeoutExpired(self.argv, timeout)
+            return self.reply
+
+        def wait(self):
+            self.wait_calls.append(None)
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    popen_calls = []
+    process = FakeProcess(("sandbox stdout", "sandbox stderr"))
+
+    def fake_popen(argv, **kwargs):
+        process.argv = argv
+        process.kwargs = kwargs
+        popen_calls.append(process)
+        return process
+
+    def unexpected_run(*_args, **_kwargs):
+        pytest.fail("the default runner bypassed its Popen boundary")
+
+    monkeypatch.setattr(es.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(es.subprocess, "run", unexpected_run)
+    done = es._default_runner(["podman", "run"], input_text="request", timeout=1.5)
+
+    assert isinstance(done, subprocess.CompletedProcess)
+    assert (done.args, done.stdout, done.stderr, done.returncode) == (
+        ["podman", "run"],
+        "sandbox stdout",
+        "sandbox stderr",
+        0,
+    )
+    assert process.kwargs == {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "start_new_session": True,
+    }
+    assert process.communicate_calls == [("request", 1.5)]
+
+    process = FakeProcess()
+    killed_groups = []
+    monkeypatch.setattr(
+        es.os, "killpg", lambda pid, sig: killed_groups.append((pid, sig))
+    )
+    emb = es.SandboxChunkEmbedder(CONFIG, prefix_model_name="", max_tokens=8)
+    with pytest.raises(es.EmbeddingSandboxError, match="timed out"):
+        emb.chunk_and_embed(["x"])
+
+    assert (process.kwargs["start_new_session"], killed_groups, process.wait_calls) == (
+        True,
+        [(process.pid, signal.SIGKILL)],
+        [None],
+    )
+
+    injected = _runner(json.dumps({"results": [{"chunks": [], "vectors": []}]}))
+    emb = es.SandboxChunkEmbedder(
+        CONFIG, prefix_model_name="", max_tokens=8, runner=injected
+    )
+    assert (emb._runner is injected, emb.chunk_and_embed(["x"]), len(popen_calls)) == (
+        True,
+        [{"chunks": [], "vectors": []}],
+        2,
+    )
 
 
 def test_missing_podman_is_named_sandbox_failure():
