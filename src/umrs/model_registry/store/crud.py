@@ -961,11 +961,16 @@ class ModelStore:
         limit: int = 100,
         offset: int = 0,
         active_only: bool = False,
+        launcher_fingerprint: str | None = None,
     ) -> list[CertificationResult]:
         """Return one model's certification history, newest first."""
-        active_predicate = ""
+        predicate = ""
+        params: list[Any] = [model_id]
+        if launcher_fingerprint is not None:
+            predicate += "\nAND launcher_fingerprint = %s"
+            params.append(launcher_fingerprint)
         if active_only:
-            active_predicate = """
+            predicate += """
                 AND invalidated_at IS NULL
                 AND certified_at IS NOT NULL
                 AND certified_at <= CURRENT_TIMESTAMP
@@ -981,11 +986,11 @@ class ModelStore:
                        invalidated_at, invalidated_reason
                 FROM model_certifications
                 WHERE model_id = %s
-                {active_predicate}
+                {predicate}
                 ORDER BY certified_at DESC, cert_id DESC
                 LIMIT %s OFFSET %s
                 """,
-                (model_id, limit, offset),
+                (*params, limit, offset),
             )
             rows = cur.fetchall()
         return [CertificationResult.from_row(row) for row in rows]

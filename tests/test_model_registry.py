@@ -665,6 +665,28 @@ class TestModelStore:
         assert omitted_params == disabled_params == ("mdl-1", 7, 11)
         assert all(predicate not in disabled_sql for predicate in active_predicates)
 
+    def test_list_certifications_filters_launcher_before_pagination(self):
+        self.store.list_certifications(
+            "mdl-1",
+            limit=7,
+            offset=11,
+            active_only=True,
+            launcher_fingerprint="launcher-v2",
+        )
+
+        sql, params = self.mock_cursor.execute.call_args.args
+        normalized_sql = " ".join(sql.split())
+        assert "WHERE model_id = %s AND launcher_fingerprint = %s" in normalized_sql
+        active_filter = normalized_sql.split("WHERE model_id = %s", 1)[1].split(
+            "ORDER BY", 1
+        )[0]
+        assert "invalidated_at IS NULL" in active_filter
+        assert "smoke_test_result -> 'passed' = 'true'::jsonb" in active_filter
+        assert normalized_sql.endswith(
+            "ORDER BY certified_at DESC, cert_id DESC LIMIT %s OFFSET %s"
+        )
+        assert params == ("mdl-1", "launcher-v2", 7, 11)
+
     def test_list_certifications_active_only_excludes_future_certified_at(self):
         self.store.list_certifications("mdl-1", limit=7, offset=11, active_only=True)
 
