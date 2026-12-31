@@ -1023,6 +1023,15 @@ async def restart_instance(request: Request, instance_id: str) -> dict[str, str]
         raise_typed(
             PlatformError.mcp("not_found", f"Instance not found: {instance_id}")
         )
+    except mcp_instances.InstanceRestartPending as exc:
+        raise_typed(
+            PlatformError.mcp(
+                "restart_pending",
+                "MCP instance restart is already pending; wait for the current "
+                "restart to finish before retrying.",
+            ),
+            cause=exc,
+        )
 
     from .audit_events import emit_audit
 
