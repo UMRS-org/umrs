@@ -389,6 +389,50 @@ def test_label_variants_join_one_concept_with_every_document():
     )
 
 
+def test_transitive_label_variants_join_one_concept():
+    query_lex = ["learning", "machine", "ml"]
+    rows = [
+        _row("ml", "ml", "art-a", "material", ["ml"], query_lex=query_lex),
+        _row(
+            "ml-machine-learning",
+            "ml machine learning",
+            "art-b",
+            "material",
+            ["ml", "machine", "learning"],
+            query_lex=query_lex,
+        ),
+        _row(
+            "machine-learning",
+            "machine learning",
+            "art-c",
+            "material",
+            ["machine", "learning"],
+            query_lex=query_lex,
+        ),
+    ]
+
+    [concept] = graph_lane.concepts(graph_lane.link(rows))
+    assert concept.label == "ml"
+    assert concept.key == ("ml",)
+    assert concept.score == 1.0
+    assert concept.matched == 3
+    assert concept.artifacts == {"art-a", "art-b", "art-c"}
+
+    rows.append(
+        _row(
+            "spectroscopy",
+            "spectroscopy",
+            "art-d",
+            "technique",
+            ["spectroscopy"],
+            query_lex=[*query_lex, "spectroscopy"],
+        )
+    )
+    documents, why = graph_lane.route(graph_lane.link(rows), set())
+    assert documents == ["art-a", "art-b", "art-c", "art-d"]
+    assert why == ""
+
+
 def test_co_located_entities_do_not_fire():
     """CO2 uptake and sodium sit in the same three notes: no document holds
     one without the other, so there is nothing to bridge to."""
