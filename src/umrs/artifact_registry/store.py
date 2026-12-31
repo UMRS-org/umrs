@@ -252,10 +252,33 @@ class ArtifactStore:
             with conn.cursor() as cur:
                 cur.execute(
                     """
+                    WITH RECURSIVE lineage_path(artifact_id) AS (
+                        SELECT CAST(%s AS UUID)
+                        UNION
+                        SELECT al.parent_artifact_id
+                        FROM artifact_lineage al
+                        INNER JOIN lineage_path lp
+                            ON al.artifact_id = lp.artifact_id
+                    )
+                    SELECT 1
+                    FROM lineage_path
+                    WHERE artifact_id = %s
+                    LIMIT 1
+                    """,
+                    (str(parent_artifact_id), str(artifact_id)),
+                )
+                if cur.fetchone() is not None:
+                    raise ValueError(
+                        f"Lineage edge {artifact_id} -> {parent_artifact_id} "
+                        "would create a cycle"
+                    )
+                cur.execute(
+                    """
                     INSERT INTO artifact_lineage (
                         artifact_id, parent_artifact_id, relation
                     )
                     VALUES (%s, %s, %s)
+                    ON CONFLICT DO NOTHING
                     """,
                     (
                         str(artifact_id),
