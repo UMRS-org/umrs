@@ -409,6 +409,43 @@ def test_a_cancelled_durable_job_is_cancelled_at_the_gate(site) -> None:
     assert _verbs(site)[-2:] == ["status", "cancel"]
 
 
+def test_a_build_this_process_does_not_watch_is_cancelled_from_the_stored_reference(
+    site, monkeypatch
+) -> None:
+    """A cancel soon after a restart, or in another worker."""
+    _plan(site, states=["RUNNING"])
+    job, attempt = _job(), _attempt()
+    _place(job, attempt)
+    attempt.attempt_no = 1
+    lane._WATCHED.clear()
+    monkeypatch.setattr(site.store, "get_job", lambda _id: job)
+    held = lambda _id: [attempt]  # noqa: E731
+    monkeypatch.setattr(site.store, "get_attempts_for_job", held, raising=False)
+    lane._on_cancel("job-1")
+    lane._STOPS.submit(lambda: None).result(timeout=30)
+    assert _verbs(site)[-2:] == ["status", "cancel"]
+
+
+def test_a_cancelled_job_of_another_kind_or_an_unreadable_one_sends_nothing(
+    site, monkeypatch
+) -> None:
+    _plan(site, states=["RUNNING"])
+    _place(_job(), _attempt())
+    lane._WATCHED.clear()
+    before = len(_verbs(site))
+    other = SimpleNamespace(job_type="hpc_script")
+    monkeypatch.setattr(site.store, "get_job", lambda _id: other)
+    lane._on_cancel("job-2")
+
+    def gone(_id: str) -> Any:
+        raise KeyError(_id)
+
+    monkeypatch.setattr(site.store, "get_job", gone)
+    lane._on_cancel("job-3")
+    lane._STOPS.submit(lambda: None).result(timeout=30)
+    assert len(_verbs(site)) == before
+
+
 def test_an_attempt_without_a_build_reference_fails_in_fixed_words() -> None:
     result = asyncio.run(
         nb.NativeBuildStatusChecker().check_status(_attempt("slurm=1; rm"), _job())
@@ -463,3 +500,50 @@ def test_the_job_type_has_a_backend_and_a_checker() -> None:
     assert (backend.backend_name, nb.NativeBuildStatusChecker().job_type) == (
         "native_build", JobType.NATIVE_BUILD,
     )  # fmt: skip
+
+
+# ── a cancelled build keeps a cancel record (ADR-139 D-5) ────────────────────
+
+
+class _CancelStore:
+    """The two store calls the cancel recorder makes for a job that is not a
+    script job."""
+
+    def __init__(self, attempt: Any) -> None:
+        self.attempt, self.kept = attempt, {}
+
+    def get_attempts_for_jobs(self, job_ids: list[str]) -> dict[str, list[Any]]:
+        return {job_ids[0]: [self.attempt]}
+
+    def update_attempt_metrics(self, attempt_id: str, metrics: dict[str, Any]) -> None:
+        self.kept[attempt_id] = metrics
+
+
+def test_a_cancelled_build_keeps_a_requested_record_and_is_never_called_cancelled() -> None:
+    """The gate's cancel is sent off the caller's thread and not awaited, so
+    the record says what is known: the cancel was requested."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from umrs.jobs.cancel_record import Requester
+    from umrs.jobs.hpc_script_cancel import stop_and_record
+
+    when = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    job = SimpleNamespace(job_id="j1", job_type=JobType.NATIVE_BUILD, last_state_change_at=when)
+    attempt = SimpleNamespace(
+        attempt_id="a1",
+        attempt_no=1,
+        backend_ref="native_build|wd=w|slurm=7",
+        exit_reason="cancelled: by the user",
+        ended_at=when + timedelta(seconds=1),
+        metrics={},
+    )
+    store = _CancelStore(attempt)
+    stopped = stop_and_record(store, [job], requester=Requester("person-a", "user"))
+    record = store.kept["a1"]["cancel"]
+    assert (stopped.note, record["state"], record["requested_by"], record.get("witness")) == (
+        "",
+        "cancel_requested",
+        "person-a",
+        None,
+    )
