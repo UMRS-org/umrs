@@ -656,6 +656,12 @@ def _pipelined_embed(items, model, batch_size, store_fn, on_bucket_start, on_buc
 def _store_segments(store_fn, items, segments, embeddings, model) -> set[int]:
     """Store one slice, segment by segment; the buckets that lost an object
     (it could not be read, or not be stored)."""
+    expected = sum(len(segment.objects) for segment in segments)
+    actual = len(embeddings)
+    if actual != expected:
+        raise ValueError(
+            f"model returned {actual} embeddings for {expected} loaded objects"
+        )
     failed = set()
     offset = 0
     for segment in segments:
