@@ -1488,3 +1488,16 @@ class TestRailSessionBus:
         assert not message["read_at"]
         status = rail.client.get("/umrs/companion/sessions/sess-1/venue", headers=H).json()
         assert "DO NOT MAKE THIS A USER TURN" not in json.dumps(status.get("runtime") or {})
+
+
+def test_every_venue_operation_has_an_id_of_its_own():
+    """The full server's schema is checked for this only where the extension is
+    installed, which the core suite is not."""
+    app = FastAPI()
+    app.include_router(router)
+    operations = [
+        operation["operationId"]
+        for item in app.openapi()["paths"].values()
+        for operation in item.values()
+    ]
+    assert sorted(set(operations)) == sorted(operations)
