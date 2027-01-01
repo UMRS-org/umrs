@@ -117,6 +117,7 @@ class FindBody(BaseModel):
 
     class_name: str | None = Field(None, alias="class", min_length=1, max_length=200)
     node_type: str | None = Field(None, min_length=1, max_length=40)
+    status: Literal["proposed", "established"] | None = None
     q: str | None = Field(None, min_length=1, max_length=200)
     where: list[WhereTerm] = Field(default_factory=list, max_length=WHERE_MAX)
     related: RelatedTerm | None = None
@@ -177,6 +178,7 @@ def _find_query(body: FindBody) -> FindQuery:
     return FindQuery(
         class_name=body.class_name,
         node_type=body.node_type,
+        status=body.status,
         q=body.q,
         where=tuple(Predicate(w.attribute, w.op, w.value) for w in body.where),
         related=None

@@ -543,6 +543,23 @@ def test_kg_find_and_search_forward_typed_and_legacy_queries(tmp_path, monkeypat
     ]
 
 
+def test_kg_find_forwards_optional_status():
+    transport = FakeTransport()
+
+    result = _server(transport).call_tool(
+        "kg_find", {"graph_id": "graph 1", "status": "established"}
+    )
+
+    assert result.is_error is False
+    assert transport.calls == [
+        (
+            "POST",
+            "/umrs/knowledge/graphs/graph%201/find",
+            {"params": None, "json_body": {"status": "established"}},
+        )
+    ]
+
+
 def test_kg_find_and_search_schemas_mirror_current_routes():
     operations = {operation.name: operation for operation in _server().operations}
     find = operations["kg_find"]
@@ -559,6 +576,7 @@ def test_kg_find_and_search_schemas_mirror_current_routes():
         "graph_id",
         "class",
         "node_type",
+        "status",
         "q",
         "where",
         "related",
@@ -615,6 +633,13 @@ def test_kg_find_and_search_schemas_mirror_current_routes():
             "maximum": 100,
         },
     )
+
+
+def test_kg_find_status_schema_is_closed():
+    operations = {operation.name: operation for operation in _server().operations}
+    status = operations["kg_find"].input_schema["properties"]["status"]
+
+    assert status["enum"] == ["proposed", "established"]
 
 
 def test_knowledge_query_retains_legacy_validation_and_forwards_to_server():
@@ -693,6 +718,7 @@ def test_kg_reads_reject_invalid_arguments_before_transport(name, arguments):
         ),
         ("kg_find", {"graph_id": "graph-1", "related": []}),
         ("kg_find", {"graph_id": "graph-1", "related": {"rel": "cites"}}),
+        ("kg_find", {"graph_id": "graph-1", "status": "not_stated"}),
         (
             "kg_find",
             {

@@ -207,6 +207,11 @@ def _knowledge_read_operations() -> list[Operation]:
                 "node_type": _string(
                     "Optional node-type filter.", min_length=1, max_length=40
                 ),
+                "status": {
+                    "type": "string",
+                    "description": "Optional review-status filter.",
+                    "enum": ["proposed", "established"],
+                },
                 "q": _string("Optional free-text filter.", min_length=1, max_length=200),
                 "where": {
                     "type": "array",
