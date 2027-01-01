@@ -336,10 +336,16 @@ class PgKnowledgeModelStore:
         """Search content, metadata, or object_id (case-insensitive)."""
         clauses = [
             "status != %s",
-            "(lower(content::text) LIKE %s "
-            "OR lower(metadata::text) LIKE %s OR lower(object_id) LIKE %s)",
+            (
+                "(lower(content::text) LIKE %s ESCAPE '\\' "
+                "OR lower(metadata::text) LIKE %s ESCAPE '\\' "
+                "OR lower(object_id) LIKE %s ESCAPE '\\')"
+            ),
         ]
-        needle = f"%{query.lower()}%"
+        escaped = (
+            query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        needle = f"%{escaped}%"
         params: list[Any] = [
             KnowledgeObjectStatus.DELETED.value,
             needle,
