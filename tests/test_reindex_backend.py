@@ -89,6 +89,37 @@ def test_reindex_spec_rejects_batch_limit_above_page_cap():
         validate_knowledge_reindex_spec({**SPEC, "batch_limit": 10_001})
 
 
+@pytest.mark.parametrize("field", ["project_id", "chunk_scheme"])
+@pytest.mark.parametrize(
+    "value",
+    [False, True, 0, 1, 1.5, [], ["project"], {}, {"project": "p1"}],
+)
+def test_reindex_spec_rejects_non_text_scope_values(field, value):
+    with pytest.raises(EmbeddingMetadataError, match=rf"{field}.*string"):
+        validate_knowledge_reindex_spec({**SPEC, field: value})
+
+
+def test_reindex_spec_preserves_omitted_and_null_scopes():
+    for scope in (
+        {},
+        {"project_id": None},
+        {"chunk_scheme": None},
+        {"project_id": None, "chunk_scheme": None},
+    ):
+        out = validate_knowledge_reindex_spec({**SPEC, **scope})
+        assert out["project_id"] is None
+        assert out["chunk_scheme"] is None
+
+
+def test_reindex_spec_normalizes_text_scope_values():
+    out = validate_knowledge_reindex_spec(
+        {**SPEC, "project_id": "  project-1  ", "chunk_scheme": "  SENT-V1  "}
+    )
+
+    assert out["project_id"] == "project-1"
+    assert out["chunk_scheme"] == "sent-v1"
+
+
 def test_reindex_sweep_selects_same_model_dimension_mismatch():
     cur = _Cur(rows=[("art-other-dim",)])
     spec = validate_knowledge_reindex_spec({**SPEC, "embedding_dim": 768})
