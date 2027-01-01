@@ -13,11 +13,14 @@ _MAGIC = {
     b"II*\x00": "image",
     b"MM\x00*": "image",
     b"RIFF": "video",  # may be audio/webp; refined below
+    b"FORM": "binary",  # AIFF/AIFF-C are refined below
+    b".snd": "audio",
     b"fLaC": "audio",
     b"OggS": "audio",
     b"ID3": "audio",
 }
 _RIFF_MODALITIES = {b"WEBP": "image", b"WAVE": "audio"}
+_FORM_MODALITIES = {b"AIFF": "audio", b"AIFC": "audio"}
 _ISO_BMFF_AUDIO_BRANDS = {b"M4A ", b"M4B ", b"M4P "}
 _EBML_MAGIC = b"\x1a\x45\xdf\xa3"
 _EBML_DOCTYPE_ID = 0x4282
@@ -185,6 +188,10 @@ def _is_ogg_theora(head: bytes) -> bool:
 def _refine_magic_modality(magic: bytes, label: str, head: bytes) -> str:
     if magic == b"RIFF":
         return _RIFF_MODALITIES.get(head[8:12], "video")
+    if magic == b"FORM":
+        return _FORM_MODALITIES.get(head[8:12], "binary")
+    if magic == b".snd" and len(head) < 24:
+        return "binary"
     if magic == b"OggS" and _is_ogg_theora(head):
         return "video"
     return label

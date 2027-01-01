@@ -39,6 +39,37 @@ def test_riff_wave_magic_is_audio_without_a_filename_suffix():
     assert detect_modality("recording", b"RIFF$\x00\x00\x00WAVEfmt ") == "audio"
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"FORM\x00\x00\x00\x04AIFF",
+        b"FORM\x00\x00\x00\x04AIFC",
+        (
+            b".snd\x00\x00\x00\x18\xff\xff\xff\xff"
+            b"\x00\x00\x00\x03\x00\x00\xac\x44\x00\x00\x00\x01"
+        ),
+    ],
+)
+def test_aiff_and_au_audio_are_detected_from_magic_bytes(content):
+    assert detect_modality("payload", content) == "audio"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"FOR",
+        b"FORM\x00\x00\x00",
+        b"FORM\x00\x00\x00\x04AIF",
+        b"FORM\x00\x00\x00\x04ILBM",
+        b".sn",
+        b".snd",
+        b".snd\x00\x00\x00\x18",
+    ],
+)
+def test_aiff_and_au_truncated_or_unrelated_headers_are_not_audio(content):
+    assert detect_modality("payload", content) != "audio"
+
+
 def test_aac_audio_is_detected_from_extension_and_adts_magic():
     assert detect_modality("recording.aac", b"") == "audio"
 
