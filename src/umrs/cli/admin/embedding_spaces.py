@@ -371,7 +371,11 @@ def cmd_stats(args: argparse.Namespace, _store: Any = None) -> int:
                 )
         return EXIT_OK
 
-    return _run_with_registry(stats)
+    try:
+        return _run_with_registry(stats)
+    except psycopg2.Error as exc:
+        _error(f"database: {exc}")
+        return EXIT_NO_DB
 
 
 # ── parsers (wired by umrs.cli.admin.main) ──────────────────────────────────
