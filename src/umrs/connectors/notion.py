@@ -32,6 +32,10 @@ _NOTION_VERSION = "2022-06-28"
 _DEFAULT_MAX_PAGES = 100
 _SEARCH_CURSOR_KEY = "search_next_cursor"
 _DATABASE_CURSOR_KEY = "database_next_cursor"
+_BLOCK_PAGE_ID_KEY = "block_page_id"
+_BLOCK_CURSOR_KEY = "block_next_cursor"
+_BLOCK_TEXT_KEY = "block_text"
+_BLOCK_STATE_KEYS = (_BLOCK_PAGE_ID_KEY, _BLOCK_CURSOR_KEY, _BLOCK_TEXT_KEY)
 
 
 def _parse_last_edited(value: Any) -> datetime | None:
@@ -100,6 +104,58 @@ def _set_pending_cursor(
     if checkpoint is not None:
         # The runner merges metadata with the prior checkpoint, so null clears it.
         checkpoint.metadata[key] = cursor
+
+
+def _block_resume(
+    checkpoint: SyncCheckpoint | None, page_id: str
+) -> tuple[SyncCheckpoint | None, str | None, str]:
+    """Return the checkpoint and opaque text to resume for this page."""
+    if checkpoint is None:
+        return None, None, ""
+    metadata = getattr(checkpoint, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None, None, ""
+    pending_page_id = metadata.get(_BLOCK_PAGE_ID_KEY)
+    if pending_page_id and pending_page_id != page_id:
+        # A different page owns the pending state; leave it untouched.
+        return None, None, ""
+    cursor = metadata.get(_BLOCK_CURSOR_KEY)
+    if pending_page_id != page_id or not isinstance(cursor, str) or not cursor:
+        return checkpoint, None, ""
+    text = metadata.get(_BLOCK_TEXT_KEY)
+    return checkpoint, cursor, text if isinstance(text, str) else ""
+
+
+def _save_block_checkpoint(
+    checkpoint: SyncCheckpoint | None,
+    page_id: str,
+    cursor: str | None,
+    text: str,
+) -> None:
+    """Save only a capped page's cursor and text, or clear its block state."""
+    if checkpoint is None:
+        return
+    metadata = getattr(checkpoint, "metadata", None)
+    if not isinstance(metadata, dict):
+        return
+    if cursor is None and not any(key in metadata for key in _BLOCK_STATE_KEYS):
+        return
+    metadata[_BLOCK_PAGE_ID_KEY] = page_id if cursor else None
+    metadata[_BLOCK_CURSOR_KEY] = cursor
+    metadata[_BLOCK_TEXT_KEY] = text if cursor else None
+
+
+def _block_request_state(cursor: str | None) -> tuple[dict[str, Any], set[str]]:
+    if not cursor:
+        return {}, set()
+    return {"start_cursor": cursor}, {cursor}
+
+
+def _combine_block_text(saved_text: str, text_parts: list[str]) -> str:
+    text = "\n".join(text_parts)
+    if saved_text:
+        return saved_text + ("\n" + text if text else "")
+    return text
 
 
 def _resume_pagination(
@@ -244,6 +300,7 @@ class NotionConnector(Connector):
         page: dict[str, Any],
         token: str,
         max_pages: int | None = None,
+        checkpoint: SyncCheckpoint | None = None,
     ) -> Document | None:
         """Convert a Notion page object to a Document."""
         page_id = page.get("id", "")
@@ -261,11 +318,20 @@ class NotionConnector(Connector):
         if not title:
             title = page_id
 
+        content = self._fetch_page_content(page_id, token, max_pages, checkpoint)
+        metadata = getattr(checkpoint, "metadata", None)
+        if (
+            isinstance(metadata, dict)
+            and metadata.get(_BLOCK_PAGE_ID_KEY) == page_id
+            and metadata.get(_BLOCK_CURSOR_KEY)
+        ):
+            return None
+
         return Document(
             source_type=ConnectorType.NOTION,
             source_id=f"notion:{page_id}",
             title=title,
-            content=self._fetch_page_content(page_id, token, max_pages),
+            content=content,
             content_type="text/plain",
             metadata={
                 "page_id": page_id,
@@ -282,12 +348,14 @@ class NotionConnector(Connector):
         page_id: str,
         token: str,
         max_pages: int | None = None,
+        checkpoint: SyncCheckpoint | None = None,
     ) -> str:
         """Fetch and concatenate a page's textual block children."""
+        checkpoint, resumed_cursor, saved_text = _block_resume(checkpoint, page_id)
         text_parts: list[str] = []
-        params: dict[str, Any] = {}
-        seen_cursors = set()
+        params, seen_cursors = _block_request_state(resumed_cursor)
         fetched_pages = 0
+        next_cursor = resumed_cursor
 
         while _within_page_limit(max_pages, fetched_pages):
             data = self._api_get(
@@ -304,13 +372,17 @@ class NotionConnector(Connector):
                     text_parts.append(text)
 
             if not data.get("has_more"):
+                next_cursor = None
                 break
             next_cursor = _next_cursor(data, seen_cursors)
             if next_cursor is None:
+                # A repeated cursor was already consumed; never resume it.
                 break
             params["start_cursor"] = next_cursor
 
-        return "\n".join(text_parts)
+        text = _combine_block_text(saved_text, text_parts)
+        _save_block_checkpoint(checkpoint, page_id, next_cursor, text)
+        return text
 
     def health_check(self, config: ConnectorConfig) -> bool:
         token = config.credentials.get("api_token", "")
