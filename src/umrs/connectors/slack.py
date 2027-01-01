@@ -63,6 +63,11 @@ def _page_complete(consumed: int, message_count: int, thread_completion: list[bo
     return consumed >= message_count and bool(thread_completion)
 
 
+def _history_start(offset: int, message_count: int) -> int:
+    """Ignore an offset that cannot belong to the returned page."""
+    return offset if offset < message_count else 0
+
+
 def _mark_thread_complete(
     completion: list[bool] | None, data: dict[str, Any], page_complete: bool = True
 ) -> None:
@@ -71,18 +76,28 @@ def _mark_thread_complete(
 
 
 class _ChannelHistory:
-    """Keep one channel's completed-page position in checkpoint metadata."""
+    """Keep one channel's history page and in-page position in checkpoint metadata."""
 
-    def __init__(self, checkpoint: SyncCheckpoint | None, channel_id: str) -> None:
+    def __init__(
+        self,
+        checkpoint: SyncCheckpoint | None,
+        channel_id: str,
+        include_threads: bool = False,
+    ) -> None:
         self.checkpoint = checkpoint
         self.channel_id = channel_id
         self.cursor = self._read("history_cursor")
         self.seen_cursors = {self.cursor} if self.cursor else set()
         saved_oldest = self._read("history_oldest")
-        if self.cursor and self._has_saved_oldest():
+        if self._has_saved_oldest():
             self.oldest = saved_oldest
         else:
             self.oldest = getattr(checkpoint, "cursor", None)
+        self.offset = self._read_offset()
+        if include_threads and self.offset:
+            # A plain history offset cannot represent un-emitted thread replies.
+            self.offset = 0
+            self._write("history_offset", 0, remove=True)
 
     @staticmethod
     def normalize_legacy(
@@ -114,10 +129,32 @@ class _ChannelHistory:
     def _has_saved_oldest(self) -> bool:
         positions = self._positions("history_oldest")
         if isinstance(positions, dict):
-            return self.channel_id in positions
+            return isinstance(positions.get(self.channel_id), str)
         return bool(positions) or "history_oldest" in (
             self.checkpoint.metadata if self.checkpoint else {}
         )
+
+    def _has_saved_cursor(self) -> bool:
+        positions = self._positions("history_cursor")
+        if isinstance(positions, dict):
+            value = positions.get(self.channel_id)
+            return self.channel_id in positions and (
+                value is None or isinstance(value, str)
+            )
+        return bool(positions)
+
+    def _read_offset(self) -> int:
+        positions = self._positions("history_offset")
+        if (
+            not isinstance(positions, dict)
+            or not self._has_saved_cursor()
+            or not self._has_saved_oldest()
+        ):
+            return 0
+        value = positions.get(self.channel_id, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return 0
+        return value
 
     def params(self) -> dict[str, str]:
         params = {"channel": self.channel_id, "limit": "100"}
@@ -134,19 +171,25 @@ class _ChannelHistory:
         self.cursor = cursor
         return True
 
-    def save(self, cursor: str, *, preserve_oldest: bool = False) -> None:
+    def save(
+        self, cursor: str, *, offset: int = 0, preserve_oldest: bool = False
+    ) -> None:
         """Save a resumable cursor, or clear it when the backlog is exhausted."""
         self.cursor = cursor
-        self._write("history_cursor", cursor, remove=not cursor)
+        self.offset = offset
+        self._write("history_cursor", cursor, remove=not cursor and not offset)
         self._write(
             "history_oldest",
             self.oldest or "",
-            remove=not cursor and not preserve_oldest,
+            remove=not cursor and not offset and not preserve_oldest,
         )
+        self._write("history_offset", offset, remove=not offset or not preserve_oldest)
 
-    def _write(self, key: str, value: str, *, remove: bool) -> None:
+    def _write(self, key: str, value: Any, *, remove: bool) -> None:
         if self.checkpoint is None:
             return
+        if key == "history_cursor" and not remove:
+            value = value or None
         stored = self.checkpoint.metadata.get(key, {})
         positions = dict(stored) if isinstance(stored, dict) else {}
         if remove:
@@ -157,13 +200,18 @@ class _ChannelHistory:
         # Empty maps also clear values shallow-merged by the sync runner.
         self.checkpoint.metadata[key] = positions
 
-    def capped(self, data: dict[str, Any], page_finished: bool) -> None:
+    def capped(
+        self, data: dict[str, Any], page_finished: bool, *, partial_offset: bool = False
+    ) -> None:
         if not page_finished:
-            # Partial-page offsets are handled by the follow-up history node.
+            if partial_offset:
+                self.save(self.cursor, offset=self.offset, preserve_oldest=True)
+            # A threaded parent can have un-emitted replies; its position is
+            # deliberately left for the thread-resume node.
             return
         cursor = _next_history_cursor(data)
         if cursor and cursor not in self.seen_cursors:
-            self.save(cursor)
+            self.save(cursor, preserve_oldest=True)
         elif cursor or data.get("has_more"):
             # A repeated cursor is a stop, not proof of exhaustion.
             self.save(self.cursor, preserve_oldest=True)
@@ -289,7 +337,7 @@ class SlackConnector(Connector):
         checkpoint: SyncCheckpoint | None,
     ) -> Iterator[Document]:
         """Fetch messages from a single channel."""
-        history = _ChannelHistory(checkpoint, channel_id)
+        history = _ChannelHistory(checkpoint, channel_id, include_threads)
         params = history.params()
         fetched = 0
         while not _budget_exhausted(max_messages, fetched):
@@ -298,9 +346,12 @@ class SlackConnector(Connector):
             if not messages:
                 history.finished(data)
                 return
+            history.offset = _history_start(history.offset, len(messages))
 
+            pending = islice(messages, history.offset, None)
             for consumed, msg in enumerate(
-                islice(messages, _remaining(max_messages, fetched)), start=1
+                islice(pending, _remaining(max_messages, fetched)),
+                start=history.offset + 1,
             ):
                 user = msg.get("user", "unknown")
                 text = msg.get("text", "")
@@ -345,9 +396,16 @@ class SlackConnector(Connector):
                     page_finished = _page_complete(
                         consumed, len(messages), thread_completion
                     )
-                    history.capped(data, page_finished)
+                    history.offset = consumed
+                    history.capped(
+                        data,
+                        page_finished,
+                        partial_offset=not include_threads,
+                    )
+                    history.offset = 0
                     return
 
+            history.offset = 0
             cursor = _next_history_cursor(data)
             if not cursor:
                 history.finished(data)
