@@ -2,9 +2,29 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
+from umrs.orchestrator import slurm_script
 from umrs.orchestrator.base import OrchestratorConfig
 from umrs.orchestrator.slurm_script import module_load_lines, render_sbatch_script
+
+
+def test_renderer_source_has_no_singularity_template():
+    source = inspect.getsource(slurm_script).lower()
+    forbidden = (
+        "singularity exec",
+        "singularity run",
+        "apptainer exec",
+        "apptainer run",
+        "singularity_image",
+        "apptainer_image",
+        "singularityenv_",
+        "apptainerenv_",
+    )
+
+    present = [fragment for fragment in forbidden if fragment in source]
+    assert not present, f"Retired Singularity launch template remains: {present}"
 
 
 def test_retired_singularity_renderer_is_refused():
