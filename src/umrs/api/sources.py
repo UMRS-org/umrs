@@ -92,6 +92,10 @@ IMPORT_ATTEMPTS = 5
 #: thread every route shares.
 _TREE_SLOTS = Slots(8, 3)
 SOURCE_ID_PATTERN = r"^src-[0-9a-f]{16}$"
+#: Directory pages are bounded in the API; the worker still reads one whole
+#: remote directory, so resume offsets apply to its path-sorted result.
+TREE_PAGE_DEFAULT = 100
+TREE_PAGE_MAX = 1000
 
 #: Tests replace the store; a server builds it on the shared pool.
 _store: Any = None
@@ -776,15 +780,29 @@ def _remote_failed(record: SourceRecord, exc: WorkerRefused) -> PlatformError:
     )
 
 
+def _tree_page(
+    entries: list[dict[str, Any]], limit: int, offset: int
+) -> tuple[list[dict[str, Any]], int | None]:
+    entries.sort(key=lambda entry: entry["path"])
+    end = offset + limit
+    next_offset = end if end < len(entries) else None
+    return entries[offset:end], next_offset
+
+
 @router.get("/{source_id}/tree")
 def source_tree(
     request: Request,
     source_id: str = FPath(..., pattern=SOURCE_ID_PATTERN),
     path: str = Query("", max_length=1024),
+    limit: int = Query(TREE_PAGE_DEFAULT, ge=1, le=TREE_PAGE_MAX),
+    offset: int = Query(0, ge=0),
     caller: CallerScope = Depends(get_caller_scope),
 ) -> dict[str, Any]:
-    """The entries of one directory of a server-lane source, as the transfer
-    worker reads them. A client-lane source is browsed by the client.
+    """One bounded page of a server-lane directory, ordered by entry path.
+
+    ``next_offset`` resumes the listing, or is null at its end. The transfer
+    worker still reads the whole remote directory. A client-lane source is
+    browsed by the client.
 
     # auth: verified
     """
@@ -806,7 +824,14 @@ def source_tree(
         raise_typed(_no_worker(record), cause=exc)
     except WorkerRefused as exc:
         raise_typed(_remote_failed(record, exc))
-    return {"status": "ok", "source_id": record.id, "path": path, "entries": entries}
+    page, next_offset = _tree_page(entries, limit, offset)
+    return {
+        "status": "ok",
+        "source_id": record.id,
+        "path": path,
+        "entries": page,
+        "next_offset": next_offset,
+    }
 
 
 __all__ = ["router"]
