@@ -125,6 +125,15 @@ def _bounded_rows(rows: list[dict[str, Any]], limit: int | None) -> list[dict[st
     return rows[:limit]
 
 
+def _filter_region_kind_rows(
+    rows: list[dict[str, Any]], statement: str, filter_params: list[Any]
+) -> list[dict[str, Any]]:
+    if "region_kind = %s" not in statement:
+        return rows
+    query_kind = filter_params.pop(0)
+    return [row for row in rows if row["region_kind"] == query_kind]
+
+
 class _RegionCursor:
     def __init__(self, pool: _RegionPool) -> None:
         self._pool = pool
@@ -189,6 +198,7 @@ class _RegionCursor:
             del filter_params[:4]
             query_bbox = [query_x_min, query_y_min, query_x_max, query_y_max]
             rows = [row for row in rows if _bbox_overlaps(row["bbox"], query_bbox)]
+        rows = _filter_region_kind_rows(rows, statement, filter_params)
         rows, limit = _wall_candidate_rows(rows, statement, wall_candidates, filter_params)
         assert not filter_params
         rows.sort(key=lambda row: (row["region_index"], row["region_id"]))
@@ -520,6 +530,34 @@ def test_list_regions_applies_time_and_bbox_overlap_filters() -> None:
     _assert_region_ids(store, regions, [], bbox=[0.0, 0.0, 0.05, 0.05])
 
     _assert_combined_filter_sql(pool)
+
+
+@pytest.mark.parametrize("store_kind", ["fake", "postgres"])
+def test_list_regions_region_kind_filters_before_limit(store_kind: str) -> None:
+    pool = _RegionPool()
+    store = FakeCatalogMetaStore() if store_kind == "fake" else CatalogMetaStore(pool)
+    regions = [
+        _region("other-first", region_index=0, region_kind="media"),
+        _region("matching", region_index=1, region_kind="text_span"),
+        _region("other-last", region_index=2, region_kind="media"),
+    ]
+    for region in regions:
+        store.upsert_region(region, _PROJECT)
+
+    selected = store.list_regions(
+        _PROJECT,
+        _OBJECT_KEY,
+        limit=1,
+        region_kind="text_span",
+    )
+
+    assert [region.region_id for region in selected] == ["matching"]
+    if store_kind == "postgres":
+        statement, params = pool.statements[-1]
+        assert "region_kind = %s" in statement
+        assert params == (_PROJECT, _OBJECT_KEY, "text_span", 1)
+    else:
+        assert store.region_calls[-1]["region_kind"] == "text_span"
 
 
 _WALL_ORIGIN = datetime(2026, 1, 1, tzinfo=timezone.utc)

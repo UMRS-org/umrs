@@ -64,6 +64,19 @@ def _wall_filter_regions(
     ]
 
 
+def _record_region_kind(call: dict[str, Any], region_kind: str | None) -> None:
+    if region_kind is not None:
+        call["region_kind"] = region_kind
+
+
+def _kind_filter_regions(
+    regions: list[CatalogRegion], region_kind: str | None
+) -> list[CatalogRegion]:
+    if region_kind is None:
+        return regions
+    return [region for region in regions if region.region_kind == region_kind]
+
+
 class FakeCatalogMetaStore:
     """Dict-backed ``CatalogMetaStore`` stand-in for unit tests."""
 
@@ -103,6 +116,7 @@ class FakeCatalogMetaStore:
         time_start_s: float | None = None,
         time_end_s: float | None = None,
         bbox: list[float] | None = None,
+        region_kind: str | None = None,
         wall_start: datetime | None = None,
         wall_end: datetime | None = None,
     ) -> list[CatalogRegion]:
@@ -115,6 +129,7 @@ class FakeCatalogMetaStore:
             "time_end_s": time_end_s,
             "bbox": bbox,
         }
+        _record_region_kind(call, region_kind)
         if wall_range is not None:
             call["wall_start"], call["wall_end"] = wall_range
         self.region_calls.append(call)
@@ -126,6 +141,7 @@ class FakeCatalogMetaStore:
             regions = [
                 region for region in regions if _time_overlaps(region, time_start_s, time_end_s)
             ]
+        regions = _kind_filter_regions(regions, region_kind)
         regions = _wall_filter_regions(regions, wall_range)
         if bbox is not None:
             regions = [region for region in regions if _bbox_overlaps(region, bbox)]
