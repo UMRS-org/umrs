@@ -408,6 +408,15 @@ _FAILED_STAMP_SQL = (
 _FAILED_REASON_MAX = 300
 
 
+def _validate_chunk_counts(total: Any, indexed: Any) -> None:
+    """Chunk provenance counts are non-negative integers with honest coverage."""
+    for name, value in (("total", total), ("indexed", indexed)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise EmbeddingMetadataError(f"chunk {name} must be a non-negative int")
+    if indexed > total:
+        raise EmbeddingMetadataError("chunk indexed must not exceed chunk total")
+
+
 @dataclass(frozen=True)
 class ChunkStamp:
     """How an artifact was cut: its scheme, its chunks, the ones indexed
@@ -416,6 +425,9 @@ class ChunkStamp:
     scheme: str
     total: int
     indexed: int
+
+    def __post_init__(self) -> None:
+        _validate_chunk_counts(self.total, self.indexed)
 
 
 async def stamp_artifact_embedded(
@@ -437,6 +449,7 @@ async def stamp_artifact_embedded(
     args: tuple[Any, ...] = (model, dim, artifact_id)
     sql = _STAMP_SQL
     if chunks is not None:
+        _validate_chunk_counts(chunks.total, chunks.indexed)
         sql = _STAMP_CHUNKS_SQL
         args += (chunks.scheme, int(chunks.total), int(chunks.indexed))
     async with pool.acquire() as conn:
