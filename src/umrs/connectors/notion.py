@@ -168,10 +168,10 @@ def _resume_pagination(
     return last_sync, {pending_cursor} if pending_cursor else set()
 
 
-def _search_resume(
-    checkpoint: SyncCheckpoint | None, body: dict[str, Any]
+def _resume_result_page(
+    checkpoint: SyncCheckpoint | None, key: str, body: dict[str, Any]
 ) -> tuple[datetime | None, set[str]]:
-    last_sync, seen_cursors = _resume_pagination(checkpoint, _SEARCH_CURSOR_KEY, body)
+    last_sync, seen_cursors = _resume_pagination(checkpoint, key, body)
     metadata = checkpoint.metadata if checkpoint else {}
     if metadata.get(_BLOCK_PAGE_ID_KEY) and metadata.get(_BLOCK_CURSOR_KEY):
         # Refetch the capped result with its original admission window; the
@@ -233,7 +233,9 @@ class NotionConnector(Connector):
     ) -> Iterator[Document]:
         """Search all pages accessible to the integration."""
         body: dict[str, Any] = {"filter": {"value": "page", "property": "object"}}
-        last_sync, seen_cursors = _search_resume(checkpoint, body)
+        last_sync, seen_cursors = _resume_result_page(
+            checkpoint, _SEARCH_CURSOR_KEY, body
+        )
         if last_sync:
             body["sort"] = {
                 "direction": "descending",
@@ -254,7 +256,7 @@ class NotionConnector(Connector):
                 doc = self._page_to_doc(page, token, max_pages, checkpoint)
                 if doc:
                     yield doc
-                elif self._search_page_capped(checkpoint, page.get("id")):
+                elif self._page_capped(checkpoint, page.get("id")):
                     # Leave before saving the next listing cursor: the next
                     # run must repeat this exact search request.
                     _set_pending_cursor(
@@ -273,9 +275,7 @@ class NotionConnector(Connector):
             body["start_cursor"] = next_cursor
 
     @staticmethod
-    def _search_page_capped(
-        checkpoint: SyncCheckpoint | None, page_id: Any
-    ) -> bool:
+    def _page_capped(checkpoint: SyncCheckpoint | None, page_id: Any) -> bool:
         metadata = checkpoint.metadata if checkpoint else {}
         return bool(
             page_id
@@ -293,7 +293,7 @@ class NotionConnector(Connector):
     ) -> Iterator[Document]:
         """Query a specific Notion database for pages."""
         body: dict[str, Any] = {}
-        last_sync, seen_cursors = _resume_pagination(
+        last_sync, seen_cursors = _resume_result_page(
             checkpoint, _DATABASE_CURSOR_KEY, body
         )
 
@@ -311,7 +311,15 @@ class NotionConnector(Connector):
                 last_edited = _parse_last_edited(page.get("last_edited_time"))
                 if _is_stale(last_edited, last_sync):
                     continue
-                doc = self._page_to_doc(page, token, max_pages)
+                doc = self._page_to_doc(page, token, max_pages, checkpoint)
+                if self._page_capped(checkpoint, page.get("id")):
+                    # Refetch this result page on the next run. Keep the
+                    # request cursor that admitted the capped page, rather
+                    # than advancing past its unprocessed results.
+                    _set_pending_cursor(
+                        checkpoint, _DATABASE_CURSOR_KEY, body.get("start_cursor")
+                    )
+                    return
                 if doc:
                     yield doc
 

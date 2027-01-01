@@ -949,6 +949,160 @@ def test_capped_block_children_resume_from_saved_cursor(
     )
 
 
+def _assert_capped_database_first_run(
+    first: Any,
+    ingested: list[Any],
+    store: InMemorySyncStateStore,
+    database_calls: list[Any],
+) -> None:
+    state = store.get("notion-test")
+    assert state is not None
+    assert (
+        first.status,
+        first.docs_synced,
+        [document.content for document in ingested],
+        state.checkpoint_json["database_next_cursor"],
+        state.checkpoint_json["block_page_id"],
+        state.checkpoint_json["block_next_cursor"],
+        state.checkpoint_json["block_text"],
+        "start_cursor" in database_calls[0][1],
+    ) == ("ok", 1, ["first"], None, "capped-page", "block-cursor", "one\ntwo", False)
+
+
+def _assert_capped_database_second_run(
+    second: Any,
+    ingested: list[Any],
+    store: InMemorySyncStateStore,
+    database_calls: list[Any],
+    block_calls: list[Any],
+) -> None:
+    state = store.get("notion-test")
+    assert state is not None
+    assert (
+        second.status,
+        second.docs_synced,
+        second.docs_skipped_dup,
+        [document.content for document in ingested],
+        state.checkpoint_json["database_next_cursor"],
+        state.checkpoint_json["block_page_id"],
+        state.checkpoint_json["block_next_cursor"],
+        [call[1].get("start_cursor") for call in database_calls[:3]],
+        block_calls[4][1],
+    ) == (
+        "ok",
+        2,
+        1,
+        ["first", "one\ntwo\nthree", "later"],
+        "database-page-b",
+        "second-capped-page",
+        "second-block-cursor",
+        [None, None, "database-page-b"],
+        {"start_cursor": "block-cursor"},
+    )
+
+
+def _assert_capped_database_third_run(
+    third: Any,
+    ingested: list[Any],
+    store: InMemorySyncStateStore,
+    database_calls: list[Any],
+    block_calls: list[Any],
+) -> None:
+    state = store.get("notion-test")
+    assert state is not None
+    source_ids = [document.source_id for document in ingested]
+    assert (
+        third.status,
+        third.docs_synced,
+        [document.content for document in ingested],
+        len(source_ids),
+        len(set(source_ids)),
+        state.checkpoint_json["database_next_cursor"],
+        [call[1].get("start_cursor") for call in database_calls],
+        block_calls[8][1],
+        tuple(
+            state.checkpoint_json[key]
+            for key in ("block_page_id", "block_next_cursor", "block_text")
+        ),
+    ) == (
+        "ok",
+        2,
+        ["first", "one\ntwo\nthree", "later", "four\nfive\nsix", "final"],
+        5,
+        5,
+        None,
+        [None, None, "database-page-b", "database-page-b", "database-page-c"],
+        {"start_cursor": "second-block-cursor"},
+        (None, None, None),
+    )
+
+
+def test_capped_database_block_children_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    first_result_page = {
+        "results": [
+            _page("first-page", _NEW_EDIT),
+            _page("capped-page", _NEW_EDIT),
+            _page("later-page", _NEW_EDIT),
+        ],
+        "next_cursor": "database-page-b",
+        "has_more": True,
+    }
+    second_result_page = {
+        "results": [
+            _page("second-capped-page", _NEW_EDIT),
+            _page("final-page", _NEW_EDIT),
+        ],
+        "next_cursor": "database-page-c",
+        "has_more": True,
+    }
+    database_calls = _install_fake_api(
+        monkeypatch,
+        connector,
+        [
+            first_result_page,
+            first_result_page,
+            second_result_page,
+            second_result_page,
+            {"results": [], "next_cursor": None, "has_more": False},
+        ],
+    )
+    block_calls = _install_fake_block_api(
+        monkeypatch,
+        connector,
+        [
+            _block_response("first"),
+            _block_response("one", "block-middle", True),
+            _block_response("two", "block-cursor", True),
+            _block_response("first"),
+            _block_response("three"),
+            _block_response("later"),
+            _block_response("four", "second-block-middle", True),
+            _block_response("five", "second-block-cursor", True),
+            _block_response("six"),
+            _block_response("final"),
+        ],
+    )
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    config = _config(database_id="database-id", max_pages=2)
+    ingested = []
+
+    first = runner.run(connector, config, ingest=ingested.append)
+
+    _assert_capped_database_first_run(first, ingested, store, database_calls)
+
+    second = runner.run(connector, config, ingest=ingested.append)
+
+    _assert_capped_database_second_run(second, ingested, store, database_calls, block_calls)
+
+    third = runner.run(connector, config, ingest=ingested.append)
+
+    _assert_capped_database_third_run(third, ingested, store, database_calls, block_calls)
+
+
 @pytest.mark.parametrize("database_id", [None, "database-id"])
 def test_notion_max_pages_counts_pages_not_result_batches(
     monkeypatch: pytest.MonkeyPatch,
