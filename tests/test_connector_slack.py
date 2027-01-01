@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import urllib.request
+from copy import deepcopy
 
 import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, Document, SyncCheckpoint
@@ -686,7 +687,9 @@ def test_slack_capped_sync_replays_failed_ingestion(monkeypatch):
         ingested.append(document)
 
     failed = runner.run(connector, config, ingest=_fail_once)
-    failed_retry = store.get(config.name).checkpoint_json["history_retry"]["C1"]
+    failed_state = store.get(config.name)
+    assert failed_state.cursor == initial_oldest
+    assert failed_state.checkpoint_json == {}
     retried = runner.run(connector, config, ingest=_fail_once)
 
     assert (
@@ -696,8 +699,6 @@ def test_slack_capped_sync_replays_failed_ingestion(monkeypatch):
         retried.docs_skipped_dup,
         len(failed.dead_letters),
         calls[:2],
-        failed_retry["errors"],
-        "history_offset" in failed_retry["position"],
         store.get(config.name).checkpoint_json["history_retry"]["C1"]["errors"],
     ) == (
         1,
@@ -706,8 +707,6 @@ def test_slack_capped_sync_replays_failed_ingestion(monkeypatch):
         1,
         1,
         [{"channel": "C1", "limit": "100", "oldest": initial_oldest}] * 2,
-        0,
-        False,
         1,
     )
 
@@ -786,9 +785,8 @@ def test_slack_failed_ingestion_preserves_other_channel_position(monkeypatch):
         ingested.append(document)
 
     failed = runner.run(connector, config, ingest=_fail_once)
-    saved = store.get(config.name).checkpoint_json
-    assert failed.docs_failed == 1
-    assert saved["history_cursor"] == {"C2": "C2-page-2"}
+    saved = store.get(config.name)
+    assert (failed.docs_failed, saved.cursor, saved.checkpoint_json) == (1, None, {})
 
     retried = runner.run(connector, config, ingest=_fail_once)
     continued = runner.run(connector, config, ingest=_fail_once)
@@ -832,8 +830,14 @@ def test_slack_capped_sync_replays_failed_thread_ingestion(monkeypatch):
         ingested.append(document)
 
     _run_capped_sync(runner, connector, config, ingested)
+    prior_state = store.get(config.name)
+    prior_cursor = prior_state.cursor
+    prior_checkpoint = deepcopy(prior_state.checkpoint_json)
     config.settings["max_messages"] = 10
     failed = runner.run(connector, config, ingest=_ingest)
+    failed_state = store.get(config.name)
+    assert failed_state.cursor == prior_cursor
+    assert failed_state.checkpoint_json == prior_checkpoint
     retried = runner.run(connector, config, ingest=_ingest)
 
     assert (failed.docs_failed, retried.docs_failed, retried.docs_synced) == (1, 0, 1)

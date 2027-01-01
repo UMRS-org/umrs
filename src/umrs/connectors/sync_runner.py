@@ -268,6 +268,10 @@ def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint
     """Reconstruct the SyncCheckpoint a connector expects."""
     if prior is None:
         return SyncCheckpoint(connector_name=name)
+    metadata = deepcopy(prior.checkpoint_json or {})
+    if prior.connector_type == "slack":
+        # A rolled-back retry bookmark must not rewind the preserved snapshot.
+        _discard_stale_retry_bookmarks(metadata, prior.errors_count)
     return SyncCheckpoint(
         connector_name=prior.name,
         last_sync=_parse_dt(prior.last_sync_at),
@@ -276,8 +280,31 @@ def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint
         errors=prior.errors_count,
         # Connectors may mutate nested resume state in place.  Keep that
         # state detached from the store's prior record for failed-run restore.
-        metadata=deepcopy(prior.checkpoint_json or {}),
+        metadata=metadata,
     )
+
+
+def _discard_stale_retry_bookmarks(metadata: dict[str, Any], errors: int) -> None:
+    """Ignore retry hints from runs whose resume metadata was rolled back."""
+    retries = metadata.get("history_retry")
+    if not isinstance(retries, dict):
+        return
+    stale = [
+        channel
+        for channel, retry in retries.items()
+        if isinstance(retry, dict) and errors > _retry_error_count(retry)
+    ]
+    for channel in stale:
+        retries.pop(channel, None)
+    if not retries:
+        metadata.pop("history_retry", None)
+
+
+def _retry_error_count(retry: dict[str, Any]) -> int:
+    value = retry.get("errors", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
 
 
 def _checkpoint_payload(
