@@ -339,12 +339,15 @@ class InMemoryEvidenceStore:
         self,
         evidence_id: str,
         status: EvidenceStatus,
+        *,
+        reviewed_by: str | None = None,
     ) -> bool:
         """Update the status of an evidence item.
 
         Args:
             evidence_id: The evidence ID
             status: The new status
+            reviewed_by: Verified caller to record in metadata, when present
 
         Returns:
             True if the evidence was found and updated, False otherwise
@@ -354,6 +357,8 @@ class InMemoryEvidenceStore:
             return False
         evd.status = status
         evd.updated_at = datetime.now(timezone.utc).isoformat()
+        if reviewed_by is not None:
+            evd.metadata["reviewed_by"] = reviewed_by
         return True
 
     def count(

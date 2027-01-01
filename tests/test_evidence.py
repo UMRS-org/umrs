@@ -337,6 +337,46 @@ def test_store_update_status():
     assert store.get_evidence(evd_id).status == EvidenceStatus.RETRACTED
 
 
+def test_pg_status_update_persists_reviewer_in_metadata():
+    """Reviewer metadata is merged with parameterized Postgres SQL."""
+    import json
+
+    from umrs.evidence.pg_store import PgEvidenceStore
+
+    class Cursor:
+        rowcount = 1
+
+        def __init__(self):
+            self.calls = []
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+
+    class Store(PgEvidenceStore):
+        def __init__(self):
+            self.cursor = Cursor()
+
+        def _cursor(self):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def cursor():
+                yield self.cursor
+
+            return cursor()
+
+    store = Store()
+    reviewer = "reviewer' OR 1=1 --"
+    assert store.update_status("evd-001", EvidenceStatus.SUPERSEDED, reviewed_by=reviewer)
+
+    sql, params = store.cursor.calls[0]
+    assert "metadata = metadata || %s::jsonb" in sql
+    assert params[0] == EvidenceStatus.SUPERSEDED.value
+    assert json.loads(params[2]) == {"reviewed_by": reviewer}
+    assert params[3] == "evd-001"
+    assert reviewer not in sql
+
+
 def test_store_update_status_nonexistent():
     """Test updating status of non-existent evidence returns False."""
     store = InMemoryEvidenceStore()

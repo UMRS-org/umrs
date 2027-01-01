@@ -68,6 +68,7 @@ def _to_response(e: Evidence) -> dict[str, Any]:
         "relevance_score": e.relevance_score,
         "citation": e.citation,
         "status": e.status.value,
+        "metadata": e.metadata,
         "created_at": e.created_at,
         "updated_at": e.updated_at,
     }
@@ -191,7 +192,11 @@ def update_status(
                 ),
             )
         caller.assert_can_access(existing.project_id)
-    found = _get_store().update_status(evidence_id, EvidenceStatus(req.status.lower()))
+    found = _get_store().update_status(
+        evidence_id,
+        EvidenceStatus(req.status.lower()),
+        reviewed_by=caller.user_id if caller is not None else None,
+    )
     if not found:
         raise_typed(
             PlatformError.evidence("not_found", f"Evidence {evidence_id} not found")
