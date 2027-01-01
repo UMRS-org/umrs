@@ -125,6 +125,34 @@ def _stop_runtime(runtime) -> None:
     venue_config.read_venues.cache_clear()
 
 
+def test_runtime_can_restrict_its_service_to_one_venue() -> None:
+    pool = MagicMock()
+    selected_venues = ["site-b"]
+    with (
+        patch.object(runtime_module, "this_site_name", return_value="site-a") as site_name,
+        patch.object(
+            runtime_module,
+            "venue_map",
+            return_value={"site-a": object(), "site-b": object()},
+        ) as read_map,
+        patch.object(runtime_module, "DurableOrchestrationService") as service_type,
+    ):
+        DurableJobRuntime(pool, venue_names=selected_venues)
+        service_type.assert_called_once_with(
+            db_pool=pool, job_store=None, venue_names=selected_venues
+        )
+        site_name.assert_not_called()
+        read_map.assert_not_called()
+
+        service_type.reset_mock()
+        DurableJobRuntime(pool)
+        service_type.assert_called_once_with(
+            db_pool=pool, job_store=None, venue_names=["site-a", "site-b"]
+        )
+        site_name.assert_called_once_with()
+        read_map.assert_called_once_with("site-a")
+
+
 def test_two_venue_runtime_claims_other_lane_while_one_hangs(tmp_path, monkeypatch) -> None:
     _write_venues(tmp_path, monkeypatch)
     monkeypatch.setattr(runtime_module, "this_site_name", lambda: "site-a")
