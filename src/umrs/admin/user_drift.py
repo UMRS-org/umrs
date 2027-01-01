@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -183,6 +184,85 @@ def _write_rows(store: UserStore, rows: list[UserRecord]) -> tuple[list, list]:
     return written, unchanged
 
 
+def _snapshot_export(paths: set[Path]) -> dict[Path, tuple[bytes, int] | None]:
+    """Keep the bytes and mode of every path the export can change."""
+    snapshot = {}
+    for path in paths:
+        try:
+            snapshot[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+        except FileNotFoundError:
+            snapshot[path] = None
+    return snapshot
+
+
+def _remove_export_path(path: Path, errors: list[OSError]) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        errors.append(exc)
+
+
+def _restore_export_path(
+    path: Path, original: tuple[bytes, int] | None, errors: list[OSError]
+) -> None:
+    try:
+        if original is None:
+            _remove_export_path(path, errors)
+            return
+        data, mode = original
+        if path.exists():
+            os.chmod(path, 0o600)
+        path.write_bytes(data)
+        os.chmod(path, mode)
+    except OSError as exc:
+        errors.append(exc)
+
+
+def _restore_export(
+    snapshot: dict[Path, tuple[bytes, int] | None], before: set[Path], directory: Path
+) -> None:
+    """Undo writes and renames, including files made by a failed export."""
+    errors: list[OSError] = []
+    for path, original in snapshot.items():
+        _restore_export_path(path, original, errors)
+    if directory.is_dir():
+        for path in directory.iterdir():
+            if path not in before and path not in snapshot:
+                _remove_export_path(path, errors)
+    if errors:
+        raise errors[0]
+
+
+def _apply_export(
+    store: UserStore,
+    rows: list[UserRecord],
+    files: dict[str, Path],
+    extra: list[str],
+    stamp: str,
+) -> tuple[list, list]:
+    """Apply one export as a filesystem transaction, restoring it on failure."""
+    affected = {store.dir / f"{row.username}.json" for row in rows}
+    for name in extra:
+        path = files[name]
+        affected.add(path)
+        affected.add(path.with_name(f".{path.name}.set-aside-{stamp}"))
+    snapshot = _snapshot_export(affected)
+    before = set(store.dir.iterdir()) if store.dir.is_dir() else set()
+    try:
+        written, unchanged = _write_rows(store, rows)
+        for name in extra:
+            _set_aside(files[name], stamp)
+    except BaseException as export_error:
+        try:
+            _restore_export(snapshot, before, store.dir)
+        except BaseException as rollback_error:
+            raise export_error from rollback_error
+        raise
+    return written, unchanged
+
+
 def export_to_json(store: UserStore, *, pool: Any = None) -> ExportResult:
     """Write every row of the store's venue as the user file the ``json``
     authority reads (each file replaced atomically), and set aside each file
@@ -195,11 +275,9 @@ def export_to_json(store: UserStore, *, pool: Any = None) -> ExportResult:
         validate_username(row.username)  # all names, before the first write
     files = {path.stem: path for path in store.json_files()}
     _refuse_empty_venue(venue, every, files)
-    written, unchanged = _write_rows(store, rows)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     extra = sorted(set(files) - {r.username for r in rows})
-    for name in extra:
-        _set_aside(files[name], stamp)
+    written, unchanged = _apply_export(store, rows, files, extra, stamp)
     return ExportResult(venue, tuple(written), tuple(unchanged), tuple(extra))
 
 
