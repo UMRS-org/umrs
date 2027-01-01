@@ -1354,3 +1354,21 @@ def test_offline_conversion_rejects_unverified_outputs(tmp_path, failure):
         execute, "output_verification", runner=fake_runner
     )
     assert failure in str(error)
+
+
+def test_offline_conversion_rejects_hardlinked_output(tmp_path):
+    output_dir = tmp_path / "output"
+
+    def fake_runner(argv, *, timeout):
+        _write_valid_offline_result(
+            _config(), SOURCE_SHA256, argv, {"model.bin": b"converted weights"}
+        )
+        os.link(output_dir / "model.bin", tmp_path / "outside-model.bin")
+        return SimpleNamespace(returncode=0)
+
+    execute = _offline_executor(_config(), tmp_path / "source", output_dir)
+    error = _assert_offline_execution_error(
+        execute, "output_verification", runner=fake_runner
+    )
+
+    assert "hard link" in str(error)

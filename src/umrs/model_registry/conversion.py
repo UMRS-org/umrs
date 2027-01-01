@@ -226,6 +226,8 @@ def _validated_output_file(output_root: Path, relative_path: str) -> Path:
             raise ValueError(f"output {relative_path!r} contains a symbolic link")
     if path.exists() and not path.is_file():
         raise ValueError(f"output {relative_path!r} is not a regular file")
+    if path.exists() and path.stat().st_nlink != 1:
+        raise ValueError(f"output {relative_path!r} must not have multiple hard links")
     return path
 
 
