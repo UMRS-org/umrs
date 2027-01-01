@@ -1419,6 +1419,9 @@ class KnowledgeStore:
         graph_clause = (
             f" AND (e.graph_id = $5 OR (e.graph_id = '' AND $6)) AND {visible}"
         )
+        async with self._pool.acquire() as conn:
+            typed = await _has_typed_columns(self._pool, conn)
+        typed_column = ", e2.relation_class" if typed else ""
         if direction == "outgoing":
             sql = f"""
                 WITH RECURSIVE walk AS (
@@ -1442,7 +1445,7 @@ class KnowledgeStore:
                 )
                 SELECT d.depth, e2.edge_id, e2.project_id, e2.source_id,
                        e2.target_id, e2.relation_type, e2.content,
-                       e2.created_at, e2.graph_id
+                       e2.created_at, e2.graph_id{typed_column}
                 FROM dedup d
                 JOIN knowledge_edges e2 ON e2.edge_id = d.edge_id
                 ORDER BY d.depth, e2.edge_id
@@ -1470,7 +1473,7 @@ class KnowledgeStore:
                 )
                 SELECT d.depth, e2.edge_id, e2.project_id, e2.source_id,
                        e2.target_id, e2.relation_type, e2.content,
-                       e2.created_at, e2.graph_id
+                       e2.created_at, e2.graph_id{typed_column}
                 FROM dedup d
                 JOIN knowledge_edges e2 ON e2.edge_id = d.edge_id
                 ORDER BY d.depth, e2.edge_id
@@ -1538,6 +1541,8 @@ class KnowledgeStore:
         relation_type: str | None,
         select_clause: str,
         node_type: str | None = None,
+        *,
+        typed: bool = False,
     ) -> tuple[str, tuple[Any, ...]]:
         """Build the shared filtered one-hop edge/neighbor-node selection."""
         if relation_type is not None:
@@ -1550,6 +1555,7 @@ class KnowledgeStore:
         legacy = graph_id == default_graph_id(project_id)
         params = (project_id, graph_id, legacy, node_id, direction, relation)
         node_type_clause = ""
+        typed_edge_column = ", e.relation_class" if typed else ""
         if node_type is not None:
             node_type_clause = " AND n.node_type = $7"
             params += (node_type,)
@@ -1560,7 +1566,7 @@ class KnowledgeStore:
             f"""WITH incident AS (
                        SELECT e.edge_id, e.project_id, e.source_id, e.target_id,
                               e.relation_type, e.content, e.created_at, e.graph_id,
-                              e.status, e.confidence,
+                              e.status, e.confidence{typed_edge_column},
                               CASE WHEN e.source_id = $4 THEN e.target_id
                                    ELSE e.source_id END AS neighbor_id
                        FROM knowledge_edges e
@@ -1610,7 +1616,15 @@ class KnowledgeStore:
         """
         if collapse not in {"edge", "neighbor"}:
             raise ValueError("collapse must be edge|neighbor")
-        select_clause = """i.edge_id, i.project_id, i.source_id, i.target_id,
+        async with self._pool.acquire() as conn:
+            typed = await _has_typed_columns(self._pool, conn)
+        typed_columns = (
+            ", i.relation_class, n.node_class AS neighbor_node_class, "
+            "n.attrs AS neighbor_attrs, n.natural_key AS neighbor_natural_key"
+            if typed
+            else ""
+        )
+        select_clause = f"""i.edge_id, i.project_id, i.source_id, i.target_id,
                           i.relation_type, i.content, i.created_at, i.graph_id,
                           i.status, i.confidence,
                           n.node_id AS neighbor_node_id,
@@ -1624,7 +1638,7 @@ class KnowledgeStore:
                           n.updated_at AS neighbor_updated_at,
                           n.graph_id AS neighbor_graph_id,
                           n.status AS neighbor_status,
-                          n.confidence AS neighbor_confidence"""
+                          n.confidence AS neighbor_confidence{typed_columns}"""
         if collapse == "neighbor":
             select_clause = "i.neighbor_id AS neighbor_id,\n" + select_clause
             select_clause += """,
@@ -1640,6 +1654,7 @@ class KnowledgeStore:
             relation_type,
             select_clause,
             node_type,
+            typed=typed,
         )
         bounded_limit = max(0, min(int(limit), _GRAPH_NEIGHBORS_MAX_LIMIT))
         bounded_offset = max(0, int(offset))
@@ -1671,6 +1686,7 @@ class KnowledgeStore:
                     graph_id=row["graph_id"],
                     status=row["status"],
                     confidence=row["confidence"],
+                    relation_class=row.get("relation_class"),
                 ),
                 KnowledgeNode(
                     node_id=row["neighbor_node_id"],
@@ -1685,6 +1701,9 @@ class KnowledgeStore:
                     graph_id=row["neighbor_graph_id"],
                     status=row["neighbor_status"],
                     confidence=row["neighbor_confidence"],
+                    node_class=row.get("neighbor_node_class"),
+                    attrs=row.get("neighbor_attrs") or {},
+                    natural_key=row.get("neighbor_natural_key"),
                 ),
             )
             for row in rows
