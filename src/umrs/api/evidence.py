@@ -86,6 +86,7 @@ def create_evidence(
         claim_id=req.claim_id,
         source_type=EvidenceSourceType(req.source_type),
         source_id=req.source_id,
+        created_by=caller.user_id if caller is not None else "",
         content=req.content,
         content_uri=req.content_uri,
         relevance_score=req.relevance_score,
