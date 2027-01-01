@@ -201,7 +201,12 @@ def sum_tokens(
         conn.commit()
     finally:
         pool.putconn(conn)
-    return int(row[0]) if row and row[0] is not None else 0
+    value = row[0] if row else None
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("token usage aggregate must be a non-negative integer or NULL")
+    return value
 
 
 def _valid_rates(rates: Any) -> bool:
