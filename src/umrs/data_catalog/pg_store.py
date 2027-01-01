@@ -369,6 +369,33 @@ class CatalogMetaStore:
             )
             conn.commit()
 
+    def anchor_node(self, project_id: str, s3_key: str, node_id: str) -> None:
+        """Associate an existing catalog object with an existing in-project node."""
+        canonical_project = (project_id or "").strip()
+        if not canonical_project or not s3_key or not node_id:
+            raise ValueError(
+                "project_id, s3_key and node_id are required for node anchoring"
+            )
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE catalog_objects AS object
+                SET node_id = %s
+                WHERE object.project_id = %s AND object.s3_key = %s
+                  AND EXISTS (
+                      SELECT 1 FROM knowledge_nodes AS node
+                      WHERE node.node_id = %s AND node.project_id = object.project_id
+                  )
+                """,
+                (node_id, canonical_project, s3_key, node_id),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                raise ValueError(
+                    "catalog object or in-project knowledge node does not exist"
+                )
+            conn.commit()
+
     def upsert_region(self, region: CatalogRegion, project_id: str) -> None:
         """Insert or update one region belonging to a project object.
 
