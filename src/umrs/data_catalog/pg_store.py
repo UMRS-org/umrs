@@ -14,6 +14,7 @@ from umrs.knowledge.access_scope import VISIBILITY_SYSTEM, visibility_predicate
 
 from .schema import CatalogObjectMeta, CatalogRegion, CatalogState
 from .scoring import CatalogHit, allowed, score_meta, token_matches, tokenize
+from .wall_clock import normalize_wall_clock_bounds, wall_clock_overlaps
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,41 @@ def _dict_cursor(conn):
     from psycopg2.extras import RealDictCursor
 
     return conn.cursor(cursor_factory=RealDictCursor)
+
+
+def _wall_candidate_clause(wall_range: tuple[datetime, datetime] | None) -> list[str]:
+    if wall_range is None:
+        return []
+    # PostgreSQL 15 cannot validate arbitrary timestamp text in SQL.  Fetch
+    # structurally eligible candidates; parse and filter them in Python.
+    return [
+        """time_origin IS NOT NULL
+                AND time_basis IS DISTINCT FROM 'raw_t'
+                AND time_origin <> 'raw_t'
+                AND time_start_s IS NOT NULL AND time_end_s IS NOT NULL"""
+    ]
+
+
+def _region_limit(
+    wall_range: tuple[datetime, datetime] | None, bounded_limit: int
+) -> tuple[str, list[Any]]:
+    if wall_range is not None:
+        return "", []
+    return "\n                LIMIT %s", [bounded_limit]
+
+
+def _apply_wall_filter(
+    regions: list[CatalogRegion],
+    wall_range: tuple[datetime, datetime] | None,
+    bounded_limit: int,
+) -> list[CatalogRegion]:
+    if wall_range is not None:
+        regions = [
+            region
+            for region in regions
+            if wall_clock_overlaps(region, wall_range[0], wall_range[1])
+        ]
+    return regions[:bounded_limit]
 
 
 def _visibility_clause(include_ambient: bool) -> str:
@@ -374,8 +410,11 @@ class CatalogMetaStore:
         time_start_s: float | None = None,
         time_end_s: float | None = None,
         bbox: list[float] | None = None,
+        wall_start: datetime | None = None,
+        wall_end: datetime | None = None,
     ) -> list[CatalogRegion]:
-        """List regions, optionally restricted to overlapping time or bbox anchors."""
+        """List regions, optionally restricted to overlapping time, wall or bbox anchors."""
+        wall_range = normalize_wall_clock_bounds(wall_start, wall_end)
         bounded_limit = max(0, min(int(limit), _MAX_REGION_LIST_LIMIT))
         clauses = ["project_id = %s", "derived_from_key = %s"]
         params: list[Any] = [project_id, s3_key]
@@ -403,7 +442,9 @@ class CatalogMetaStore:
                 AND (bbox ->> 3)::double precision >= %s"""
             )
             params.extend((bbox[2], bbox[3], bbox[0], bbox[1]))
-        params.append(bounded_limit)
+        clauses.extend(_wall_candidate_clause(wall_range))
+        limit_clause, limit_params = _region_limit(wall_range, bounded_limit)
+        params.extend(limit_params)
         with self._get_conn() as conn, _dict_cursor(conn) as cur:
             cur.execute(
                 f"""
@@ -414,13 +455,13 @@ class CatalogMetaStore:
                        derived_from_key, attrs, fragment
                 FROM catalog_regions
                 WHERE {" AND ".join(clauses)}
-                ORDER BY region_index, region_id
-                LIMIT %s
+                ORDER BY region_index, region_id{limit_clause}
                 """,
                 tuple(params),
             )
             rows = cur.fetchall()
-        return [_row_to_region(row) for row in rows]
+        regions = [_row_to_region(row) for row in rows]
+        return _apply_wall_filter(regions, wall_range, bounded_limit)
 
     def get(self, project_id: str, s3_key: str) -> CatalogObjectMeta | None:
         """Return metadata for one object after ACL check."""
