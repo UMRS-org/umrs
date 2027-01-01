@@ -316,6 +316,172 @@ def test_runner_does_not_persist_cursor_after_ingest_failure(store):
     assert [entry["source_id"] for entry in store.get("demo").dlq] == ["b"]
 
 
+def test_ingest_failure_preserves_prior_checkpoint_metadata():
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name="demo",
+            connector_type="custom",
+            cursor="page:1",
+            checkpoint_json={
+                "pending_page": "page-2",
+                "traversal": {"pending": ["doc-b"], "visited": ["doc-a"]},
+            },
+        )
+    )
+
+    class _PendingConnector(_DummyConnector):
+        def __init__(self):
+            self.resume_states = []
+
+        def fetch(self, _config, checkpoint=None):
+            self.resume_states.append(
+                (
+                    checkpoint.cursor,
+                    checkpoint.metadata["pending_page"],
+                    list(checkpoint.metadata["traversal"]["pending"]),
+                )
+            )
+            checkpoint.cursor = "page:2"
+            checkpoint.metadata["pending_page"] = "page-3"
+            checkpoint.metadata["traversal"]["pending"] = ["doc-c"]
+            yield _doc("b", "beta")
+
+    connector = _PendingConnector()
+    runner = _runner(store)
+
+    def fail_ingest(_doc):
+        raise RuntimeError("ingest unavailable")
+
+    report = runner.run(connector, _config(), ingest=fail_ingest)
+
+    state = store.get("demo")
+    assert (
+        report.docs_failed,
+        report.dead_letters,
+        state.cursor,
+        state.checkpoint_json,
+        state.errors_count,
+    ) == (
+        1,
+        [{"source_id": "b", "error": "RuntimeError: ingest unavailable"}],
+        "page:1",
+        {
+            "pending_page": "page-2",
+            "traversal": {"pending": ["doc-b"], "visited": ["doc-a"]},
+        },
+        1,
+    )
+
+    ingested = []
+    retry = runner.run(connector, _config(), ingest=ingested.append)
+
+    state = store.get("demo")
+    assert (
+        connector.resume_states,
+        [doc.source_id for doc in ingested],
+        retry.docs_failed,
+        state.cursor,
+        state.checkpoint_json["pending_page"],
+        state.checkpoint_json["traversal"]["pending"],
+    ) == (
+        [
+            ("page:1", "page-2", ["doc-b"]),
+            ("page:1", "page-2", ["doc-b"]),
+        ],
+        ["b"],
+        0,
+        "page:2",
+        "page-3",
+        ["doc-c"],
+    )
+
+
+def test_slack_ingest_failure_preserves_prior_checkpoint_metadata():
+    prior_metadata = {
+        "pending_page": "page-2",
+        "traversal": {"pending": ["doc-b"], "visited": ["doc-a"]},
+        "history_retry": {"C1": {"errors": 0, "position": {}}},
+    }
+    retry_bookmark = {
+        "C1": {"errors": 0, "position": {"history_offset": 1}}
+    }
+    store = InMemorySyncStateStore()
+    store.put(
+        SyncStateRecord(
+            name="slack-retry",
+            connector_type="slack",
+            cursor="page:1",
+            checkpoint_json=prior_metadata,
+        )
+    )
+
+    class _SlackRetryConnector(_DummyConnector):
+        @property
+        def connector_type(self):
+            return ConnectorType.SLACK
+
+        def __init__(self):
+            self.resume_states = []
+
+        def fetch(self, _config, checkpoint=None):
+            self.resume_states.append(
+                (
+                    checkpoint.cursor,
+                    checkpoint.metadata["pending_page"],
+                    list(checkpoint.metadata["traversal"]["pending"]),
+                )
+            )
+            checkpoint.cursor = "page:2"
+            checkpoint.metadata["pending_page"] = "page-3"
+            checkpoint.metadata["traversal"]["pending"] = ["doc-c"]
+            checkpoint.metadata["history_retry"] = retry_bookmark
+            checkpoint.metadata["history_cursor"] = {"C2": "next-page"}
+            yield _doc("b", "beta")
+
+    connector = _SlackRetryConnector()
+    config = ConnectorConfig(connector_type=ConnectorType.SLACK, name="slack-retry")
+    runner = _runner(store)
+
+    def _fail_ingest(_document):
+        raise RuntimeError("ingest refused")
+
+    failed = runner.run(connector, config, ingest=_fail_ingest)
+    state = store.get(config.name)
+
+    assert (
+        failed.docs_failed,
+        state.cursor,
+        state.checkpoint_json,
+        state.dlq[0]["source_id"],
+    ) == (1, "page:1", prior_metadata, "b")
+
+    ingested = []
+    succeeded = runner.run(connector, config, ingest=ingested.append)
+    state = store.get(config.name)
+
+    assert (
+        succeeded.docs_failed,
+        [doc.source_id for doc in ingested],
+        connector.resume_states,
+        state.cursor,
+        state.checkpoint_json["pending_page"],
+        state.checkpoint_json["traversal"]["pending"],
+        state.checkpoint_json["history_cursor"],
+    ) == (
+        0,
+        ["b"],
+        [
+            ("page:1", "page-2", ["doc-b"]),
+            ("page:1", "page-2", ["doc-b"]),
+        ],
+        "page:2",
+        "page-3",
+        ["doc-c"],
+        {"C2": "next-page"},
+    )
+
+
 def test_runner_does_not_persist_cursor_after_stream_failure(store):
     store.put(SyncStateRecord(name="demo", connector_type="custom", cursor="p:9"))
 

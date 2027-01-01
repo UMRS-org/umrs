@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -229,8 +230,7 @@ class ConnectorSyncRunner:
     ) -> None:
         """Write cursor + stats + DLQ back to the durable store."""
         dlq = ((prior.dlq if prior else []) + report.dead_letters)[_DLQ_CAP_DROP:]
-        checkpoint_payload = dict(prior.checkpoint_json if prior else {})
-        checkpoint_payload.update(checkpoint.metadata)
+        checkpoint_payload = _checkpoint_payload(prior, checkpoint, report)
         if report.docs_blocked:
             checkpoint_payload["last_scan"] = {
                 "blocked": report.docs_blocked,
@@ -268,14 +268,55 @@ def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint
     """Reconstruct the SyncCheckpoint a connector expects."""
     if prior is None:
         return SyncCheckpoint(connector_name=name)
+    metadata = deepcopy(prior.checkpoint_json or {})
+    if prior.connector_type == "slack":
+        # A rolled-back retry bookmark must not rewind the preserved snapshot.
+        _discard_stale_retry_bookmarks(metadata, prior.errors_count)
     return SyncCheckpoint(
         connector_name=prior.name,
         last_sync=_parse_dt(prior.last_sync_at),
         cursor=prior.cursor,
         docs_synced=prior.docs_synced,
         errors=prior.errors_count,
-        metadata=dict(prior.checkpoint_json or {}),
+        # Connectors may mutate nested resume state in place.  Keep that
+        # state detached from the store's prior record for failed-run restore.
+        metadata=metadata,
     )
+
+
+def _discard_stale_retry_bookmarks(metadata: dict[str, Any], errors: int) -> None:
+    """Ignore retry hints from runs whose resume metadata was rolled back."""
+    retries = metadata.get("history_retry")
+    if not isinstance(retries, dict):
+        return
+    stale = [
+        channel
+        for channel, retry in retries.items()
+        if isinstance(retry, dict) and errors > _retry_error_count(retry)
+    ]
+    for channel in stale:
+        retries.pop(channel, None)
+    if not retries:
+        metadata.pop("history_retry", None)
+
+
+def _retry_error_count(retry: dict[str, Any]) -> int:
+    value = retry.get("errors", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _checkpoint_payload(
+    prior: SyncStateRecord | None,
+    checkpoint: SyncCheckpoint,
+    report: SyncRunReport,
+) -> dict[str, Any]:
+    """Keep connector resume metadata unchanged when a document fails ingest."""
+    payload = deepcopy(prior.checkpoint_json if prior else {})
+    if not report.docs_failed:
+        payload.update(checkpoint.metadata)
+    return payload
 
 
 def _advance_cursor(cursor_hook, doc: Document, cursor: str | None, report: SyncRunReport):
@@ -295,6 +336,8 @@ def _cursor_for_persistence(
     report: SyncRunReport,
 ) -> str | None:
     """Select a derived cursor only after a completely successful ingest."""
+    if report.docs_failed:
+        return prior.cursor if prior else None
     cursor = checkpoint.cursor or (prior.cursor if prior else None)
     # DLQ'd ingest failures retain their historical ``ok`` report status,
     # but must not commit a cursor past documents that were not ingested.
