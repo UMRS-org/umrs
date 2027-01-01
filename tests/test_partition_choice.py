@@ -818,12 +818,7 @@ def test_a_provision_submit_records_the_backend_identity_on_the_attempt():
         registry=MagicMock(),
         port_manager=MagicMock(allocate=MagicMock(return_value=11434)),
     )
-    spec = {
-        "model": "glm-5.3",
-        "model_path": "/models/glm-5.3",
-        "launcher_fingerprint": "launcher-test",
-        "ttl_sec": 0,
-    }
+    spec = {"model": "glm-5.3", "model_path": "/models/glm-5.3", "ttl_sec": 0}
     job = Job(
         job_id="job-glm",
         project_id="proj-1",
