@@ -286,7 +286,7 @@ def _checkpoint_payload(
     report: SyncRunReport,
 ) -> dict[str, Any]:
     """Keep connector resume metadata unchanged when a document fails ingest."""
-    payload = dict(prior.checkpoint_json if prior else {})
+    payload = deepcopy(prior.checkpoint_json if prior else {})
     if not report.docs_failed:
         payload.update(checkpoint.metadata)
     return payload
