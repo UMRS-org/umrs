@@ -76,6 +76,18 @@ _KEEP_SEARCH_TEXT = " AND ".join(
     f"knowledge_nodes.content->'{key}' IS NOT DISTINCT FROM EXCLUDED.content->'{key}'"
     for key in ("chunk_md5", "header", "header_chars")
 )
+# A chunk's content is a complete snapshot, just as it is for the legacy
+# chunk upsert. In particular, a person's reindex must not retain an agent's
+# origin_actor/job_id from the previous snapshot. Keep review metadata, but
+# do not merge the rest of the old chunk into the new one.
+_CHUNK_CONTENT_SQL = (
+    "CASE WHEN EXCLUDED.content->>'kind' = 'chunk'"
+    " THEN EXCLUDED.content || (SELECT coalesce(jsonb_object_agg(k.key,"
+    " knowledge_nodes.content -> k.key), '{}'::jsonb)"
+    " FROM unnest(ARRAY['review', 'aliases_reviewed']) AS k(key)"
+    " WHERE knowledge_nodes.content ? k.key AND NOT EXCLUDED.content ? k.key)"
+    " ELSE knowledge_nodes.content || EXCLUDED.content END"
+)
 UPSERT_TYPED_NODE_SQL = f"""INSERT INTO knowledge_nodes
    (node_id, project_id, label, node_type, content, content_hash,
     source_ir, created_at, updated_at, graph_id, status, confidence,
@@ -84,7 +96,7 @@ UPSERT_TYPED_NODE_SQL = f"""INSERT INTO knowledge_nodes
    ON CONFLICT (node_id) DO UPDATE
    SET content = CASE WHEN jsonb_typeof(EXCLUDED.content) = 'object'
                        AND jsonb_typeof(knowledge_nodes.content) = 'object'
-                      THEN knowledge_nodes.content || EXCLUDED.content
+                     THEN {_CHUNK_CONTENT_SQL}
                       ELSE EXCLUDED.content END,
        content_hash = $6, source_ir = $7, updated_at = $9,
        node_class = CASE WHEN {_KEEP_CLASS}
