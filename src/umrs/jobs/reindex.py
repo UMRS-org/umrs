@@ -547,6 +547,8 @@ def _sweep(conn, spec: dict, after: str | None) -> list[str]:
     # optional scope is absent; a validated modality is used on every page.
     if spec.get("modality") is not None:
         kwargs["modality"] = spec["modality"]
+    else:  # a pass under a text model: media have their own (ADR-083)
+        kwargs["skip_media"] = True
     return select_stale_artifacts(conn, spec["target_model"], **kwargs)
 
 
