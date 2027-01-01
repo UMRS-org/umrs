@@ -245,13 +245,20 @@ def run_worker(
     return _reply_object(done, module)
 
 
+def _both_ends(text: str, head: int = 400, tail: int = 200) -> str:
+    """A crash names its cause on its first lines and a traceback on its last."""
+    if len(text) <= head + tail:
+        return text
+    return f"{text[:head]} [...] {text[-tail:]}"
+
+
 def _reply_object(done: Any, module: str) -> dict[str, Any]:
     try:
         reply = json.loads(done.stdout or "")
     except ValueError as exc:
         raise EmbeddingSandboxError(
             f"{module} sandbox exit={done.returncode}: unreadable reply; "
-            f"stderr={str(done.stderr or '')[-300:]}"
+            f"stderr={_both_ends(str(done.stderr or ''))}"
         ) from exc
     if done.returncode != 0 or not isinstance(reply, dict) or "error" in reply:
         detail = (
