@@ -49,12 +49,15 @@ from .wrappers import (
     LaunchSpec,
     MountSpec,
     RuntimeWrapper,
-    SingularityWrapper,
 )
 
 logger = logging.getLogger(__name__)
 
 EXPERIMENTAL_HYBRID_SLURM_ENV = "RIVAULT_ENABLE_EXPERIMENTAL_HYBRID_SLURM"
+_SINGULARITY_RETIREMENT_MESSAGE = (
+    "SingularityWrapper is retired (ADR-061): the mini-RiVault sandbox "
+    "is Podman-only — use the podman-compose wrapper / slurm-remote lane."
+)
 
 
 # =============================================================================
@@ -81,13 +84,6 @@ class DeploymentProfile:
 
 # Predefined deployment profiles
 DEPLOYMENT_PROFILES: dict[str, DeploymentProfile] = {
-    "slurm-singularity": DeploymentProfile(
-        name="slurm-singularity",
-        description="Experimental, not for HPC production: Slurm + Singularity",
-        execution_authority=ExecutionAuthority.SLURM,
-        target_class=SlurmTarget,
-        wrapper_class=SingularityWrapper,
-    ),
     "slurm-docker": DeploymentProfile(
         name="slurm-docker",
         description="Experimental, not for HPC production: Slurm + Docker",
@@ -162,6 +158,8 @@ class HybridOrchestrator(OrchestratorBackend):
             self._authority = self._detect_authority(target)
         elif profile:
             # Use named profile
+            if profile == "slurm-singularity":
+                raise RuntimeError(_SINGULARITY_RETIREMENT_MESSAGE)
             if profile not in DEPLOYMENT_PROFILES:
                 raise ValueError(f"Unknown deployment profile: {profile}")
 
@@ -502,7 +500,7 @@ class HybridOrchestrator(OrchestratorBackend):
         elif self._authority == ExecutionAuthority.COMPOSE:
             image = kwargs.get("image", cfg.k8s_image or DEFAULT_MINI_RIVAULT_IMAGE)
         else:  # Slurm
-            image = kwargs.get("image", cfg.singularity_image)
+            image = kwargs.get("image", DEFAULT_MINI_RIVAULT_IMAGE)
 
         return LaunchSpec(
             image=image,
@@ -566,7 +564,7 @@ class HybridOrchestrator(OrchestratorBackend):
     def _get_default_profile(self, authority: ExecutionAuthority) -> DeploymentProfile:
         """Get default profile for authority."""
         if authority == ExecutionAuthority.SLURM:
-            return DEPLOYMENT_PROFILES["slurm-singularity"]
+            raise RuntimeError(_SINGULARITY_RETIREMENT_MESSAGE)
         elif authority == ExecutionAuthority.K8S:
             return DEPLOYMENT_PROFILES["k8s-native"]
         else:

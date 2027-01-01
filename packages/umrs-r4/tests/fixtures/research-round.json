@@ -61,9 +61,9 @@
                 "items": {
                   "type": "object",
                   "properties": {
-                    "statement": {"type": "string", "maxLength": 400},
-                    "rationale": {"type": "string", "maxLength": 1200},
-                    "test": {"type": "string", "maxLength": 600}
+                    "statement": {"type": "string", "maxLength": 800},
+                    "rationale": {"type": "string", "maxLength": 2400},
+                    "test": {"type": "string", "maxLength": 1500}
                   },
                   "required": ["statement", "rationale", "test"]
                 }
@@ -92,11 +92,11 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "hypothesis": {"type": "string", "maxLength": 400},
-                  "protocol": {"type": "string", "maxLength": 2000},
-                  "controls": {"type": "string", "maxLength": 800},
-                  "resources": {"type": "string", "maxLength": 400},
-                  "refuting_outcome": {"type": "string", "maxLength": 600}
+                  "hypothesis": {"type": "string", "maxLength": 800},
+                  "protocol": {"type": "string", "maxLength": 6000},
+                  "controls": {"type": "string", "maxLength": 2000},
+                  "resources": {"type": "string", "maxLength": 1200},
+                  "refuting_outcome": {"type": "string", "maxLength": 1500}
                 },
                 "required": ["hypothesis", "protocol", "controls", "resources", "refuting_outcome"]
               }
@@ -117,9 +117,9 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "test": {"type": "string", "maxLength": 400},
-                  "power": {"type": "string", "maxLength": 600},
-                  "threats": {"type": "string", "maxLength": 1200}
+                  "test": {"type": "string", "maxLength": 1000},
+                  "power": {"type": "string", "maxLength": 1500},
+                  "threats": {"type": "string", "maxLength": 2500}
                 },
                 "required": ["test", "power", "threats"]
               }

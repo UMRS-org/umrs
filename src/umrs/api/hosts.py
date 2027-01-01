@@ -411,18 +411,27 @@ def _handed(claim: Claim) -> dict[str, Any] | None:
     if item is None:
         return None
     lease = claim.lease
+    lease_document = {
+        "lease_id": lease.lease_id,
+        "token": claim.token,
+        "expires_at": _iso(lease.expires_at),
+        "max_lifetime_at": _iso(lease.max_lifetime_at),
+    }
+    if item.role == "mcp":
+        return {
+            "assignment_id": item.assignment_id,
+            "role": item.role,
+            "job_id": item.job_id,
+            "mcp": item.worker,
+            "lease": lease_document,
+        }
     return {
         "assignment_id": item.assignment_id,
         "session_id": item.session_id,
         "role": item.role,
         "sandbox": item.sandbox,
         "worker": item.worker,
-        "lease": {
-            "lease_id": lease.lease_id,
-            "token": claim.token,
-            "expires_at": _iso(lease.expires_at),
-            "max_lifetime_at": _iso(lease.max_lifetime_at),
-        },
+        "lease": lease_document,
     }
 
 
