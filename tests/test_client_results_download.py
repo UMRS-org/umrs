@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -9,6 +10,8 @@ import client_umrs
 import pytest
 from tests.client_gateway_support import BUCKET, RUN, TOKEN, running_gateway
 from umrs.client import errors, session
+from umrs.client.manifest_download import download_manifest_outputs
+from umrs.client.transport import GatewayTransport, TransportConfig
 
 
 @pytest.fixture
@@ -207,6 +210,54 @@ def test_workflow_manifest_download_saves_declared_outputs(umrs, gateway, tmp_pa
     assert gateway.count("GET", "/manifest") == 2
     assert gateway.count("GET", "/files/download/") == 2
     assert gateway.count("GET", "/files/list") == 0
+
+
+def test_workflow_manifest_download_verifies_declared_sha256(umrs, gateway, tmp_path):
+    body = b"bytes covered by the manifest digest\n"
+    output = _manifest_output("report.txt")
+    output["checksum"] = {
+        "algorithm": "sha256",
+        "value": hashlib.sha256(body).hexdigest(),
+        "state": "verified",
+    }
+    _finished_run(gateway)
+    gateway.store.objects[(f"{BUCKET}-output", "report.txt")] = body
+    _manifest_pages(gateway, {None: _manifest_page([output])})
+    gateway.requests.clear()
+    destination = tmp_path / "verified"
+
+    code, out, _err = umrs.command(
+        "--output", "json", "workflow", "manifest", RUN, "--download", str(destination)
+    )
+
+    assert code == 0, out
+    assert json.loads(out)["files"] == [str(destination / "report.txt")]
+    assert (destination / "report.txt").read_bytes() == body
+    assert gateway.count("GET", "/manifest") == 1
+    assert gateway.count("GET", "/files/download/") == 1
+
+
+def test_workflow_manifest_download_rejects_corrupt_declared_sha256(gateway, tmp_path):
+    output = _manifest_output("report.txt")
+    output["checksum"] = {
+        "algorithm": "sha256",
+        "value": hashlib.sha256(b"the declared bytes").hexdigest(),
+        "state": "verified",
+    }
+    _finished_run(gateway)
+    gateway.store.objects[(f"{BUCKET}-output", "report.txt")] = b"corrupt bytes\n"
+    manifest = _manifest_page([output])
+    transport = GatewayTransport(TransportConfig(gateway.url, TOKEN))
+    destination = tmp_path / "corrupt"
+
+    with pytest.raises(errors.UMRSError) as raised:
+        download_manifest_outputs(transport, manifest, destination)
+
+    assert raised.value.code == "download_integrity"
+    assert "SHA-256" in raised.value.message
+    assert not (destination / "report.txt").exists()
+    assert list(destination.rglob("*.part")) == []
+    assert gateway.count("GET", "/files/download/") == 1
 
 
 def test_workflow_manifest_download_json_lists_saved_paths(umrs, gateway, tmp_path):
