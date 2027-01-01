@@ -15,7 +15,7 @@ import logging
 import secrets
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from umrs.research_sessions import ResearchSession, SessionLoopLink
@@ -148,7 +148,13 @@ async def create_session(
         metadata=request.metadata,
     )
     store.create(session)
-    return SessionResponse(session=session.to_dict())
+    persisted = store.get(session.session_id)
+    if persisted is None:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Session {session.session_id} was not persisted",
+        )
+    return SessionResponse(session=persisted.to_dict())
 
 
 @router.get("", response_model=ListSessionsResponse)
