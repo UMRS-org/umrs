@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+from catalog_store_fake import FakeCatalogMetaStore
 from umrs.data_catalog.pg_store import CatalogMetaStore
 from umrs.data_catalog.schema import CatalogRegion
 
@@ -94,6 +96,35 @@ def _bbox_overlaps(region_bbox: list[float] | None, query_bbox: list[float]) -> 
     )
 
 
+def _wall_candidate(row: dict[str, Any]) -> bool:
+    """Model only the structural SQL prefilter, never timestamp parsing."""
+    return (
+        row["time_origin"] is not None
+        and row["time_basis"] != "raw_t"
+        and row["time_origin"] != "raw_t"
+        and row["time_start_s"] is not None
+        and row["time_end_s"] is not None
+    )
+
+
+def _wall_candidate_rows(
+    rows: list[dict[str, Any]],
+    statement: str,
+    wall_candidates: bool,
+    params: list[Any],
+) -> tuple[list[dict[str, Any]], int | None]:
+    if not wall_candidates:
+        return rows, params.pop()
+    assert "LIMIT %s" not in statement
+    return [row for row in rows if _wall_candidate(row)], None
+
+
+def _bounded_rows(rows: list[dict[str, Any]], limit: int | None) -> list[dict[str, Any]]:
+    if limit is None:
+        return rows
+    return rows[:limit]
+
+
 class _RegionCursor:
     def __init__(self, pool: _RegionPool) -> None:
         self._pool = pool
@@ -146,8 +177,8 @@ class _RegionCursor:
 
     def _list(self, statement: str, params: tuple[Any, ...]) -> None:
         project_id, object_key = params[:2]
-        limit = params[-1]
-        filter_params = list(params[2:-1])
+        wall_candidates = "time_origin IS NOT NULL" in statement
+        filter_params = list(params[2:])
         rows = self._project_rows(project_id, object_key)
         if "time_start_s <= %s" in statement:
             query_end, query_start = filter_params[:2]
@@ -158,9 +189,10 @@ class _RegionCursor:
             del filter_params[:4]
             query_bbox = [query_x_min, query_y_min, query_x_max, query_y_max]
             rows = [row for row in rows if _bbox_overlaps(row["bbox"], query_bbox)]
+        rows, limit = _wall_candidate_rows(rows, statement, wall_candidates, filter_params)
         assert not filter_params
         rows.sort(key=lambda row: (row["region_index"], row["region_id"]))
-        self._rows = [_jsonb_row(row) for row in rows[:limit]]
+        self._rows = [_jsonb_row(row) for row in _bounded_rows(rows, limit)]
         self.rowcount = len(self._rows)
 
     def fetchall(self) -> list[dict[str, Any]]:
@@ -488,3 +520,192 @@ def test_list_regions_applies_time_and_bbox_overlap_filters() -> None:
     _assert_region_ids(store, regions, [], bbox=[0.0, 0.0, 0.05, 0.05])
 
     _assert_combined_filter_sql(pool)
+
+
+_WALL_ORIGIN = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def _wall_region(
+    region_id: str,
+    region_index: int,
+    start: float | None = 0.0,
+    end: float | None = 10.0,
+    **overrides: Any,
+) -> CatalogRegion:
+    anchor = {
+        "time_origin": _WALL_ORIGIN.isoformat(),
+        "time_basis": "media_seconds",
+    }
+    anchor.update(overrides)
+    return _region(
+        region_id=region_id,
+        region_index=region_index,
+        time_start_s=start,
+        time_end_s=end,
+        **anchor,
+    )
+
+
+def _wall_clock_regions() -> list[CatalogRegion]:
+    return [
+        _wall_region("query-start-touch", 0, -10.0, 0.0),
+        _wall_region("query-end-touch", 1, 10.0, 20.0),
+        _wall_region(
+            "offset-origin",
+            2,
+            10.0,
+            20.0,
+            time_origin="2026-01-01T01:00:00+01:00",
+        ),
+        _wall_region("disjoint", 3, 30.0, 40.0),
+        _wall_region("null-origin", 4, time_origin=None),
+        _wall_region("raw-origin", 5, time_origin="raw_t"),
+        _wall_region("naive-origin", 7, time_origin="2026-01-01T00:00:00"),
+        _wall_region("malformed-origin", 8, time_origin="not-a-timestamp"),
+        _wall_region("unknown-origin", 9, time_origin="media_start"),
+        _wall_region("incomplete", 10, end=None),
+    ]
+
+
+def _wall_clock_store(store_kind: str) -> tuple[Any, _RegionPool]:
+    pool = _RegionPool()
+    store = FakeCatalogMetaStore() if store_kind == "fake" else CatalogMetaStore(pool)
+    return store, pool
+
+
+def _assert_wall_clock_sql(pool: _RegionPool, expected_params: tuple[Any, ...]) -> None:
+    sql, params = pool.statements[-1]
+    guards = (
+        "time_origin IS NOT NULL",
+        "time_basis IS DISTINCT FROM 'raw_t'",
+        "time_origin <> 'raw_t'",
+        "time_start_s IS NOT NULL",
+        "time_end_s IS NOT NULL",
+        "ORDER BY region_index, region_id",
+    )
+    assert all(guard in sql for guard in guards)
+    assert "LIMIT" not in sql
+    forbidden = (
+        "pg_input_is_valid",
+        "time_origin::",
+        "cast(time_origin",
+        "to_timestamp(time_origin",
+        "to_date(time_origin",
+    )
+    assert all(fragment not in sql.lower() for fragment in forbidden)
+    assert params == expected_params
+
+
+@pytest.mark.parametrize("store_kind", ["fake", "postgres"])
+def test_list_regions_wall_clock_overlap_excludes_ineligible_anchors(store_kind: str) -> None:
+    store, pool = _wall_clock_store(store_kind)
+    for region in _wall_clock_regions():
+        store.upsert_region(region, _PROJECT)
+    wall_start = datetime(2025, 12, 31, 19, 0, tzinfo=timezone(timedelta(hours=-5)))
+    wall_end = wall_start + timedelta(seconds=10)
+
+    regions = store.list_regions(_PROJECT, _OBJECT_KEY, wall_start=wall_start, wall_end=wall_end)
+
+    assert [region.region_id for region in regions] == [
+        "query-start-touch",
+        "query-end-touch",
+        "offset-origin",
+    ]
+    if store_kind == "fake":
+        assert store.region_calls[-1] == {
+            "project_id": _PROJECT,
+            "s3_key": _OBJECT_KEY,
+            "limit": 100,
+            "time_start_s": None,
+            "time_end_s": None,
+            "bbox": None,
+            "wall_start": _WALL_ORIGIN,
+            "wall_end": _WALL_ORIGIN + timedelta(seconds=10),
+        }
+    else:
+        _assert_wall_clock_sql(pool, (_PROJECT, _OBJECT_KEY))
+
+
+@pytest.mark.parametrize("store_kind", ["fake", "postgres"])
+def test_list_regions_wall_clock_composes_with_media_and_bbox(store_kind: str) -> None:
+    store, pool = _wall_clock_store(store_kind)
+    for region in _wall_clock_regions():
+        store.upsert_region(region, _PROJECT)
+
+    regions = store.list_regions(
+        _PROJECT,
+        _OBJECT_KEY,
+        time_start_s=5.0,
+        time_end_s=15.0,
+        bbox=[0.15, 0.15, 0.25, 0.25],
+        wall_start=_WALL_ORIGIN,
+        wall_end=_WALL_ORIGIN + timedelta(seconds=10),
+    )
+
+    assert [region.region_id for region in regions] == ["query-end-touch", "offset-origin"]
+    if store_kind == "postgres":
+        _assert_wall_clock_sql(
+            pool,
+            (_PROJECT, _OBJECT_KEY, 15.0, 5.0, 0.25, 0.25, 0.15, 0.15),
+        )
+        sql = pool.statements[-1][0]
+        assert "time_start_s <= %s AND time_end_s >= %s" in sql
+        assert "jsonb_array_length(bbox) = 4" in sql
+
+
+@pytest.mark.parametrize("store_kind", ["fake", "postgres"])
+def test_list_regions_wall_clock_applies_limit_after_filtering(store_kind: str) -> None:
+    store, _ = _wall_clock_store(store_kind)
+    late_match = _wall_region("late-match", 20, 5.0, 10.0)
+    for region in [*_wall_clock_regions()[3:], late_match]:
+        store.upsert_region(region, _PROJECT)
+
+    regions = store.list_regions(
+        _PROJECT,
+        _OBJECT_KEY,
+        limit=1,
+        wall_start=_WALL_ORIGIN,
+        wall_end=_WALL_ORIGIN + timedelta(seconds=10),
+    )
+
+    assert [region.region_id for region in regions] == ["late-match"]
+
+
+@pytest.mark.parametrize("store_kind", ["fake", "postgres"])
+def test_list_regions_wall_clock_rejects_invalid_bounds_before_read(store_kind: str) -> None:
+    store, pool = _wall_clock_store(store_kind)
+    invalid_ranges = (
+        {"wall_start": _WALL_ORIGIN},
+        {"wall_end": _WALL_ORIGIN},
+        {"wall_start": _WALL_ORIGIN.replace(tzinfo=None), "wall_end": _WALL_ORIGIN},
+        {
+            "wall_start": _WALL_ORIGIN + timedelta(seconds=1),
+            "wall_end": _WALL_ORIGIN,
+        },
+    )
+
+    for bounds in invalid_ranges:
+        with pytest.raises(ValueError, match="wall"):
+            store.list_regions(_PROJECT, _OBJECT_KEY, **bounds)
+
+    assert pool.statements == []
+    if store_kind == "fake":
+        assert store.region_calls == []
+
+
+def test_fake_list_regions_without_wall_clock_keeps_legacy_region_call() -> None:
+    store = FakeCatalogMetaStore()
+    region = _wall_region("legacy", 0)
+    store.upsert_region(region, _PROJECT)
+
+    assert store.list_regions(_PROJECT, _OBJECT_KEY) == [region]
+    assert store.region_calls == [
+        {
+            "project_id": _PROJECT,
+            "s3_key": _OBJECT_KEY,
+            "limit": 100,
+            "time_start_s": None,
+            "time_end_s": None,
+            "bbox": None,
+        }
+    ]

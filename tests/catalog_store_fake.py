@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 from math import isfinite
 from typing import Any
 
@@ -10,6 +11,7 @@ from umrs.data_catalog.pg_store import derive_project_id
 from umrs.data_catalog.query import CatalogHit
 from umrs.data_catalog.schema import CatalogObjectMeta, CatalogRegion, CatalogState
 from umrs.data_catalog.scoring import allowed, score_meta, tokenize
+from umrs.data_catalog.wall_clock import normalize_wall_clock_bounds, wall_clock_overlaps
 
 
 def _validate_time_filters(time_start_s: float | None, time_end_s: float | None) -> None:
@@ -52,6 +54,16 @@ def _bbox_overlaps(region: CatalogRegion, query_bbox: list[float]) -> bool:
     return x1 <= query_x2 and y1 <= query_y2 and x2 >= query_x1 and y2 >= query_y1
 
 
+def _wall_filter_regions(
+    regions: list[CatalogRegion], wall_range: tuple[datetime, datetime] | None
+) -> list[CatalogRegion]:
+    if wall_range is None:
+        return regions
+    return [
+        region for region in regions if wall_clock_overlaps(region, wall_range[0], wall_range[1])
+    ]
+
+
 class FakeCatalogMetaStore:
     """Dict-backed ``CatalogMetaStore`` stand-in for unit tests."""
 
@@ -91,17 +103,21 @@ class FakeCatalogMetaStore:
         time_start_s: float | None = None,
         time_end_s: float | None = None,
         bbox: list[float] | None = None,
+        wall_start: datetime | None = None,
+        wall_end: datetime | None = None,
     ) -> list[CatalogRegion]:
-        self.region_calls.append(
-            {
-                "project_id": project_id,
-                "s3_key": s3_key,
-                "limit": limit,
-                "time_start_s": time_start_s,
-                "time_end_s": time_end_s,
-                "bbox": bbox,
-            }
-        )
+        wall_range = normalize_wall_clock_bounds(wall_start, wall_end)
+        call = {
+            "project_id": project_id,
+            "s3_key": s3_key,
+            "limit": limit,
+            "time_start_s": time_start_s,
+            "time_end_s": time_end_s,
+            "bbox": bbox,
+        }
+        if wall_range is not None:
+            call["wall_start"], call["wall_end"] = wall_range
+        self.region_calls.append(call)
         _validate_time_filters(time_start_s, time_end_s)
         _validate_bbox_filter(bbox)
         bounded_limit = max(0, min(int(limit), 100))
@@ -110,6 +126,7 @@ class FakeCatalogMetaStore:
             regions = [
                 region for region in regions if _time_overlaps(region, time_start_s, time_end_s)
             ]
+        regions = _wall_filter_regions(regions, wall_range)
         if bbox is not None:
             regions = [region for region in regions if _bbox_overlaps(region, bbox)]
         return deepcopy(regions[:bounded_limit])
