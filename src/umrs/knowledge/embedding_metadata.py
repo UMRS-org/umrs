@@ -347,7 +347,8 @@ def stamp_embeddings_current(
     cur.execute(
         "UPDATE knowledge_artifacts "
         "SET embedding_model = %s, embedding_dim = %s, embedded_at = %s, "
-        "embedding_status = 'current', updated_at = %s "
+        "embedding_status = 'current', updated_at = %s, "
+        "metadata = COALESCE(metadata, '{}'::jsonb) - 'embed_failed' "
         "WHERE artifact_id = ANY(%s)",
         (model, dim_value, ts, ts, ids),
     )
