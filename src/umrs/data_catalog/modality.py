@@ -13,6 +13,8 @@ _MAGIC = {
     b"II*\x00": "image",
     b"MM\x00*": "image",
     b"RIFF": "video",  # may be audio/webp; refined below
+    b"FLV": "video",
+    b"\x00\x00\x01\xba": "video",  # MPEG program stream pack start code
     b"FORM": "binary",  # AIFF/AIFF-C are refined below
     b".snd": "audio",
     b"fLaC": "audio",
@@ -30,7 +32,7 @@ _TEXT_EXTENSIONS = {".txt", ".md", ".log", ".csv", ".tsv", ".json", ".yaml", ".y
 _STRUCTURED_EXTENSIONS = {".json", ".csv", ".tsv", ".yaml", ".yml"}
 _DOC_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".pptx", ".ppt"}
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp"}
-_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".flv", ".mpg", ".mpeg"}
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 _NOTEBOOK_EXTENSIONS = {".ipynb"}
 _DIRECT_SUFFIX_MODALITIES = {
