@@ -19,6 +19,7 @@ See DEVELOPMENT_OBJECTIVES.md Section 8.1 for design details.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -26,6 +27,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import threading
 from collections.abc import Callable, Iterable, Mapping
@@ -206,11 +208,70 @@ def _validated_unique_outputs(
     return validated_outputs
 
 
-def _file_sha256_and_size(path: Path) -> tuple[str, int]:
-    """Hash an output while streaming it, and count the bytes that were read."""
+def _walks_without_links() -> bool:
+    """Whether this platform opens a path part by part and refuses links."""
+    return hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd
+
+
+def _open_beneath(output_root: Path, relative_path: str) -> int:
+    """Open an output by walking from ``output_root``; no part may be a link."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parts = PurePosixPath(relative_path).parts
+    fd = os.open(output_root, flags | os.O_DIRECTORY)
+    for depth, part in enumerate(parts, start=1):
+        parent = fd
+        try:
+            kind = os.O_DIRECTORY if depth < len(parts) else 0
+            fd = os.open(part, flags | kind, dir_fd=parent)
+        finally:
+            os.close(parent)
+    return fd
+
+
+def _open_and_recheck(output_root: Path, relative_path: str) -> int:
+    """Without a link-refusing walk: open, then see that the path, checked
+    again, still names the opened file."""
+    fd = os.open(output_root / relative_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        path = _validated_output_file(output_root, relative_path)
+        if not os.path.samestat(os.lstat(path), os.fstat(fd)):
+            raise ValueError(f"output {relative_path!r} changed while it was opened")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_output(output_root: Path, relative_path: str) -> int:
+    """A descriptor of an output beneath ``output_root``, never of a link's
+    target. Links above the root are the caller's (linked home and data paths
+    are common), so the root is given resolved."""
+    if not _walks_without_links():
+        return _open_and_recheck(output_root, relative_path)
+    try:
+        return _open_beneath(output_root, relative_path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(
+                f"output {relative_path!r} contains a symbolic link"
+            ) from exc
+        raise
+
+
+def _file_sha256_and_size(output_root: Path, relative_path: str) -> tuple[str, int]:
+    """Hash an output while streaming it, and count the bytes that were read.
+
+    The file is checked through its open descriptor: what was checked is what
+    is read, whatever happens to its name meanwhile.
+    """
     digest = hashlib.sha256()
     size_bytes = 0
-    with path.open("rb") as stream:
+    with os.fdopen(_open_output(output_root, relative_path), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"output {relative_path!r} is not a regular file")
+        if info.st_nlink != 1:
+            raise ValueError(f"output {relative_path!r} must not have multiple hard links")
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
             size_bytes += len(chunk)
@@ -891,7 +952,9 @@ class ConversionPipeline:
                     f"output {relative_path!r} is outside the output root"
                 )
             try:
-                actual_sha256, actual_size = _file_sha256_and_size(path)
+                actual_sha256, actual_size = _file_sha256_and_size(
+                    root, relative_path
+                )
             except FileNotFoundError as exc:
                 raise ValueError(f"output {relative_path!r} is missing") from exc
             if actual_sha256 != output["sha256"]:
