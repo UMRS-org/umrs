@@ -18,6 +18,7 @@ from tests.user_authority_lanes import (
     open_real_pool,
     put_row,
 )
+from umrs.admin import user_drift
 from umrs.admin.user_authority import (
     AUTHORITY_ENV,
     UserStoreUnavailable,
@@ -453,6 +454,30 @@ def test_export_never_sets_every_file_aside_for_a_venue_without_rows(pg, tmp_pat
     with pytest.raises(UserStoreError, match="has no users rows"):
         export_to_json(wrong)
     assert (store.dir / "alice.json").is_file()
+
+
+def test_export_rolls_back_all_files_when_a_later_write_fails(
+    pg, store, monkeypatch
+):
+    _drifted(pg, store)
+    _write_file(store, "fileonly-too", email=_SECRET_MAIL)
+    before = {path.name: path.read_bytes() for path in store.dir.iterdir()}
+    set_aside = user_drift._set_aside
+    set_asides = 0
+
+    def fail_second_set_aside(path, stamp):
+        nonlocal set_asides
+        set_asides += 1
+        if set_asides == 2:
+            raise OSError("injected export failure")
+        return set_aside(path, stamp)
+
+    monkeypatch.setattr(user_drift, "_set_aside", fail_second_set_aside)
+    with pytest.raises(OSError, match="injected export failure"):
+        export_to_json(store)
+
+    assert set_asides == 2
+    assert {path.name: path.read_bytes() for path in store.dir.iterdir()} == before
 
 
 # ── the user file: its mode ──────────────────────────────────────────────────
