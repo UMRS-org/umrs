@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -24,7 +23,7 @@ from . import llm_chat
 
 logger = logging.getLogger(__name__)
 
-_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+_JSON_DECODER = json.JSONDecoder()
 
 AGENT_SYSTEM_PROMPT = (
     "You are a research-loop iteration agent for an autonomous scientific "
@@ -246,11 +245,12 @@ class UmrsAgentIterationExecutor:
 
     @staticmethod
     def _parse_reply(text: str) -> dict[str, Any]:
-        match = _JSON_BLOCK_RE.search(text)
-        if match is None:
+        object_start = text.find("{")
+        array_start = text.find("[")
+        if object_start < 0 or 0 <= array_start < object_start:
             return {"_parse_error": True, "raw": text[:200]}
         try:
-            payload = json.loads(match.group())
+            payload, _end = _JSON_DECODER.raw_decode(text, object_start)
         except json.JSONDecodeError:
             return {"_parse_error": True, "raw": text[:200]}
         return (
