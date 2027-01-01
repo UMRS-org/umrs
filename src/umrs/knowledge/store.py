@@ -131,8 +131,8 @@ _SEARCH_TEXT_RECHECK_S = 60.0
 # pool) are dropped on the next store, and the memo is bounded.
 _SEARCH_TEXT_MEMO_MAX = 64
 _search_text_probes: dict[int, tuple[Any, bool, float]] = {}
-# The same memo shape for migration 0147's typed columns (ADR-081 W2a); probed
-# only when a typed row is written, so untyped writers never see the probe.
+# The same memo shape for migration 0147's typed columns (ADR-081 W2a); reads
+# use it to retain the legacy projection, and untyped writers never see the probe.
 _typed_probes: dict[int, tuple[Any, bool, float]] = {}
 _ProbeMemo = dict[int, tuple[Any, bool, float]]
 
@@ -183,7 +183,7 @@ async def _has_typed_columns(pool: Any, conn: Any) -> bool:
     _remember_probe(_typed_probes, pool, present)
     if not present:
         logger.info(
-            "knowledge_nodes.node_class absent (migration 0147): typed rows written untyped"
+            "knowledge_nodes.node_class absent (migration 0147): using untyped knowledge rows"
         )
     return present
 
@@ -1373,17 +1373,22 @@ class KnowledgeStore:
         visible, scope_params = self._reads.rows(first=len(params) + 1)
         params.extend(scope_params)
         async with self._pool.acquire() as conn:
+            typed = await _has_typed_columns(self._pool, conn)
+            typed_columns = ", node_class, attrs, natural_key" if typed else ""
             rows = await conn.fetch(
                 f"""SELECT node_id, project_id, label, node_type,
                           content, content_hash, source_ir,
                           created_at, updated_at, graph_id,
-                          status, confidence
+                          status, confidence{typed_columns}
                    FROM knowledge_nodes
                    WHERE project_id = $1{graph_clause} AND {visible}
                    ORDER BY created_at""",
                 *params,
             )
-            return [KnowledgeNode(**dict(r)) for r in rows]
+            return [
+                KnowledgeNode(**{**dict(row), "attrs": row.get("attrs") or {}})
+                for row in rows
+            ]
 
     async def walk_closure(
         self,
@@ -1510,10 +1515,12 @@ class KnowledgeStore:
         visible, scope_params = self._reads.edges(first=len(params) + 1)
         params.extend(scope_params)
         async with self._pool.acquire() as conn:
+            typed = await _has_typed_columns(self._pool, conn)
+            typed_column = ", relation_class" if typed else ""
             rows = await conn.fetch(
                 f"""SELECT edge_id, project_id, source_id, target_id,
                           relation_type, content, created_at, graph_id,
-                          status, confidence
+                          status, confidence{typed_column}
                    FROM knowledge_edges
                    WHERE project_id = $1{graph_clause} AND {visible}
                    ORDER BY created_at""",

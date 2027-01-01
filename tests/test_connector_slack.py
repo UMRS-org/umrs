@@ -770,6 +770,323 @@ def test_slack_capped_thread_does_not_advance_history_page(monkeypatch):
     assert history_calls[1]["oldest"] == "1700000005.000005"
 
 
+def _capped_thread_pages():
+    parent = {
+        "ts": "105.000000",
+        "thread_ts": "105.000000",
+        "reply_count": 4,
+        "user": "u1",
+        "text": "parent",
+    }
+    replies = [
+        {"ts": f"10{index}.000000", "user": "u2", "text": f"reply {index}"}
+        for index in range(6, 10)
+    ]
+    older_messages = [
+        {"ts": "104.000000", "user": "u3", "text": "older 1"},
+        {"ts": "103.000000", "user": "u4", "text": "older 2"},
+    ]
+    history_pages = {
+        "": {
+            "messages": [parent],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "older-history"},
+        },
+        "older-history": {"messages": older_messages, "has_more": False},
+    }
+    reply_pages = {
+        "": {
+            "messages": [parent, *replies[:2]],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "more-replies"},
+        },
+        "more-replies": {
+            "messages": replies[2:],
+            "has_more": False,
+        },
+    }
+
+    return parent, history_pages, reply_pages
+
+
+def _fake_capped_thread_api(history_pages, reply_pages, calls):
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.history" and params.get("oldest"):
+            return {"messages": [], "has_more": False}
+        pages = history_pages if endpoint == "conversations.history" else reply_pages
+        return pages[params.get("cursor", "")]
+
+    return _api_get
+
+
+def _run_capped_thread_backlog(runner, connector, config, ingested):
+    for expected in (2, 2, 2, 1):
+        result = _run_capped_sync(runner, connector, config, ingested)
+        assert result.docs_seen == expected
+        assert result.docs_synced > 0
+
+
+def _assert_thread_backlog_complete(store, config):
+    saved = store.get(config.name).checkpoint_json
+    assert saved["thread_position"] == {}
+    assert saved["history_cursor"] == {}
+    assert saved["history_oldest"] == {}
+    assert saved["history_offset"] == {}
+
+
+def _assert_thread_backlog_drained(runner, connector, config, ingested, store):
+    drained = _run_capped_sync(runner, connector, config, ingested)
+    assert drained.docs_seen == 0
+    assert [doc.content for doc in ingested].count("parent") == 1
+    _assert_thread_backlog_complete(store, config)
+
+
+def test_slack_capped_sync_resumes_thread_replies(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=2)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    calls = []
+    parent, history_pages, reply_pages = _capped_thread_pages()
+    monkeypatch.setattr(
+        connector, "_api_get", _fake_capped_thread_api(history_pages, reply_pages, calls)
+    )
+
+    _run_capped_thread_backlog(runner, connector, config, ingested)
+
+    assert [doc.content for doc in ingested] == [
+        "parent",
+        "reply 6",
+        "reply 7",
+        "reply 8",
+        "reply 9",
+        "older 1",
+        "older 2",
+    ]
+    reply_calls = [params for endpoint, params in calls if endpoint == "conversations.replies"]
+    assert reply_calls == [
+        {"channel": "C1", "ts": parent["ts"], "limit": "100"},
+        {"channel": "C1", "ts": parent["ts"], "limit": "100"},
+        {
+            "channel": "C1",
+            "ts": parent["ts"],
+            "limit": "100",
+            "cursor": "more-replies",
+        },
+        {
+            "channel": "C1",
+            "ts": parent["ts"],
+            "limit": "100",
+            "cursor": "more-replies",
+        },
+    ]
+    assert calls[-1] == (
+        "conversations.history",
+        {"channel": "C1", "limit": "100", "cursor": "older-history"},
+    )
+    _assert_thread_backlog_drained(runner, connector, config, ingested, store)
+
+
+def test_slack_capped_thread_resumes_next_reply_page_at_boundary(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=3)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    parent = {"ts": "3", "thread_ts": "3", "reply_count": 4, "text": "parent"}
+    replies = [{"ts": str(index), "text": f"reply {index}"} for index in range(4, 8)]
+    history = {"": {"messages": [parent], "has_more": False}}
+    thread = {
+        "": {
+            "messages": [parent, *replies[:2]],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "next"},
+        },
+        "next": {"messages": replies[2:], "has_more": False},
+    }
+    calls = []
+
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        pages = history if endpoint == "conversations.history" else thread
+        return pages[params.get("cursor", "")]
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+    _run_capped_sync(runner, connector, config, ingested)
+    saved = store.get(config.name).checkpoint_json
+    assert saved["thread_position"]["C1"]["cursor"] == "next"
+    assert saved["thread_position"]["C1"]["offset"] == 0
+
+    _run_capped_sync(runner, connector, config, ingested)
+
+    assert [doc.content for doc in ingested] == [
+        "parent",
+        "reply 4",
+        "reply 5",
+        "reply 6",
+        "reply 7",
+    ]
+    assert calls[2][1]["cursor"] == "next"
+
+
+def _exact_cap_thread_api(history_pages, reply_pages, calls):
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.history" and params.get("oldest"):
+            return {"messages": [], "has_more": False}
+        pages = history_pages if endpoint == "conversations.history" else reply_pages
+        return pages[params.get("cursor", "")]
+
+    return _api_get
+
+
+def test_slack_capped_sync_resumes_thread_replies_at_exact_cap(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=2)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    calls = []
+    parent = {
+        "ts": "105.000000",
+        "thread_ts": "105.000000",
+        "reply_count": 3,
+        "user": "u1",
+        "text": "parent",
+    }
+    replies = [
+        {"ts": f"10{index}.000000", "user": "u2", "text": f"reply {index}"}
+        for index in range(6, 9)
+    ]
+    history_pages = {
+        "": {
+            "messages": [parent],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "older-history"},
+        },
+        "older-history": {
+            "messages": [{"ts": "104.000000", "user": "u3", "text": "older"}],
+            "has_more": False,
+        },
+    }
+    reply_pages = {
+        "": {
+            "messages": [parent, *replies[:2]],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "more-replies"},
+        },
+        "more-replies": {"messages": replies[2:], "has_more": False},
+    }
+    monkeypatch.setattr(
+        connector, "_api_get", _exact_cap_thread_api(history_pages, reply_pages, calls)
+    )
+
+    results = [
+        _run_capped_sync(runner, connector, config, ingested) for _ in range(4)
+    ]
+
+    assert [doc.content for doc in ingested] == [
+        "parent",
+        "reply 6",
+        "reply 7",
+        "reply 8",
+        "older",
+    ]
+    assert results[2].docs_synced == 1
+    assert results[3].docs_seen == 0
+
+
+def test_slack_capped_sync_saves_thread_when_parent_fills_cap(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=1)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    calls = []
+    parent = {"ts": "105", "thread_ts": "105", "reply_count": 1, "text": "parent"}
+    history_pages = {
+        "": {"messages": [parent, {"ts": "104", "text": "older"}], "has_more": False}
+    }
+    reply_pages = {
+        "": {"messages": [parent, {"ts": "106", "text": "reply"}], "has_more": False}
+    }
+    monkeypatch.setattr(
+        connector, "_api_get", _exact_cap_thread_api(history_pages, reply_pages, calls)
+    )
+
+    results = [_run_capped_sync(runner, connector, config, ingested) for _ in range(3)]
+
+    assert [doc.content for doc in ingested] == ["parent", "reply", "older"]
+    assert [result.docs_synced for result in results] == [1, 1, 1]
+    _assert_thread_backlog_complete(store, config)
+
+
+def test_slack_capped_sync_resumes_thread_with_spare_budget(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=3)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    calls = []
+    _parent, history_pages, reply_pages = _capped_thread_pages()
+    monkeypatch.setattr(
+        connector, "_api_get", _fake_capped_thread_api(history_pages, reply_pages, calls)
+    )
+
+    results = [_run_capped_sync(runner, connector, config, ingested) for _ in range(4)]
+
+    assert [doc.content for doc in ingested] == [
+        "parent",
+        "reply 6",
+        "reply 7",
+        "reply 8",
+        "reply 9",
+        "older 1",
+        "older 2",
+    ]
+    assert results[1].docs_synced == 3
+    assert results[2].docs_synced == 1
+    assert results[3].docs_seen == 0
+    _assert_thread_backlog_complete(store, config)
+
+
+def test_slack_capped_sync_keeps_history_offset_after_new_thread(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=2)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    calls = []
+    parent = {"ts": "105", "thread_ts": "105", "reply_count": 1, "text": "parent"}
+    history_pages = {
+        "": {"messages": [parent, {"ts": "104", "text": "older"}], "has_more": False}
+    }
+    reply_pages = {
+        "": {"messages": [parent, {"ts": "106", "text": "reply"}], "has_more": False}
+    }
+    monkeypatch.setattr(
+        connector, "_api_get", _exact_cap_thread_api(history_pages, reply_pages, calls)
+    )
+
+    _run_capped_sync(runner, connector, config, ingested)
+    _run_capped_sync(runner, connector, config, ingested)
+
+    assert [doc.content for doc in ingested] == ["parent", "reply", "older"]
+    assert calls[2][1] == {"channel": "C1", "limit": "100"}
+    _assert_thread_backlog_complete(store, config)
+
+
 def test_slack_capped_completed_thread_saves_history_cursor(monkeypatch):
     connector = SlackConnector()
     config = _config()
