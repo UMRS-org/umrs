@@ -2,18 +2,20 @@
 Tests for Phase 1 sandbox launcher fixes.
 
 Covers:
-- slurm_runner: SINGULARITYENV_ prefix, source bind mount, metrics path
+- slurm_runner: retired Singularity execution refusal
 - runner: _generate_container_env UMRS_* passthrough
 - plugin_runner.entrypoint: env-var parsing, step import, manifest emission
 - user_workflow: _read_step_manifest, async invocation pattern
 """
 
+import asyncio
 import json
 import os
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from umrs.pipeline_sdk.workflow import (
     ExecutionMode,
     OutputSpec,
@@ -170,97 +172,41 @@ class TestStepAdapterReservedEnv:
 
 
 # =========================================================================
-# 2. slurm_runner — sbatch script generation
+# 2. slurm_runner — retired Singularity execution
 # =========================================================================
 
 
-class TestSlurmSbatchScript:
-    """Verify sbatch script fixes: SINGULARITYENV_, source bind, metrics path."""
+class TestSlurmSingularityRetired:
+    """The retired runner must fail before validation or job submission."""
 
-    def test_env_vars_use_singularityenv_prefix(self):
-        with tempfile.TemporaryDirectory() as td:
-            runner = SlurmPluginRunner(work_dir=td)
-            spec = _make_plugin_spec()
-            plugin_id = "test-abc123"
+    def test_execute_refuses_singularity_before_submission(self, tmp_path):
+        runner = SlurmPluginRunner(work_dir=str(tmp_path))
+        spec = _make_plugin_spec()
 
-            job_dir = Path(td) / "plugin_jobs" / plugin_id
-            job_dir.mkdir(parents=True)
-            script_path = job_dir / "job.sh"
+        with (
+            patch.object(PluginRunner, "validate_spec", new_callable=AsyncMock) as validate_spec,
+            patch.object(
+                SlurmPluginRunner, "_execute_backend", new_callable=AsyncMock
+            ) as execute_backend,
+            patch.object(SlurmPluginRunner, "_submit_job", new_callable=AsyncMock) as submit_job,
+            patch(
+                "umrs.plugins.slurm_runner.asyncio.create_subprocess_exec",
+                new_callable=AsyncMock,
+            ) as subprocess_exec,
+            patch.object(
+                SlurmPluginRunner, "_generate_sbatch_script", create=True
+            ) as generate_script,
+            pytest.raises(RuntimeError, match=r"Singularity.*retired") as error,
+        ):
+            asyncio.run(runner.execute(spec))
 
-            runner._generate_sbatch_script(script_path, plugin_id, spec)
-            script = script_path.read_text()
-
-            # All env exports should use SINGULARITYENV_ prefix
-            assert "SINGULARITYENV_PLUGIN_ENTRYPOINT" in script
-            assert "SINGULARITYENV_UMRS_STEP_NAME" in script
-            # Old-style plain exports should NOT appear
-            lines = [l for l in script.splitlines() if l.startswith("export ")]
-            for line in lines:
-                assert "SINGULARITYENV_" in line, f"Missing prefix: {line}"
-
-    def test_source_dir_bound_for_local_path(self):
-        with tempfile.TemporaryDirectory() as td:
-            runner = SlurmPluginRunner(work_dir=td)
-            spec = _make_plugin_spec(source_uri="/opt/user_scripts")
-            plugin_id = "test-src123"
-
-            job_dir = Path(td) / "plugin_jobs" / plugin_id
-            job_dir.mkdir(parents=True)
-            script_path = job_dir / "job.sh"
-
-            runner._generate_sbatch_script(script_path, plugin_id, spec)
-            script = script_path.read_text()
-
-            assert "/opt/user_scripts:/source:ro" in script
-
-    def test_metrics_path_is_host_side(self):
-        with tempfile.TemporaryDirectory() as td:
-            runner = SlurmPluginRunner(work_dir=td)
-            spec = _make_plugin_spec()
-            plugin_id = "test-met456"
-
-            job_dir = Path(td) / "plugin_jobs" / plugin_id
-            job_dir.mkdir(parents=True)
-            script_path = job_dir / "job.sh"
-
-            runner._generate_sbatch_script(script_path, plugin_id, spec)
-            script = script_path.read_text()
-
-            # Metrics should be written to the host-side path, not /workspace
-            host_metrics = str(job_dir / "metrics.txt")
-            assert host_metrics in script
-            assert "/workspace/metrics.txt" not in script
-
-    def test_entrypoint_is_umrs_module(self):
-        with tempfile.TemporaryDirectory() as td:
-            runner = SlurmPluginRunner(work_dir=td)
-            spec = _make_plugin_spec()
-            plugin_id = "test-ep789"
-
-            job_dir = Path(td) / "plugin_jobs" / plugin_id
-            job_dir.mkdir(parents=True)
-            script_path = job_dir / "job.sh"
-
-            runner._generate_sbatch_script(script_path, plugin_id, spec)
-            script = script_path.read_text()
-
-            assert "python -m umrs.plugins.plugin_runner.entrypoint" in script
-            assert "python -m plugin_runner.entrypoint" not in script
-
-    def test_gpu_line_present_when_gpu_requested(self):
-        with tempfile.TemporaryDirectory() as td:
-            runner = SlurmPluginRunner(work_dir=td)
-            spec = _make_plugin_spec(gpu_count=2)
-            plugin_id = "test-gpu"
-
-            job_dir = Path(td) / "plugin_jobs" / plugin_id
-            job_dir.mkdir(parents=True)
-            script_path = job_dir / "job.sh"
-
-            runner._generate_sbatch_script(script_path, plugin_id, spec)
-            script = script_path.read_text()
-
-            assert "#SBATCH --gpus=2" in script
+        assert "Podman" in str(error.value)
+        assert "Kubernetes" in str(error.value)
+        validate_spec.assert_not_awaited()
+        execute_backend.assert_not_awaited()
+        submit_job.assert_not_awaited()
+        subprocess_exec.assert_not_awaited()
+        generate_script.assert_not_called()
 
 
 # =========================================================================
