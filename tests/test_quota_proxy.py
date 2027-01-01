@@ -387,6 +387,18 @@ class TestCapUnset:
 
 
 class TestFailClosed:
+    @pytest.mark.parametrize("field", ["tokens_per_day_user", "tokens_per_day_project", "rpm_user"])
+    @pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "10"])
+    def test_malformed_token_and_rpm_limits_fail_closed(self, monkeypatch, field, value):
+        app, _pool, broker, calls = _app(monkeypatch, limits_fn=_limits(**{field: value}))
+
+        res = _post(app)
+
+        assert res.status_code == 503
+        assert res.headers["x-platform-error-code"] == "quota.unavailable"
+        assert res.json()["error"] == "quota.unavailable"
+        assert calls == [] and ("deny", "quota.unavailable") in broker.ops
+
     def test_limits_unreadable_is_503(self, monkeypatch):
         def broken(*_a):
             raise RuntimeError("rules table unreadable")
