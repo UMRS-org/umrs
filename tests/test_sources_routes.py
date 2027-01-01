@@ -956,6 +956,57 @@ def test_the_tree_is_what_the_worker_reads(client, worker):
     assert len(worker.asked) == 1
 
 
+def test_source_tree_pages_large_listings_without_truncation(client, monkeypatch):
+    import umrs.api.sources as mod
+
+    source = _made(client)
+    worker = _Worker()
+    monkeypatch.setattr(mod, "_worker", lambda: worker)
+    entries = [
+        {"path": f"/f{i:03}.bin", "name": f"f{i:03}.bin", "is_dir": False}
+        for i in range(175)
+    ]
+
+    def tree(*asked):
+        worker.asked.append(asked)
+        return list(reversed(entries))
+
+    worker.tree = tree
+    url = f"/umrs/sources/{source['id']}/tree"
+    first = client.get(url, headers=_headers())
+    first_page = first.json()
+    assert (first.status_code, first_page) == (
+        200,
+        {
+            "status": "ok",
+            "source_id": source["id"],
+            "path": "",
+            "entries": entries[:100],
+            "next_offset": 100,
+        },
+    )
+
+    second = client.get(
+        url, params={"offset": first_page["next_offset"]}, headers=_headers()
+    )
+    second_page = second.json()
+    assert (second.status_code, second_page) == (
+        200,
+        {
+            "status": "ok",
+            "source_id": source["id"],
+            "path": "",
+            "entries": entries[100:],
+            "next_offset": None,
+        },
+    )
+    assert first_page["entries"] + second_page["entries"] == entries
+
+    for params in ({"offset": -1}, {"limit": 0}, {"limit": 1001}):
+        assert client.get(url, params=params, headers=_headers()).status_code == 422
+    assert len(worker.asked) == 2
+
+
 def test_a_failed_tree_names_the_reason(client, worker):
     from umrs.sources.worker_client import WorkerRefused, WorkerUnavailable
 
