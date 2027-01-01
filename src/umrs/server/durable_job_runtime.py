@@ -75,12 +75,17 @@ class DurableJobRuntime:
         db_pool,
         service: DurableOrchestrationService | None = None,
         job_store: JobStore | None = None,
+        venue_names: list[str] | None = None,
     ):
         self._db_pool = db_pool
         self._service = service or DurableOrchestrationService(
             db_pool=db_pool,
             job_store=job_store,
-            venue_names=list(venue_map(this_site_name())),
+            venue_names=(
+                list(venue_map(this_site_name()))
+                if venue_names is None
+                else venue_names
+            ),
         )
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
