@@ -41,6 +41,7 @@ from umrs.audit.step_events import (
 )
 from umrs.knowledge.llm_chat import resolve_service_key
 from umrs.metrics import METRICS
+from umrs.orchestrator.tunnel_pool import node_url
 from umrs.pipeline_sdk.dag import DAGScheduler, DAGValidationError
 from umrs.pipeline_sdk.step import (
     Step,
@@ -1355,7 +1356,7 @@ def _bind_step_endpoint(
     if not (decision.endpoint_id and decision.api_base):
         return
     metadata[EXECUTOR_ENDPOINT_METADATA_KEY] = {
-        "api_base": decision.api_base,
+        "api_base": node_url(decision.api_base),
         "kind": "bentoml" if decision.serving_backend == "bentoml" else "vllm",
         "api_key": decision.api_key or "",
         "headers": dict(decision.headers or {}),

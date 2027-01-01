@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,35 @@ class TunnelPoolConfig:
     bind_address: str = "127.0.0.1"  # Local bind address
 
 
+#: The pools of this process, for :func:`node_url`.
+_POOLS: weakref.WeakSet[TunnelPool] = weakref.WeakSet()
+
+
+def _tunnel_to(host: str, port: int | None) -> TunnelSpec | None:
+    """The live tunnel that listens on ``host:port`` of this machine."""
+    for pool in list(_POOLS):
+        if host != pool.bind_address:
+            continue
+        for spec in pool.active_tunnels:
+            if spec.local_port == port:
+                return spec
+    return None
+
+
+def node_url(url: str) -> str:
+    """*url* as the cluster's own nodes reach it.
+
+    The server reaches a model through a tunnel on its loopback. A job on a
+    compute node that gets that address asks itself and is refused, so the
+    address of one of our tunnels becomes the node and port behind it. Any
+    other address is returned as it is."""
+    parts = urlsplit(url)
+    spec = _tunnel_to(parts.hostname or "", parts.port)
+    if spec is None:
+        return url
+    return urlunsplit(parts._replace(netloc=f"{spec.remote_host}:{spec.remote_port}"))
+
+
 class TunnelPool:
     """
     Manages dynamic SSH forward tunnels for compute node endpoint access.
@@ -82,6 +113,12 @@ class TunnelPool:
         self._tunnels: dict[str, TunnelSpec] = {}  # key: "host:port"
         self._next_port = config.local_port_min
         self._lock = asyncio.Lock()
+        _POOLS.add(self)
+
+    @property
+    def bind_address(self) -> str:
+        """The address of this machine the tunnels listen on."""
+        return self._config.bind_address
 
     def _tunnel_key(self, remote_host: str, remote_port: int) -> str:
         return f"{remote_host}:{remote_port}"

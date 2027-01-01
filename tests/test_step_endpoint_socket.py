@@ -41,6 +41,11 @@ from test_staged_job_script import (
 from test_umrs_step_helper import helper, run
 from umrs.orchestrator.site_config import StepExecutorConfig, _step_executor_env
 from umrs.orchestrator.ssh_control import SSHControlConfig
+from umrs.orchestrator.tunnel_pool import (
+    TunnelPool,
+    TunnelPoolConfig,
+    TunnelSpec,
+)
 from umrs.pipeline_sdk.step import StepContext
 from umrs.pipeline_sdk.workflow import StepSpec
 from umrs.server import workflow_runner as wr
@@ -389,6 +394,30 @@ def test_the_runner_hands_a_socket_lane_the_routed_endpoint():
     }
     wr._bind_step_endpoint(_SocketLane(), metadata, _decision(serving_backend="vllm"))
     assert metadata[EXECUTOR_ENDPOINT_METADATA_KEY]["kind"] == "vllm"
+
+
+def _pool_with_tunnel(alive: bool = True) -> TunnelPool:
+    pool = TunnelPool(TunnelPoolConfig(ssh_target="login"))
+    process = SimpleNamespace(returncode=None if alive else 255)
+    pool._tunnels["gb10-07:8401"] = TunnelSpec("gb10-07", 8401, 12220, process)
+    return pool
+
+
+@pytest.mark.parametrize(
+    ("alive", "routed", "handed"),
+    [
+        (True, "http://127.0.0.1:12220/v1", "http://gb10-07:8401/v1"),
+        (True, "http://127.0.0.1:12221", "http://127.0.0.1:12221"),
+        (True, "http://other:12220", "http://other:12220"),
+        (False, "http://127.0.0.1:12220", "http://127.0.0.1:12220"),
+    ],
+)
+def test_a_step_gets_the_node_behind_the_servers_tunnel(alive, routed, handed):
+    pool = _pool_with_tunnel(alive)
+    metadata: dict = {}
+    wr._bind_step_endpoint(_SocketLane(), metadata, _decision(api_base=routed))
+    assert pool.active_tunnels or not alive
+    assert metadata[EXECUTOR_ENDPOINT_METADATA_KEY]["api_base"] == handed
 
 
 @pytest.mark.parametrize(
