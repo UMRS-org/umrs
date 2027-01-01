@@ -257,6 +257,27 @@ def test_instance_listing_store_failure_is_unavailable(
 # ── stop ───────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("failure", ["lookup", "cancel"])
+def test_stop_store_failure_is_typed_unavailable(client, store, monkeypatch, failure) -> None:
+    job = store.add("proj-a")
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("private stop store failure")
+
+    if failure == "lookup":
+        monkeypatch.setattr(mcp_api.mcp_instances, "project_instance", fail)
+    else:
+        monkeypatch.setattr(store, "cancel_job", fail)
+
+    answer = client.delete(f"/umrs/mcp/instances/{job.job_id}", headers=ALICE)
+
+    assert code(answer) == (503, "mcp.unavailable")
+    assert answer.json() == {"detail": "Job store not available"}
+    assert job.job_id not in answer.text
+    assert "private stop store failure" not in answer.text
+    assert (store.cancelled, store.restarted, store.retried) == ([], [], [])
+
+
 def test_a_stop_cancels_the_job_through_the_store(client, store) -> None:
     job = store.add("proj-a", user="carol")  # any member of the project may stop it
     answer = client.delete(f"/umrs/mcp/instances/{job.job_id}", headers=ALICE)
@@ -433,6 +454,27 @@ def test_restart_without_a_job_store_is_typed_unavailable(client, monkeypatch) -
     monkeypatch.setattr(jobs_api, "_job_store", None)
     answer = client.post("/umrs/mcp/instances/job-unknown/restart", headers=ALICE)
     assert code(answer) == (503, "mcp.unavailable")
+
+
+@pytest.mark.parametrize("failure", ["lookup", "restart"])
+def test_restart_store_failure_is_typed_unavailable(client, store, monkeypatch, failure) -> None:
+    job = store.add("proj-a")
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("private restart store failure")
+
+    if failure == "lookup":
+        monkeypatch.setattr(mcp_api.mcp_instances, "project_instance", fail)
+    else:
+        monkeypatch.setattr(store, "restart_mcp_job", fail)
+
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=ALICE)
+
+    assert code(answer) == (503, "mcp.unavailable")
+    assert answer.json() == {"detail": "Job store not available"}
+    assert job.job_id not in answer.text
+    assert "private restart store failure" not in answer.text
+    assert (store.restarted, store.retried, store.cancelled) == ([], [], [])
 
 
 def test_an_admin_restarts_an_instance_of_any_project_at_this_site(client, store) -> None:
