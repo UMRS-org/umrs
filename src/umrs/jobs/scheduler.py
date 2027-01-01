@@ -185,7 +185,9 @@ class Scheduler:
         self._stats["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
 
         # Claim jobs ready to run
-        job_ids = self.job_store.claim_next_jobs(limit=self.batch_size)
+        job_ids = await asyncio.to_thread(
+            self.job_store.claim_next_jobs, limit=self.batch_size
+        )
 
         if not job_ids:
             return
