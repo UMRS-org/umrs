@@ -22,6 +22,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import uuid
@@ -246,8 +247,8 @@ class JobService:
 
         install_job_event_listener()
 
-        # Run boot reconciliation
-        result = reconcile_on_startup(self._job_store)
+        # Run boot reconciliation without blocking the shared event loop.
+        result = await asyncio.to_thread(reconcile_on_startup, self._job_store)
         logger.info(f"Boot reconciliation: {result}")
 
         await self._recover_model_download_registry()
