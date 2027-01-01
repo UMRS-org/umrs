@@ -196,7 +196,7 @@ class Scheduler:
         logger.debug(f"Claimed {len(job_ids)} jobs for scheduling")
 
         # Batch-fetch job details to avoid N+1 queries.
-        jobs_by_id = self.job_store.get_jobs_batch(job_ids)
+        jobs_by_id = await asyncio.to_thread(self.job_store.get_jobs_batch, job_ids)
 
         # Process each job (sequential to respect advisory locks)
         for job_id in job_ids:
@@ -216,51 +216,13 @@ class Scheduler:
         When ``job`` is provided the N+1 lookup to get_job() is skipped.
         """
         try:
-            # Get job details (avoid N+1 when already provided by caller)
-            if job is None:
-                job = self.job_store.get_job(job_id)
-
-            # Record scheduling delay (time from ready to actual schedule)
-            _record_scheduling_delay(job)
-
-            # Get appropriate backend
-            try:
-                backend = self.backend_factory(job.job_type)
-            except (JobStoreError, OSError, RuntimeError) as e:
-                if isinstance(e, ExtensionJobUnavailableError):
-                    self._skip_unavailable_job_type(job, e)
-                    return
-                logger.error(
-                    f"backend_factory failed for job {job_id} "
-                    f"(type={job.job_type.value}): {e}"
-                )
-                self._stats["jobs_failed"] += 1
-                METRICS.scheduler_cycle("backend_factory_error")
+            prepared = await asyncio.to_thread(self._prepare_attempt, job_id, job)
+            if prepared is None:
                 return
+            job, attempt, backend = prepared
 
-            getattr(self, "_unavailable_jobs", set()).discard(job_id)
-
-            # Create attempt (this acquires advisory lock)
-            attempt_id = self.job_store.create_attempt(
-                job_id=job_id,
-                backend=backend.backend_name,
-            )
-
-            # Get attempt details
-            attempt = self.job_store.get_attempt(attempt_id)
-
-            logger.info(
-                f"Scheduling job {job_id} (type={job.job_type.value}, "
-                f"attempt={attempt_id}, backend={backend.backend_name})"
-            )
-
-            # Update status detail
-            self.job_store.update_attempt_status_detail(
-                attempt_id, "submitting to backend"
-            )
-
-            # Submit to backend
-            await self._submit_attempt(job_id, job, (attempt_id, attempt), backend)
+            # Submit to backend on the event loop.
+            await self._submit_attempt(job_id, job, attempt, backend)
 
         except BatchSlotsFullError as e:
             # Not a failure: the chunk is claimed again once a slot is free.
@@ -274,6 +236,54 @@ class Scheduler:
             logger.exception(f"Unexpected error scheduling {job_id}")
             self._stats["jobs_failed"] += 1
             METRICS.scheduler_cycle("unexpected_error")
+
+    def _prepare_attempt(
+        self, job_id: str, job: Job | None
+    ) -> tuple[Job, tuple[str, JobAttempt], OrchestratorBackend] | None:
+        """Prepare one claimed job without occupying the event-loop thread."""
+        # Get job details (avoid N+1 when already provided by caller).
+        if job is None:
+            job = self.job_store.get_job(job_id)
+
+        # Record scheduling delay (time from ready to actual schedule).
+        _record_scheduling_delay(job)
+
+        # Get appropriate backend.
+        try:
+            backend = self.backend_factory(job.job_type)
+        except (JobStoreError, OSError, RuntimeError) as e:
+            if isinstance(e, ExtensionJobUnavailableError):
+                self._skip_unavailable_job_type(job, e)
+                return None
+            logger.error(
+                f"backend_factory failed for job {job_id} "
+                f"(type={job.job_type.value}): {e}"
+            )
+            self._stats["jobs_failed"] += 1
+            METRICS.scheduler_cycle("backend_factory_error")
+            return None
+
+        getattr(self, "_unavailable_jobs", set()).discard(job_id)
+
+        # Create attempt (this acquires advisory lock).
+        attempt_id = self.job_store.create_attempt(
+            job_id=job_id,
+            backend=backend.backend_name,
+        )
+
+        # Get attempt details.
+        attempt = self.job_store.get_attempt(attempt_id)
+
+        logger.info(
+            f"Scheduling job {job_id} (type={job.job_type.value}, "
+            f"attempt={attempt_id}, backend={backend.backend_name})"
+        )
+
+        # Update status detail.
+        self.job_store.update_attempt_status_detail(
+            attempt_id, "submitting to backend"
+        )
+        return job, (attempt_id, attempt), backend
 
     def _skip_unavailable_job_type(
         self, job: Job, unavailable: ExtensionJobUnavailableError
