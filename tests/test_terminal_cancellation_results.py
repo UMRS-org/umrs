@@ -245,6 +245,8 @@ def test_status_checkers_read_the_backend_registry() -> None:
             "rows_failed": 1,
             "s3_key": key,
         }
+        if terminal_state == "completed":
+            metrics.update(size_bytes=128, content_hash="a" * 64)
         if terminal_state == "cancelled":
             metrics["cancel_reason"] = "stop requested"
         ctx = SimpleNamespace(attempt_id=attempt.attempt_id, progress={"status": "running"})
