@@ -527,7 +527,7 @@ def _attempt_ended_event(
 def _collect_timeline_events(
     store: Any, cutoff: datetime, limit: int
 ) -> list[dict[str, Any]]:
-    """Gather job/attempt events from the job store (best effort)."""
+    """Gather job/attempt events, or fail closed when the store is unreadable."""
     events: list[dict[str, Any]] = []
 
     try:
@@ -546,8 +546,12 @@ def _collect_timeline_events(
             attempts = store.get_attempts_for_job(job.job_id)
             events.extend(_attempt_events(job, attempts, cutoff))
 
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — a store fault is a typed 503
         logger.warning("Failed to build timeline: %s", exc)
+        raise_typed(
+            PlatformError.jobs("unavailable", "Operations timeline unavailable"),
+            cause=exc,
+        )
 
     return events
 

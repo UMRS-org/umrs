@@ -102,6 +102,21 @@ def test_signed_admin_reads_the_timeline(strict, client, timeline_store):
     assert [e["job_id"] for e in body["events"]] == ["job-1"]
 
 
+def test_ops_timeline_does_not_hide_job_store_failure(strict, client, timeline_store, monkeypatch):
+    monkeypatch.setattr(timeline_store, "list_jobs", lambda **_kw: [])
+    empty = client.get("/umrs/ops/timeline", headers=_headers("root", "ops", admin=True))
+    assert empty.status_code == 200
+    assert empty.json()["events"] == []
+
+    def fail_list_jobs(*args, **kwargs):
+        raise RuntimeError("job store unavailable")
+
+    monkeypatch.setattr(timeline_store, "list_jobs", fail_list_jobs)
+    resp = client.get("/umrs/ops/timeline", headers=_headers("root", "ops", admin=True))
+    assert resp.status_code == 503
+    assert resp.headers["x-platform-error-code"] == "jobs.unavailable"
+
+
 def test_signed_non_admin_is_refused_the_timeline(strict, client, timeline_store):
     resp = client.get("/umrs/ops/timeline", headers=_headers("alice", "proj-a"))
     assert resp.status_code == 403
