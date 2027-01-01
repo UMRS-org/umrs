@@ -99,6 +99,45 @@ def test_artifact_diff_preserves_added_and_removed_behavior() -> None:
     ]
 
 
+def test_repeated_artifact_uris_are_compared_by_occurrence() -> None:
+    repeated = "s3://artifacts/repeated"
+    added = "s3://artifacts/added"
+    removed = "s3://artifacts/removed"
+    prov_a = _provenance(
+        "job-a",
+        [
+            {"uri": repeated, "sha256": "old-first"},
+            {"uri": repeated, "sha256": "same-last"},
+            {"uri": added, "sha256": "same-added"},
+            {"uri": removed, "sha256": "same-removed"},
+            {"uri": removed, "sha256": "removed-duplicate"},
+        ],
+    )
+    prov_b = _provenance(
+        "job-b",
+        [
+            {"uri": repeated, "sha256": "new-first"},
+            {"uri": repeated, "sha256": "same-last"},
+            {"uri": added, "sha256": "same-added"},
+            {"uri": added, "sha256": "added-duplicate"},
+            {"uri": removed, "sha256": "same-removed"},
+        ],
+    )
+
+    diff = compute_provenance_diff(prov_a, prov_b)
+
+    assert diff.artifact_diffs == [
+        FieldDiff(field=added, old="absent", new="present"),
+        FieldDiff(field=removed, old="present", new="absent"),
+        FieldDiff(
+            field=f"{repeated}:sha256",
+            old="old-first",
+            new="new-first",
+        ),
+    ]
+    assert diff.summary["artifact_changes"] == 3
+
+
 def test_repeated_step_names_are_compared_by_occurrence() -> None:
     traces_a = [
         {"status": "same"},
