@@ -83,6 +83,15 @@ def _nonnegative_int(value: Any) -> int:
     return max(value, 0)
 
 
+_RETRY_POSITION_KEYS = (
+    "history_cursor",
+    "history_oldest",
+    "history_offset",
+    "history_thread_complete",
+    "thread_position",
+)
+
+
 def _string(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
@@ -175,6 +184,7 @@ class _ChannelHistory:
     ) -> None:
         self.checkpoint = checkpoint
         self.channel_id = channel_id
+        self._restore_failed_run()
         self.cursor = self._read("history_cursor")
         self.seen_cursors = {self.cursor} if self.cursor else set()
         self.oldest = self._initial_oldest()
@@ -204,6 +214,75 @@ class _ChannelHistory:
         if self._has_saved_oldest():
             return self._read("history_oldest")
         return getattr(self.checkpoint, "cursor", None)
+
+    def _restore_failed_run(self) -> None:
+        """Rewind only this channel when the last run recorded new failures."""
+        retry = self._retry_point()
+        if retry is None:
+            return
+        errors = _nonnegative_int(getattr(self.checkpoint, "errors", 0))
+        if errors <= _nonnegative_int(retry.get("errors")):
+            return
+        position = retry.get("position", {})
+        if not isinstance(position, dict):
+            return
+        for key in _RETRY_POSITION_KEYS:
+            if key in position:
+                self._restore_retry_value(key, position[key])
+            else:
+                self._clear_retry_value(key)
+
+    def _retry_point(self) -> dict[str, Any] | None:
+        if self.checkpoint is None:
+            return None
+        retries = self.checkpoint.metadata.get("history_retry", {})
+        if not isinstance(retries, dict):
+            return None
+        retry = retries.get(self.channel_id)
+        return retry if isinstance(retry, dict) else None
+
+    def _restore_retry_value(self, key: str, value: Any) -> None:
+        stored = self.checkpoint.metadata.get(key, {})
+        positions = dict(stored) if isinstance(stored, dict) else {}
+        # Keep an explicit null cursor: it makes a saved in-page offset valid.
+        positions[self.channel_id] = value
+        self.checkpoint.metadata[key] = positions
+
+    def _clear_retry_value(self, key: str) -> None:
+        stored = self.checkpoint.metadata.get(key, {})
+        if not isinstance(stored, dict):
+            return
+        positions = dict(stored)
+        positions.pop(self.channel_id, None)
+        self.checkpoint.metadata[key] = positions
+
+    def save_retry_point(self) -> None:
+        """Save the full traversal start; dedup makes conservative replay safe."""
+        if self.checkpoint is None:
+            return
+        stored = self.checkpoint.metadata.get("history_retry", {})
+        retries = dict(stored) if isinstance(stored, dict) else {}
+        retries[self.channel_id] = {
+            "errors": _nonnegative_int(getattr(self.checkpoint, "errors", 0)),
+            "position": {
+                key: self._retry_position(key)
+                for key in _RETRY_POSITION_KEYS
+                if self._has_retry_position(key)
+            },
+        }
+        self.checkpoint.metadata["history_retry"] = retries
+
+    def _has_retry_position(self, key: str) -> bool:
+        value = self.checkpoint.metadata.get(key)
+        if isinstance(value, dict):
+            return self.channel_id in value
+        return isinstance(value, str)
+
+    def _retry_position(self, key: str) -> Any:
+        value = self.checkpoint.metadata.get(key)
+        if isinstance(value, dict):
+            return value.get(self.channel_id)
+        return value
 
     def _has_completed_thread(self) -> bool:
         positions = self._positions("history_thread_complete")
@@ -503,6 +582,7 @@ class SlackConnector(Connector):
     ) -> Iterator[Document]:
         """Fetch messages from a single channel."""
         history = _ChannelHistory(checkpoint, channel_id, include_threads)
+        history.save_retry_point()
         params = history.params()
         fetched = 0
         for reply in self._resume_thread(token, channel_id, max_messages, history):

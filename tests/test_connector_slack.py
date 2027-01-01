@@ -640,6 +640,218 @@ def test_slack_repeated_history_cursor_preserves_resume_position(monkeypatch):
     assert checkpoint.metadata["history_oldest"] == {}
 
 
+def test_slack_capped_sync_replays_failed_ingestion(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=False, max_messages=2)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    initial_oldest = "1699999999.000000"
+    store.put(
+        SyncStateRecord(
+            name=config.name,
+            connector_type=config.connector_type.value,
+            cursor=initial_oldest,
+        )
+    )
+    calls = []
+    ingested = []
+    newest_ts = "1700000003.000003"
+    pages = {
+        initial_oldest: {
+            "messages": [
+                {"ts": newest_ts, "user": "u3", "text": "newest"},
+                {"ts": "1700000002.000002", "user": "u2", "text": "retry me"},
+                {"ts": "1700000001.000001", "user": "u1", "text": "successful"},
+            ],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "history-page-2"},
+        },
+        "history-page-2": {
+            "messages": [
+                {"ts": "1700000000.000000", "user": "u0", "text": "older"}
+            ],
+            "has_more": False,
+        },
+        newest_ts: {"messages": [], "has_more": False},
+    }
+    monkeypatch.setattr(connector, "_api_get", _fake_capped_history_api(pages, calls))
+    failed_once = False
+
+    def _fail_once(document):
+        nonlocal failed_once
+        if document.content == "retry me" and not failed_once:
+            failed_once = True
+            raise RuntimeError("ingest failed")
+        ingested.append(document)
+
+    failed = runner.run(connector, config, ingest=_fail_once)
+    failed_retry = store.get(config.name).checkpoint_json["history_retry"]["C1"]
+    retried = runner.run(connector, config, ingest=_fail_once)
+
+    assert (
+        failed.docs_synced,
+        failed.docs_failed,
+        retried.docs_synced,
+        retried.docs_skipped_dup,
+        len(failed.dead_letters),
+        calls[:2],
+        failed_retry["errors"],
+        "history_offset" in failed_retry["position"],
+        store.get(config.name).checkpoint_json["history_retry"]["C1"]["errors"],
+    ) == (
+        1,
+        1,
+        1,
+        1,
+        1,
+        [{"channel": "C1", "limit": "100", "oldest": initial_oldest}] * 2,
+        0,
+        False,
+        1,
+    )
+
+    continued = runner.run(connector, config, ingest=_fail_once)
+    later = runner.run(connector, config, ingest=_fail_once)
+
+    assert (
+        continued.docs_synced,
+        later.docs_synced,
+        [doc.content for doc in ingested],
+        calls[2:],
+    ) == (
+        2,
+        0,
+        ["newest", "retry me", "successful", "older"],
+        [
+            {"channel": "C1", "limit": "100", "oldest": initial_oldest},
+            {
+                "channel": "C1",
+                "limit": "100",
+                "oldest": initial_oldest,
+                "cursor": "history-page-2",
+            },
+            {"channel": "C1", "limit": "100", "oldest": newest_ts},
+        ],
+    )
+
+
+def test_slack_failed_ingestion_preserves_other_channel_position(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(
+        channels=["C1", "C2"], include_threads=False, max_messages=2
+    )
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    calls = []
+    ingested = []
+    pages = {
+        ("C1", ""): {
+            "messages": [
+                {"ts": "103.000000", "user": "u", "text": "C1 new"},
+                {"ts": "102.000000", "user": "u", "text": "C1 retry"},
+            ],
+            "has_more": False,
+        },
+        ("C2", ""): {
+            "messages": [
+                {"ts": "203.000000", "user": "u", "text": "C2 new"},
+                {"ts": "202.000000", "user": "u", "text": "C2 middle"},
+            ],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "C2-page-2"},
+        },
+        ("C2", "C2-page-2"): {
+            "messages": [{"ts": "201.000000", "user": "u", "text": "C2 old"}],
+            "has_more": False,
+        },
+    }
+
+    def _api_get(url, _token, params):
+        assert url.endswith("/conversations.history")
+        calls.append(dict(params))
+        if params["channel"] == "C1" and params.get("oldest"):
+            return {"messages": [], "has_more": False}
+        return pages[(params["channel"], params.get("cursor", ""))]
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+    failed_once = False
+
+    def _fail_once(document):
+        nonlocal failed_once
+        if document.content == "C1 retry" and not failed_once:
+            failed_once = True
+            raise RuntimeError("ingest failed")
+        ingested.append(document)
+
+    failed = runner.run(connector, config, ingest=_fail_once)
+    saved = store.get(config.name).checkpoint_json
+    assert failed.docs_failed == 1
+    assert saved["history_cursor"] == {"C2": "C2-page-2"}
+
+    retried = runner.run(connector, config, ingest=_fail_once)
+    continued = runner.run(connector, config, ingest=_fail_once)
+
+    assert (retried.docs_failed, continued.docs_failed) == (0, 0)
+    assert [doc.content for doc in ingested] == [
+        "C1 new",
+        "C2 new",
+        "C2 middle",
+        "C1 retry",
+        "C2 old",
+    ]
+    assert calls[2] == {"channel": "C1", "limit": "100"}
+    assert calls[3] == {"channel": "C2", "limit": "100"}
+    assert calls[5] == {
+        "channel": "C2",
+        "limit": "100",
+        "cursor": "C2-page-2",
+    }
+
+
+def test_slack_capped_sync_replays_failed_thread_ingestion(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=2)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    calls = []
+    _, history_pages, reply_pages = _capped_thread_pages()
+    monkeypatch.setattr(
+        connector, "_api_get", _fake_capped_thread_api(history_pages, reply_pages, calls)
+    )
+    failed_once = False
+
+    def _ingest(document):
+        nonlocal failed_once
+        if document.content == "reply 7" and not failed_once:
+            failed_once = True
+            raise RuntimeError("ingest failed")
+        ingested.append(document)
+
+    _run_capped_sync(runner, connector, config, ingested)
+    config.settings["max_messages"] = 10
+    failed = runner.run(connector, config, ingest=_ingest)
+    retried = runner.run(connector, config, ingest=_ingest)
+
+    assert (failed.docs_failed, retried.docs_failed, retried.docs_synced) == (1, 0, 1)
+    assert [doc.content for doc in ingested] == [
+        "parent",
+        "reply 6",
+        "reply 8",
+        "reply 9",
+        "older 1",
+        "older 2",
+        "reply 7",
+    ]
+    assert any(
+        endpoint == "conversations.replies" and params.get("cursor") == "more-replies"
+        for endpoint, params in calls
+    )
+
+
 def test_slack_history_resume_positions_are_per_channel(monkeypatch):
     connector = SlackConnector()
     config = _config()
