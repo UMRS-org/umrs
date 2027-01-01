@@ -433,7 +433,14 @@ class BatchInferBackend:
     ) -> str:
         """Preserve a cancellation that arrives while the final upload is running."""
         cancelled_before_upload = ctx.attempt_id in self._cancelled
-        s3_key = await _upload_results(ctx, rows)
+        try:
+            s3_key = await _upload_results(ctx, rows)
+        except Exception as exc:
+            if not cancelled_before_upload and ctx.attempt_id in self._cancelled:
+                raise DownloadCancelledError(
+                    f"attempt {ctx.attempt_id} cancelled"
+                ) from exc
+            raise
         if not cancelled_before_upload and ctx.attempt_id in self._cancelled:
             raise DownloadCancelledError(f"attempt {ctx.attempt_id} cancelled")
         return s3_key

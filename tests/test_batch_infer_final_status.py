@@ -13,6 +13,7 @@ from umrs.jobs.batch_infer import (
     BatchTaskContext,
     BatchTaskRegistry,
 )
+from umrs.jobs.download_safety import DownloadCancelledError
 from umrs.jobs.models import (
     AttemptStatus,
     Job,
@@ -403,6 +404,107 @@ def test_cancel_during_final_result_upload_keeps_batch_cancelled():
     assert size_bytes > 0
     assert ctx.attempt_id not in backend._cancelled
     assert _run(registry.get(attempt.attempt_id), registry) is None
+
+
+def test_cancel_during_failed_final_result_upload_keeps_batch_cancelled():
+    registry = BatchTaskRegistry()
+    backend, checker = _backend_and_checker(registry)
+    ctx = _context()
+    ctx.prompts = ["prompt"]
+    job = _job()
+    attempt = _attempt()
+    upload_error = RuntimeError("final upload failed")
+
+    def cancel_and_fail_upload(*_args, **_kwargs):
+        backend._cancelled.add(ctx.attempt_id)
+        raise upload_error
+
+    upload_results = AsyncMock(side_effect=cancel_and_fail_upload)
+    upload_partial = AsyncMock(return_value=None)
+
+    async def execute_cancel_and_check():
+        await registry.register(ctx)
+        with (
+            patch(
+                "umrs.jobs.batch_infer._run_one_row",
+                new=AsyncMock(return_value={"ok": True, "output": "done", "usage": {}}),
+            ),
+            patch("umrs.jobs.batch_infer._upload_results", new=upload_results),
+            patch(
+                "umrs.jobs.batch_infer._upload_partial_results",
+                new=upload_partial,
+            ),
+        ):
+            await backend._execute(ctx)
+
+        result = await checker.check_status(attempt, job)
+        await checker._post_commit_terminal_result(attempt, job, result)
+        return result
+
+    result = _run(execute_cancel_and_check(), registry)
+
+    assert (result.status, result.exit_reason) == (
+        "cancelled",
+        f"cancelled: attempt {ctx.attempt_id} cancelled",
+    )
+    upload_partial.assert_awaited_once_with(ctx, [{"ok": True, "output": "done", "usage": {}}])
+    assert ctx.attempt_id not in backend._cancelled
+    assert _run(registry.get(attempt.attempt_id), registry) is None
+
+
+def test_failed_final_upload_cancellation_chains_upload_error():
+    backend = BatchInferBackend(batch_registry=BatchTaskRegistry())
+    ctx = _context()
+    upload_error = RuntimeError("final upload failed")
+
+    def cancel_and_fail_upload(*_args, **_kwargs):
+        backend._cancelled.add(ctx.attempt_id)
+        raise upload_error
+
+    with (
+        patch(
+            "umrs.jobs.batch_infer._upload_results",
+            new=AsyncMock(side_effect=cancel_and_fail_upload),
+        ),
+        pytest.raises(DownloadCancelledError) as caught,
+    ):
+        asyncio.run(backend._upload_final_results(ctx, []))
+
+    assert caught.value.__cause__ is upload_error
+
+
+def test_failed_final_result_upload_without_cancellation_remains_failed():
+    registry = BatchTaskRegistry()
+    backend = BatchInferBackend(batch_registry=registry)
+    ctx = _context()
+    ctx.prompts = ["prompt"]
+    upload_error = RuntimeError("final upload failed")
+    upload_results = AsyncMock(side_effect=upload_error)
+    upload_partial = AsyncMock(return_value=None)
+
+    async def execute_and_get_context():
+        await registry.register(ctx)
+        with (
+            patch(
+                "umrs.jobs.batch_infer._run_one_row",
+                new=AsyncMock(return_value={"ok": True, "output": "done", "usage": {}}),
+            ),
+            patch("umrs.jobs.batch_infer._upload_results", new=upload_results),
+            patch(
+                "umrs.jobs.batch_infer._upload_partial_results",
+                new=upload_partial,
+            ),
+        ):
+            await backend._execute(ctx)
+        return await registry.get(ctx.attempt_id)
+
+    stored_ctx = _run(execute_and_get_context(), registry)
+
+    assert stored_ctx is ctx
+    assert ctx.progress["status"] == "failed"
+    assert ctx.progress["error"] == str(upload_error)
+    upload_partial.assert_awaited_once_with(ctx, [{"ok": True, "output": "done", "usage": {}}])
+    assert ctx.attempt_id not in backend._cancelled
 
 
 def test_monitor_applies_backend_cancellation_to_the_durable_job():
