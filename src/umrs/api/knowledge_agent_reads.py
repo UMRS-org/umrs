@@ -24,6 +24,8 @@ from ..knowledge.agent_find import (
     typing_context,
 )
 from ..knowledge.agent_lineage import DEPTH_MAX, lineage_page, read_lineage
+from ..knowledge.agent_slice import DEPTH_MAX as SLICE_DEPTH_MAX
+from ..knowledge.agent_slice import SliceError, bounded_slice
 from ..knowledge.agent_text import CURSOR_MAX, CursorError, decode_cursor
 from ..knowledge.bundle_transaction import _pin
 from ..knowledge.store import _GRAPH_NEIGHBORS_MAX_LIMIT
@@ -178,6 +180,42 @@ async def get_graph_neighbors(
     except QueryCanceledError as exc:
         _timed_out(exc)
     return _neighbor_page(graph.graph_id, node_id, rows, offset, limit, total)
+
+
+@router.get("/{graph_id}/slice")
+async def get_graph_slice(
+    graph_id: str,
+    request: Request,
+    roots: list[str] = Query(...),
+    max_depth: int = Query(SLICE_DEPTH_MAX),
+    direction: str = Query("both"),
+    rels: list[str] | None = Query(None),
+    cursor: str | None = Query(None),
+    limit: int = Query(32),
+) -> dict[str, Any]:
+    """A deterministic, bounded graph slice (``kg_slice``).
+
+    Selection and cursor validation stays in ``bounded_slice`` so invalid
+    selections use the knowledge API's typed bad-request response.
+    """
+    scope = _readable_scope(request, graph_id)
+    pool = await _knowledge_pool(request)
+    try:
+        result = await bounded_slice(
+            pool,
+            scope,
+            roots,
+            max_depth=max_depth,
+            direction=direction,
+            rels=rels,
+            cursor=cursor,
+            limit=limit,
+        )
+    except (SliceError, CursorError) as exc:
+        _bad_request(str(exc), exc)
+    except QueryCanceledError as exc:
+        _timed_out(exc)
+    return result.as_dict()
 
 
 @router.get("/{graph_id}/nodes/{node_id}/lineage")
