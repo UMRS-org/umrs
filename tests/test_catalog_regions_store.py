@@ -311,7 +311,7 @@ def _assert_combined_filter_sql(pool: _RegionPool) -> None:
     )
 
 
-def test_region_round_trip_preserves_addressing_fields() -> None:
+def test_upsert_region_rejects_cross_project_region_id_collision() -> None:
     pool = _RegionPool()
     store = CatalogMetaStore(pool)
     original = _region()
