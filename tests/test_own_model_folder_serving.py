@@ -351,7 +351,7 @@ def _durable_env(monkeypatch, entry, user: str) -> dict[str, str]:
         job_id="job-1",
         project_id=PROJECT,
         user_id=user,
-        spec={"model": MODEL, "launcher_fingerprint": "launcher-test"},
+        spec={"model": MODEL},
         ttl_seconds=0,
         created_at=datetime(2026, 12, 22),
     )

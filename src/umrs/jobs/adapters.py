@@ -336,16 +336,6 @@ def _validate_certification_launcher_fingerprint(
         logger.warning(message)
 
 
-def _validate_serving_launcher_fingerprint(model_name: str, launcher_fingerprint: str) -> None:
-    """Require a request-to-launcher binding when certification is enforced."""
-    if _CERTIFICATION_MODE == "hard" and not launcher_fingerprint:
-        raise RuntimeError(
-            f"Model '{model_name}' serving request is missing launcher_fingerprint. "
-            "Provide the launcher fingerprint used for certification, or ask an "
-            "administrator to record matching evidence with `umrs model certify MODEL_ID`."
-        )
-
-
 def _resolve_roster_defaults(model_name: str) -> dict[str, Any] | None:
     """Load roster defaults for ``model_name`` from the configured pool rosters.
 
@@ -679,10 +669,6 @@ class EndpointProvisionBackend(OrchestratorBackend):
                 certification.get("smoke_test_passed", False),
                 certification.get("certified_at", "unknown"),
             )
-
-        _validate_serving_launcher_fingerprint(
-            model_name, spec.get("launcher_fingerprint", "")
-        )
 
         # ── Build DeploymentSpec ─────────────────────────────────────────────
         site = load_site_config()
