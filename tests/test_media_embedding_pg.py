@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from umrs.jobs import knowledge_adapters as ka
-from umrs.knowledge import embedding_metadata, media_embedding
+from umrs.knowledge import embedding_metadata, media_clips, media_embedding
 from umrs.knowledge.embedding_spaces import EmbeddingSpace
 from umrs.knowledge.retrieval import media
 from umrs.knowledge.retrieval.types import RetrieveSpec
@@ -37,8 +37,13 @@ class _Encoder:
     def encode_image(self, content: bytes) -> list[float]:
         return VECTORS[content]
 
+    def encode_clip(self, _modality: str, content: bytes, _mime: str) -> list[float]:
+        return [0.0, 0.1, 1.0] if content == b"loud" else [0.0, 1.0, 0.1]
+
     def encode_queries(self, texts, prefix=""):
         assert prefix == SPACE.query_prefix
+        if "bang" in texts[0]:
+            return [[0.0, 0.0, 1.0]]
         return [[0.9, 0.1, 0.0] if "cat" in text else [0.1, 0.9, 0.0] for text in texts]
 
 
@@ -96,8 +101,12 @@ def site(monkeypatch, pool):
 def embed(project: str, **spec: Any) -> tuple[str, list[dict[str, Any]]]:
     """Run an embed job over both images: its backend ref and failures."""
     spec["sources"] = [
-        {"artifact_id": f"{project}-{n}", "source_ref": n, "kind": "image",
-         "metadata": {"source_name": f"{n}.png"}}
+        {
+            "artifact_id": f"{project}-{n}",
+            "source_ref": n,
+            "kind": "image",
+            "metadata": {"source_name": f"{n}.png"},
+        }
         for n in ("cat", "dog")
     ]
     job = SimpleNamespace(job_id="job-embed", project_id=project, spec=spec)
@@ -172,3 +181,66 @@ def test_a_text_sweep_passes_embedded_images_over(pool, site):
     assert len(stale(skip_media=True)) == 2  # not embedded yet
     embed(site)
     assert len(stale()) == 2 and stale(skip_media=True) == []
+
+
+# ── recordings ──────────────────────────────────────────────────────────────
+
+_COVERAGE_SQL = (
+    "SELECT metadata->>'media_covered', metadata->>'media_duration' "
+    "FROM knowledge_artifacts WHERE artifact_id = %s"
+)
+_MEDIA_COUNT_SQL = (
+    "SELECT count(*) FROM knowledge_nodes WHERE project_id = %s AND content->>'kind' = 'media'"
+)
+
+
+@pytest.fixture
+def recording(monkeypatch, pool, site):
+    """The cat's artifact turned into a recording; ``cut`` sets its clips."""
+    art = f"{site}-cat"
+    run_sql(pool, "UPDATE knowledge_artifacts SET kind = 'audio' WHERE artifact_id = %s", art)
+
+    def cut(*contents: bytes) -> None:
+        clips = tuple(
+            media_clips.Clip(30.0 * i, 30.0 * (i + 1), "audio/mpeg", c)
+            for i, c in enumerate(contents)
+        )
+        made = media_clips.Clips(100.0, clips)
+        monkeypatch.setattr(media_clips, "cut_isolated", lambda *_a: made)
+
+    def run(**spec: Any) -> str:
+        meta = {"source_name": "talk.mp3"}
+        spec["sources"] = [
+            {"artifact_id": art, "source_ref": "cat", "kind": "audio", "metadata": meta}
+        ]
+        job = SimpleNamespace(job_id="job-embed", project_id=site, spec=spec)
+        attempt = SimpleNamespace(attempt_id="att-1", metrics={})
+        ref = asyncio.run(ka.KnowledgeEmbedBackend().submit_job(job, attempt))
+        assert json.loads(attempt.metrics["result"])["failed_items"] == []
+        return ref
+
+    return SimpleNamespace(cut=cut, run=run, artifact=art)
+
+
+def test_a_question_finds_the_moment_in_a_recording(pool, site, recording):
+    recording.cut(b"quiet", b"quiet", b"loud")
+    assert "|embedded=3|" in recording.run()
+    hit = ask(pool, site, "a bang")[0][0]
+    assert (hit["t_start"], hit["t_end"], hit["modality"]) == (60.0, 90.0, "audio")
+    assert run_sql(pool, _COVERAGE_SQL, recording.artifact) == [("90", "100")]
+
+
+def test_a_shorter_cut_leaves_no_old_clip(pool, site, recording):
+    recording.cut(b"quiet", b"quiet", b"loud")
+    recording.run()
+    recording.cut(b"quiet")
+    recording.run()
+    assert [h["t_start"] for h in ask(pool, site, "a bang")[0]] == [0.0]
+
+
+def test_an_agent_leaves_a_partly_established_recording_whole(pool, site, recording):
+    recording.cut(b"quiet")
+    recording.run()
+    recording.cut(b"quiet", b"loud")
+    assert recording.run(origin_actor="agent").endswith("|kept=1")
+    assert run_sql(pool, _MEDIA_COUNT_SQL, site) == [(1,)]

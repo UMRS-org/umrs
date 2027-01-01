@@ -1,12 +1,13 @@
 """The media step of the durable ingest chain (ADR-083 amendment 2027-01-02).
 
 With a media encoder named by the site (``knowledge.media_embedding``), an
-image is no longer a failure of the understand job: :func:`passes_understand`
-hands it on, and the embed job (:func:`embed_media`) encodes it. The vector
-hangs on a ``media`` node that is ``part_of`` the artifact's file node, which
-is the shape a clip of a longer recording takes too. A media node is not a
-text chunk: no text lane reads it. Without an encoder nothing changes: the
-image fails by name, as before.
+image or recording is no longer a failure of the understand job:
+:func:`passes_understand` hands it on, and the embed job (:func:`embed_media`)
+encodes it: an image whole, a recording clip by clip (``media_clips``). Each
+vector hangs on a ``media`` node that is ``part_of`` the artifact's file node;
+a clip's node names its seconds (``t_start``, ``t_end``). A media node is not
+a text chunk: no text lane reads it. Without an encoder nothing changes: the
+file fails by name, as before.
 """
 
 from __future__ import annotations
@@ -14,10 +15,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-from umrs.knowledge import media_embedding
+from umrs.knowledge import media_clips, media_embedding
 from umrs.knowledge.media_embedding import MediaEncoder, MediaEncoderError
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,19 @@ _STAMP_SQL = (
     "UPDATE knowledge_artifacts SET embedding_model = $1, embedding_dim = $2, "
     "embedded_at = now(), embedding_status = 'current', updated_at = now(), "
     "metadata = (COALESCE(metadata, '{}'::jsonb) - 'embed_failed') "
-    "|| jsonb_build_object('media_embedding', $1::text) WHERE artifact_id = $3"
+    "|| jsonb_build_object('media_embedding', $1::text, 'media_duration', $4::float8, "
+    "'media_covered', $5::float8) WHERE artifact_id = $3"
+)
+_ESTABLISHED_SQL = (
+    "SELECT count(*) FROM knowledge_nodes WHERE project_id = $1 "
+    "AND content->>'kind' = 'media' AND content->>'artifact_id' = $2 "
+    "AND status = 'established'"
+)
+# Clips of an earlier, longer cut; their edges and vectors go with them.
+_DROP_CLIPS_SQL = (
+    "DELETE FROM knowledge_nodes WHERE project_id = $1 AND graph_id = $2 "
+    "AND content->>'kind' = 'media' AND content->>'artifact_id' = $3 "
+    "AND NOT node_id = ANY($4::text[])"
 )
 
 
@@ -84,18 +97,18 @@ async def _embed_one(
 ) -> None:
     encoder = await asyncio.to_thread(media_embedding.media_encoder, where[0])
     content = await asyncio.to_thread(_read_whole, src, s3)
-    vector = await asyncio.to_thread(encoder.encode_image, content)
-    item = _MediaItem(_modality(src), hashlib.md5(content).hexdigest(), vector)
-    kept = await _write_media(store, src, where, item, encoder, job)
+    media = await asyncio.to_thread(_encoded, encoder, _modality(src), content)
+    kept = await _write_media(store, src, where, media, encoder, job)
     result.established_kept += kept
-    result.nodes_embedded += 1 - kept
+    result.nodes_embedded += 0 if kept else len(media.items)
 
 
 def _read_whole(src: dict[str, Any], s3: tuple[Any, str]) -> bytes:
     """The object's bytes, refused by name when larger than the encoder takes."""
     from umrs.jobs import knowledge_adapters as ka
 
-    limit = media_embedding.MAX_MEDIA_BYTES
+    image = _modality(src) == "image"
+    limit = media_embedding.MAX_MEDIA_BYTES if image else media_clips.MAX_SOURCE_BYTES
     source_ref = str(src.get("source_ref") or "")
     got = ka._fetch_artifact_prefix(*s3, source_ref, limit)
     if got is None:
@@ -115,9 +128,37 @@ def _read_whole(src: dict[str, Any], s3: tuple[Any, str]) -> bytes:
 
 @dataclass(frozen=True)
 class _MediaItem:
-    modality: str
     md5: str
     vector: list[float]
+    span: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Media:
+    """What is written for one artifact; ``duration`` and ``covered`` are a
+    recording's seconds and how many of them its clips hold."""
+
+    modality: str
+    items: list[_MediaItem]
+    duration: float | None = None
+    covered: float | None = None
+
+
+def _encoded(encoder: MediaEncoder, modality: str, content: bytes) -> _Media:
+    """The artifact's vectors: nothing is written until all of them exist."""
+    if modality == "image":
+        vector = encoder.encode_image(content)
+        return _Media(modality, [_MediaItem(hashlib.md5(content).hexdigest(), vector)])
+    made = media_clips.cut_isolated(content, modality)
+    items = [
+        _MediaItem(
+            hashlib.md5(clip.content).hexdigest(),
+            encoder.encode_clip(modality, clip.content, clip.mime),
+            {"t_start": clip.t_start, "t_end": clip.t_end},
+        )
+        for clip in made.clips
+    ]
+    return _Media(modality, items, made.duration, made.covered)
 
 
 def _file_node(target: Any) -> Any:
@@ -138,24 +179,33 @@ def _file_node(target: Any) -> Any:
     )
 
 
-def _media_rows(target: Any, src: dict[str, Any], item: _MediaItem) -> tuple[Any, Any]:
-    """The media node and its ``part_of`` edge. ``origin`` is the embed job's:
+def _clip_label(item: _MediaItem) -> str:
+    if not item.span:
+        return ""
+    return f" {item.span['t_start']:.0f}-{item.span['t_end']:.0f} s"
+
+
+def _media_rows(
+    target: Any, src: dict[str, Any], modality: str, index: int, item: _MediaItem
+) -> tuple[Any, Any]:
+    """A media node and its ``part_of`` edge. ``origin`` is the embed job's:
     the read lanes hide such a row once its artifact is gone."""
     from umrs.knowledge.rag_upload_mint import MINT_PART_OF_RELATION
     from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
 
     name = str((src.get("metadata") or {}).get("source_name") or target.artifact_id)
-    node_id = f"node-media-{target.scope}{target.artifact_id}-0"
+    node_id = f"node-media-{target.scope}{target.artifact_id}-{index}"
     node = KnowledgeNode(
         node_id=node_id,
         project_id=target.project_id,
-        label=f"{item.modality} {name}",
+        label=f"{modality} {name}{_clip_label(item)}",
         node_type="entity",
         content={
             "kind": MEDIA_KIND,
-            "modality": item.modality,
+            "modality": modality,
             "artifact_id": target.artifact_id,
-            "segment_index": 0,
+            "segment_index": index,
+            **item.span,
             "origin": "knowledge_embed",
         },
         content_hash=item.md5,
@@ -185,16 +235,27 @@ async def _resolved(conn: Any, wanted: Any) -> tuple[Any, list[Any]]:
     return wanted, [_file_node(wanted)]
 
 
+def _all_rows(
+    target: Any, src: dict[str, Any], media: _Media
+) -> tuple[list[Any], list[Any]]:
+    """The media nodes and their edges, one of each per item."""
+    pairs = [
+        _media_rows(target, src, media.modality, i, item)
+        for i, item in enumerate(media.items)
+    ]
+    return [node for node, _edge in pairs], [edge for _node, edge in pairs]
+
+
 async def _write_media(
     store: Any,
     src: dict[str, Any],
     where: tuple[str, str],
-    item: _MediaItem,
+    media: _Media,
     encoder: MediaEncoder,
     job: Any,
 ) -> int:
-    """Node, edge, vector and stamp in one transaction; 1 when an established
-    node was left alone (ADR-118 D-7), else 0."""
+    """Nodes, edges, vectors and stamp in one transaction; how many
+    established nodes were left alone (ADR-118 D-7)."""
     from umrs.jobs import knowledge_adapters as ka
     from umrs.knowledge.scope_tagging import discard_rows, missing_rows
 
@@ -211,26 +272,48 @@ async def _write_media(
         target, files = await _resolved(conn, wanted)
         rows = await ka._document_rows(conn, target, 0)
         tag, discarded = await ka._chunk_scope(conn, target, job, rows)
-        node, edge = _media_rows(target, src, item)
-        nodes, edges = [*files, node], [edge]
-        stamp = ka._agent_stamp(job) or ka._stored_stamp(rows)
+        own = ka._agent_stamp(job)
+        established = await conn.fetchval(
+            _ESTABLISHED_SQL, project_id, target.artifact_id
+        )
+        if own and established:  # an agent leaves a person's media whole
+            return int(established)
+        nodes, edges = _all_rows(target, src, media)
+        ids = [node.node_id for node in nodes]
+        nodes = [*files, *nodes]
+        stamp = own or ka._stored_stamp(rows)
         if stamp:
             nodes, edges = ka._as_proposed_tier(nodes, edges, stamp=stamp)
-        new = await missing_rows(conn, [n.node_id for n in nodes], [edge.edge_id])
-        kept = await ka._upsert_rows(store, nodes, edges, conn=conn)
+        new = await missing_rows(
+            conn, [n.node_id for n in nodes], [e.edge_id for e in edges]
+        )
+        await ka._upsert_rows(store, nodes, edges, conn=conn)
         await ka._tag_new_rows(conn, project_id, new, tag)
         await discard_rows(conn, *new, discarded)
-        if kept[0]:
-            return 1
-        await store.upsert_node_embedding(
-            node.node_id,
-            encoder.model,
-            item.vector,
-            content_hash=item.md5,
-            modality=item.modality,
-            conn=conn,
+        await _write_vectors(store, conn, ids, media, encoder.model)
+        await conn.execute(
+            _DROP_CLIPS_SQL, project_id, graph_id, target.artifact_id, ids
         )
         await conn.execute(
-            _STAMP_SQL, encoder.model, len(item.vector), target.artifact_id
+            _STAMP_SQL,
+            encoder.model,
+            len(media.items[0].vector),
+            target.artifact_id,
+            media.duration,
+            media.covered,
         )
     return 0
+
+
+async def _write_vectors(
+    store: Any, conn: Any, ids: list[str], media: _Media, model: str
+) -> None:
+    for node_id, item in zip(ids, media.items, strict=True):
+        await store.upsert_node_embedding(
+            node_id,
+            model,
+            item.vector,
+            content_hash=item.md5,
+            modality=media.modality,
+            conn=conn,
+        )

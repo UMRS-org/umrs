@@ -21,7 +21,9 @@ startup, and then serves every front's understand job:
   ``{"text", "parser": "docling@<version>", "pages"}``;
 - ``POST /tag`` ``{"texts", "labels", "threshold"?, "model_dir"?}`` ->
   ``{"candidates": [[{"text", "label", "score"}, ...], ...]}`` (the ingest
-  worker's ``tag`` reply).
+  worker's ``tag`` reply);
+- ``POST /clips`` ``{"modality", "data_b64"}`` -> ``media_clips.answer``: a
+  recording cut into clips by ffmpeg. It needs no model.
 
 With ``UMRS_DOCMODELS_TOKEN`` set, ``/info``, ``/parse`` and ``/tag`` need
 ``Authorization: Bearer <token>`` (401 ``unauthorized``, compared in
@@ -98,7 +100,7 @@ WATCH_INTERVAL_S = 1.0
 STUCK_EXIT_CODE = 75
 BUDGET_HEADER = "x-docmodels-budget"
 NONCE_HEADER = "x-docmodels-nonce"
-OPS = ("parse", "tag")
+OPS = ("parse", "tag", "clips")
 # base64 grows a document by 4/3; the JSON envelope adds a little.
 _ENVELOPE_BYTES = 1024 * 1024
 
@@ -509,6 +511,12 @@ def _tag_work(service: Service, raw: bytes) -> list[list[dict[str, Any]]]:
     return service.loaders.tag(service.state.gliner, texts, labels, threshold)
 
 
+def _clips_work(_service: Service, raw: bytes) -> dict[str, Any]:
+    from . import media_clips
+
+    return media_clips.answer(_json_object(raw))
+
+
 # ── endpoints ───────────────────────────────────────────────────────────────
 
 
@@ -602,7 +610,8 @@ async def _serve(
 
     service = _service(request)
     _authorize(service, request)
-    _require(service.state, model)
+    if model:
+        _require(service.state, model)
     budget = _budget(request, service.limits)
     with service.admitted(op):
         raw = await _read_body(request, service.limits.body_bytes)
@@ -623,6 +632,12 @@ async def tag(request: Request) -> Any:
 
     candidates = await _serve(request, "tag", "gliner", _tag_work)
     return JSONResponse({"candidates": candidates})
+
+
+async def clips(request: Request) -> Any:
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(await _serve(request, "clips", "", _clips_work))
 
 
 async def _service_error(_request: Any, exc: Exception) -> Any:
@@ -678,6 +693,7 @@ def create_app(
         ("/info", info, "GET"),
         ("/parse", parse, "POST"),
         ("/tag", tag, "POST"),
+        ("/clips", clips, "POST"),
     ):
         app.add_api_route(path, endpoint, methods=[method])
     app.add_exception_handler(ServiceError, _service_error)

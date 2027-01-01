@@ -243,6 +243,17 @@ def tag(
     return candidates
 
 
+def clips(
+    body: dict[str, Any],
+    timeout: float,
+    *,
+    base_url: str | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """The service's ``POST /clips`` reply (``media_clips.answer``)."""
+    return _call("/clips", body, timeout, base_url, client)
+
+
 def info(
     timeout: float, *, base_url: str | None = None, client: httpx.Client | None = None
 ) -> dict[str, Any]:
@@ -251,4 +262,12 @@ def info(
     return _call("/info", None, timeout, base_url, client)
 
 
-__all__ = ["DocmodelsUnavailable", "ParseReply", "info", "parse", "proof", "tag"]
+__all__ = [
+    "DocmodelsUnavailable",
+    "ParseReply",
+    "clips",
+    "info",
+    "parse",
+    "proof",
+    "tag",
+]
