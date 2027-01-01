@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import io
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from catalog_store_fake import FakeCatalogMetaStore
-from umrs.data_catalog.query import read_catalog_object, search_catalog
+from umrs.data_catalog.query import list_catalog_regions, read_catalog_object, search_catalog
 from umrs.data_catalog.schema import CatalogObjectMeta, CatalogRegion, CatalogState
 
 # NOTE (ADR-053): this file no longer registers module shadows — plain
@@ -307,6 +308,198 @@ def test_api_catalog_regions_scoped_by_project():
         "catalog.forbidden",
     )
     assert s3_client.calls == []
+
+
+def test_api_catalog_regions_wall_clock_filters_and_normalizes_utc():
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+    own = _meta("proj-1/media.mp4", acl_scope="proj-1")
+    store = _store_with(own)
+    origin = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    regions = [
+        _region(
+            region_id="start-touch",
+            region_index=0,
+            time_start_s=10.0,
+            time_end_s=20.0,
+            time_origin=origin.isoformat(),
+        ),
+        _region(
+            region_id="end-touch",
+            region_index=1,
+            time_start_s=-10.0,
+            time_end_s=0.0,
+            time_origin=origin.isoformat(),
+        ),
+        _region(
+            region_id="disjoint",
+            region_index=2,
+            time_start_s=30.0,
+            time_end_s=40.0,
+            time_origin=origin.isoformat(),
+        ),
+        _region(region_id="null-origin", region_index=3, time_origin=None),
+        _region(region_id="raw-t", region_index=4, time_origin="raw_t"),
+        _region(
+            region_id="naive-origin",
+            region_index=5,
+            time_origin="2026-01-01T00:00:00",
+        ),
+        _region(
+            region_id="malformed-origin",
+            region_index=6,
+            time_origin="not-a-timestamp",
+        ),
+        _region(region_id="unknown-origin", region_index=7, time_origin="media_start"),
+        _region(
+            region_id="incomplete",
+            region_index=8,
+            time_origin=origin.isoformat(),
+            time_start_s=None,
+            time_end_s=None,
+        ),
+    ]
+    for region in regions:
+        store.upsert_region(region, "proj-1")
+    app = _catalog_test_app(_AclS3Client(), store)
+    wall_params = {
+        "wall_start": "2026-01-01T02:00:00+02:00",
+        "wall_end": "2026-01-01T02:00:10+02:00",
+    }
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/umrs/catalog/regions",
+            params={
+                "s3_key": own.s3_key,
+                "time_start_s": 0.0,
+                "time_end_s": 10.0,
+                "bbox": "0,0,20,30",
+            }
+            | wall_params,
+            headers={"X-Project-ID": "proj-1"},
+        )
+        denied = client.get(
+            "/umrs/catalog/regions",
+            params={"s3_key": own.s3_key} | wall_params,
+            headers={"X-Project-ID": "proj-2"},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {"project_id", "s3_key", "regions"}
+    assert payload["regions"] == [regions[0].to_dict(), regions[1].to_dict()]
+    assert store.region_calls == [
+        {
+            "project_id": "proj-1",
+            "s3_key": own.s3_key,
+            "limit": 100,
+            "time_start_s": 0.0,
+            "time_end_s": 10.0,
+            "bbox": [0.0, 0.0, 20.0, 30.0],
+            "wall_start": origin,
+            "wall_end": origin + timedelta(seconds=10),
+        }
+    ]
+    assert (denied.status_code, denied.headers["x-platform-error-code"]) == (
+        403,
+        "catalog.forbidden",
+    )
+
+
+@pytest.mark.parametrize(
+    "wall_params",
+    [
+        {"wall_start": "2026-01-01T00:00:00Z"},
+        {"wall_end": "2026-01-01T00:00:00Z"},
+        {"wall_start": "2026-01-01T00:00:00", "wall_end": "2026-01-01T00:00:10Z"},
+        {"wall_start": "2026-01-01T00:00:00Z", "wall_end": "2026-01-01T00:00:10"},
+        {"wall_start": "2026-01-01T00:00:10Z", "wall_end": "2026-01-01T00:00:00Z"},
+    ],
+)
+def test_api_catalog_regions_wall_clock_rejects_invalid_bounds_before_store_read(
+    wall_params, monkeypatch
+):
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+    own = _meta("proj-1/media.mp4", acl_scope="proj-1")
+    store = _store_with(own)
+    app = _catalog_test_app(_AclS3Client(), store)
+
+    def unexpected_read(*args, **kwargs):
+        raise AssertionError("invalid wall-clock bounds reached the store")
+
+    monkeypatch.setattr(store, "get", unexpected_read)
+    monkeypatch.setattr(store, "list_regions", unexpected_read)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/umrs/catalog/regions",
+            params={"s3_key": own.s3_key} | wall_params,
+            headers={"X-Project-ID": "proj-1"},
+        )
+
+    assert (response.status_code, response.headers["x-platform-error-code"]) == (
+        422,
+        "catalog.unprocessable",
+    )
+    assert store.region_calls == []
+
+
+@pytest.mark.parametrize(
+    "wall_range",
+    [
+        {"wall_start": datetime(2026, 1, 1, tzinfo=timezone.utc)},
+        {"wall_end": datetime(2026, 1, 1, tzinfo=timezone.utc)},
+        {
+            "wall_start": datetime(2026, 1, 1),
+            "wall_end": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        },
+        {
+            "wall_start": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "wall_end": datetime(2026, 1, 1),
+        },
+        {
+            "wall_start": datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc),
+            "wall_end": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        },
+    ],
+)
+def test_list_catalog_regions_wall_clock_validation_precedes_store_read(
+    monkeypatch, wall_range
+):
+    store = FakeCatalogMetaStore()
+
+    def unexpected_read(*args, **kwargs):
+        raise AssertionError("invalid wall-clock bounds reached the store")
+
+    monkeypatch.setattr(store, "get", unexpected_read)
+    monkeypatch.setattr(store, "list_regions", unexpected_read)
+
+    with pytest.raises(ValueError, match="wall"):
+        list_catalog_regions(
+            store,
+            project_id="proj-1",
+            s3_key="proj-1/media.mp4",
+            **wall_range,
+        )
+
+
+def test_list_catalog_regions_without_wall_clock_keeps_legacy_store_call():
+    own = _meta("proj-1/media.mp4", acl_scope="proj-1")
+    store = _store_with(own)
+    region = _region()
+    store.upsert_region(region, "proj-1")
+
+    assert list_catalog_regions(store, project_id="proj-1", s3_key=own.s3_key) == [region]
+    assert store.region_calls == [
+        {
+            "project_id": "proj-1",
+            "s3_key": own.s3_key,
+            "limit": 100,
+            "time_start_s": None,
+            "time_end_s": None,
+            "bbox": None,
+        }
+    ]
 
 
 def test_api_catalog_regions_rejects_invalid_filters_without_raw_reads():
