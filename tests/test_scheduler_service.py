@@ -247,7 +247,8 @@ def _assert_failed_ingest(summary, sync_state):
     assert summary.results[0].report.docs_failed == 1
     assert "ingest refused" in summary.results[0].report.dead_letters[0]["error"]
     failed_state = sync_state.get("connector-with-failing-ingest")
-    assert failed_state.cursor == "cursor-1"
+    # A failed first ingest has no durable cursor to advance.
+    assert failed_state.cursor is None
     assert failed_state.last_status == "ok"
     assert failed_state.dlq[0]["source_id"] == "source-2"
 
