@@ -25,6 +25,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -135,6 +136,7 @@ class DurableOrchestrationService:
         self._venue_names = list(venue_names or [])
         self._job_service: JobService | None = None
         self._job_services: list[JobService] = []
+        self.startup_errors: dict[str, BaseException] = {}
         self._model_store_conn = None
         self._scheduler_interval = scheduler_interval
         self._monitor_interval = monitor_interval
@@ -249,12 +251,39 @@ class DurableOrchestrationService:
                 job_service, orch, session_store, session_gc_backend, lanes
             )
 
-        # Start every lane (reconciliation, scheduler, monitor).
-        for job_service in self._job_services:
-            await job_service.startup()
+        # Start every lane (reconciliation, scheduler, monitor) concurrently.
+        await self._start_job_services()
 
         self._started = True
         logger.info("DurableOrchestrationService started")
+
+    async def _start_job_services(self) -> None:
+        results = await asyncio.gather(
+            *(job_service.startup() for job_service in self._job_services),
+            return_exceptions=True,
+        )
+        self.startup_errors = {
+            job_service.site_name or "primary": result
+            for job_service, result in zip(self._job_services, results, strict=True)
+            if isinstance(result, BaseException)
+            and not isinstance(result, asyncio.CancelledError)
+        }
+        for venue, error in self.startup_errors.items():
+            logger.error(
+                "Durable venue lane %s startup failed: %s",
+                venue,
+                error,
+                exc_info=error,
+            )
+        self._raise_lane_cancellation(results)
+        if len(self.startup_errors) == len(self._job_services):
+            raise results[0]
+
+    @staticmethod
+    def _raise_lane_cancellation(results) -> None:
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
 
     @staticmethod
     def _set_status_checker(
