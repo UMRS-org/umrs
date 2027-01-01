@@ -15,6 +15,25 @@ def test_canonical_artifacts_match_the_umrs_app():
     assert manifest.drifted() == [], "run: python tools/umrs_agent_manifest.py --write"
 
 
+def test_openapi_operation_ids_are_unique():
+    document = manifest.build_openapi()
+    operation_ids = [
+        operation["operationId"]
+        for path_item in document["paths"].values()
+        for operation in path_item.values()
+        if isinstance(operation, dict) and "operationId" in operation
+    ]
+    assert len(operation_ids) == len(set(operation_ids))
+
+    download = document["paths"]["/umrs/files/download/{path}"]
+    assert download["get"]["operationId"] == (
+        "download_file_stream_umrs_files_download__path__get"
+    )
+    assert download["head"]["operationId"] == (
+        "download_file_stream_umrs_files_download__path__head"
+    )
+
+
 @pytest.mark.parametrize("name", [manifest.MANIFEST_NAME, manifest.OPENAPI_NAME])
 def test_the_packaged_copy_is_the_canonical_artifact(name):
     """The MCP server reads the copy in its package, not ``contracts/``."""
