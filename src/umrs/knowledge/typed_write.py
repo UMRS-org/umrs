@@ -208,6 +208,18 @@ def _prepare_typed_edge(
     return prepared
 
 
+def _refuse_blank_endpoints(edges: Iterable[KnowledgeEdge]) -> None:
+    """Refuse blank ids before endpoint lookup can resolve a legacy row."""
+    violations = tuple(
+        Violation("class_missing", edge.edge_id, node_id)
+        for edge in edges
+        for node_id in (edge.source_id, edge.target_id)
+        if not node_id.strip()
+    )
+    if violations:
+        raise OntologyViolationError(violations)
+
+
 def _refuse_missing_endpoints(
     edges: Iterable[PreparedEdge], violations: Iterable[Violation]
 ) -> None:
@@ -325,6 +337,7 @@ async def write_typed_edge(
     db: Any, cache: SnapshotCache, edge: KnowledgeEdge, *, writer: str
 ) -> bool | None:
     """One typed edge (``upsert_edge`` path); None as :func:`write_typed_node`."""
+    _refuse_blank_endpoints((edge,))
     graph_id = edge.graph_id or default_graph_id(edge.project_id)
     ctx = await context_for(cache, db, project_id=edge.project_id, graph_id=graph_id)
     if ctx is None:
@@ -391,6 +404,7 @@ class _Prepared:
 
 
 async def _prepare_batch(db: Any, ctx: TypingContext, batch: WriteBatch) -> _Prepared:
+    _refuse_blank_endpoints(batch.edges)
     out = _Prepared()
     for node in batch.nodes:
         row = _in_graph(node, batch.graph_id)
@@ -412,6 +426,7 @@ async def write_batch(
     """The typed batch (module docstring) in the caller's transaction. None
     = registry not seeded; the caller writes the rows untyped."""
     check_batch(batch)
+    _refuse_blank_endpoints(batch.edges)
     ctx = await context_for(
         cache, db, project_id=batch.project_id, graph_id=batch.graph_id
     )
