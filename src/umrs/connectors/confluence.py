@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 # A sync without max_pages still gets a finite number of Confluence API pages.
 _DEFAULT_MAX_API_PAGES = 100
+_INITIAL_LISTING_NEXT_URL_KEY = "initial_listing_next_url"
 
 
 def _parse_last_modified(value: Any) -> datetime | None:
@@ -58,6 +59,64 @@ def _checkpoint_time(checkpoint: SyncCheckpoint | None) -> datetime | None:
     if last_sync is not None and last_sync.tzinfo is None:
         last_sync = last_sync.replace(tzinfo=timezone.utc)
     return last_sync
+
+
+def _pending_initial_listing_url(checkpoint: SyncCheckpoint | None) -> str | None:
+    metadata = getattr(checkpoint, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    url = metadata.get(_INITIAL_LISTING_NEXT_URL_KEY)
+    return url if isinstance(url, str) and url else None
+
+
+def _set_pending_initial_listing_url(
+    checkpoint: SyncCheckpoint | None, url: str | None
+) -> None:
+    if checkpoint is not None:
+        # The runner merges metadata with the prior checkpoint, so null clears it.
+        checkpoint.metadata[_INITIAL_LISTING_NEXT_URL_KEY] = url
+
+
+def _initial_listing_resume(
+    checkpoint: SyncCheckpoint | None, base_url: str
+) -> tuple[str | None, datetime | None]:
+    pending_url = _pending_initial_listing_url(checkpoint)
+    if pending_url:
+        pending_url = _next_page_url(base_url, pending_url)
+        if pending_url is None:
+            raise ValueError("unsafe pending Confluence initial-listing URL")
+    last_sync = None if pending_url else _checkpoint_time(checkpoint)
+    return pending_url, last_sync
+
+
+def _page_cap_reached(fetched_pages: int, max_pages: int | None) -> bool:
+    return (
+        fetched_pages > 0
+        and max_pages is not None
+        and fetched_pages >= max_pages
+    )
+
+
+def _update_pending_initial_listing(
+    checkpoint: SyncCheckpoint | None,
+    config: ConnectorConfig,
+    pending_url: str | None,
+    last_sync: datetime | None,
+    url: str,
+    requested_urls: set[str],
+    fetched_pages: int,
+    max_pages: int | None,
+) -> None:
+    if pending_url:
+        if url in requested_urls:
+            _set_pending_initial_listing_url(checkpoint, None)
+        elif _page_cap_reached(fetched_pages, max_pages) and url not in requested_urls:
+            _set_pending_initial_listing_url(checkpoint, url)
+        return
+    if last_sync is not None or "max_pages" in config.settings:
+        return
+    if _page_cap_reached(fetched_pages, max_pages) and url not in requested_urls:
+        _set_pending_initial_listing_url(checkpoint, url)
 
 
 def _request_url(
@@ -227,12 +286,12 @@ class ConfluenceConnector(Connector):
         email = config.credentials["email"]
         api_token = config.credentials["api_token"]
 
-        last_sync = _checkpoint_time(checkpoint)
-        start = _start_offset(checkpoint)
+        pending_url, last_sync = _initial_listing_resume(checkpoint, base_url)
+        start = 0 if pending_url else _start_offset(checkpoint)
         limit = 25
         max_pages = config.settings.get("max_pages", _DEFAULT_MAX_API_PAGES)
 
-        url = _request_url(base_url, space_key, last_sync, start, limit)
+        url = pending_url or _request_url(base_url, space_key, last_sync, start, limit)
         requested_urls: set[str] = set()
         fetched_pages = 0
         while url not in requested_urls and (
@@ -255,6 +314,17 @@ class ConfluenceConnector(Connector):
             if next_request is None:
                 break
             url, start = next_request
+
+        _update_pending_initial_listing(
+            checkpoint,
+            config,
+            pending_url,
+            last_sync,
+            url,
+            requested_urls,
+            fetched_pages,
+            max_pages,
+        )
 
     def document_checkpoint_cursor(self, document: Document) -> str | None:
         if document.last_modified is None:
