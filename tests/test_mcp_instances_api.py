@@ -221,6 +221,39 @@ def test_without_a_job_store_the_routes_are_unavailable(client, monkeypatch) -> 
     assert code(client.get("/umrs/mcp/instances", headers=ALICE)) == (503, "mcp.unavailable")
 
 
+@pytest.mark.parametrize("failure", ["live", "terminal", "active_attempt"])
+def test_instance_listing_store_failure_is_unavailable(
+    client, store, monkeypatch, failure
+) -> None:
+    job = store.add("proj-a")
+    if failure == "active_attempt":
+
+        def fail_attempt(_attempt_id):
+            raise RuntimeError("private store failure")
+
+        monkeypatch.setattr(store, "get_attempt", fail_attempt)
+    else:
+        list_jobs = store.list_jobs
+        failed_status = JobStatus.FAILED if failure == "terminal" else JobStatus.RUNNING
+
+        def fail_list_jobs(**kwargs):
+            if kwargs.get("status") == failed_status:
+                raise RuntimeError("private store failure")
+            return list_jobs(**kwargs)
+
+        monkeypatch.setattr(store, "list_jobs", fail_list_jobs)
+
+    answer = client.get(
+        "/umrs/mcp/instances",
+        params={"include_terminal": failure == "terminal"},
+        headers=ALICE,
+    )
+    assert code(answer) == (503, "mcp.unavailable")
+    assert answer.json() == {"detail": "Job store not available"}
+    assert job.job_id not in answer.text
+    assert "private store failure" not in answer.text
+
+
 # ── stop ───────────────────────────────────────────────────────────────────
 
 

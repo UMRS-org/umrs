@@ -946,12 +946,15 @@ async def list_instances(
     """
     scope = _caller_scope(request)
     store = _instance_job_store()
-    found = await asyncio.to_thread(
-        mcp_instances.project_instances,
-        store,
-        scope.project_id,
-        include_terminal=include_terminal,
-    )
+    try:
+        found = await asyncio.to_thread(
+            mcp_instances.project_instances,
+            store,
+            scope.project_id,
+            include_terminal=include_terminal,
+        )
+    except mcp_instances.InstanceLivenessUnavailable as exc:
+        raise_typed(PlatformError.mcp("unavailable", "Job store not available"), cause=exc)
     return [
         InstanceResponse(
             **{**one.public(), "server": _server_name(scope.project_id, one)}
