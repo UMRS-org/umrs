@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fake_pg_pool import FakePool
 from umrs.scientific_memory import (
     DuplicateMemoryEntryError,
     InMemoryScientificMemoryStore,
@@ -10,6 +11,7 @@ from umrs.scientific_memory import (
     MemoryEntryStatus,
     MemoryEntryType,
 )
+from umrs.scientific_memory.pg_store import PgScientificMemoryStore
 
 # ── Enum Tests ────────────────────────────────────────────────────────────
 
@@ -295,6 +297,40 @@ def test_store_search():
     results = store.search("machine learning", project_id="p1")
     assert len(results) == 1
     assert results[0].entry_id == "n1"
+
+
+def test_pg_search_escapes_like_wildcards():
+    pool = FakePool()
+    store = PgScientificMemoryStore(pool)
+
+    assert (
+        store.search(
+            r"100%_Done\path",
+            project_id="proj-1",
+            entry_type=MemoryEntryType.OBSERVATION,
+            limit=7,
+        )
+        == []
+    )
+
+    sql, params = pool.record[0]
+    needle = r"%100\%\_done\\path%"
+    assert sql.count("LIKE %s ESCAPE '\\'") == 3
+    assert params == [
+        needle,
+        needle,
+        needle,
+        "proj-1",
+        "observation",
+        7,
+    ]
+    assert "project_id = %s" in sql
+    assert "entry_type = %s" in sql
+    assert sql.endswith("ORDER BY created_at DESC LIMIT %s")
+
+    store.search("Plain Text", project_id="proj-1", limit=5)
+    _, ordinary_params = pool.record[1]
+    assert ordinary_params == ["%plain text%"] * 3 + ["proj-1", 5]
 
 
 def test_store_update_status():

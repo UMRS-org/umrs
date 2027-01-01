@@ -167,11 +167,17 @@ class PgScientificMemoryStore:
     ) -> list[MemoryEntry]:
         """Search content, summary, or tags (case-insensitive substring)."""
         clauses = [
-            "(lower(content) LIKE %s OR lower(summary) LIKE %s "
-            "OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) t "
-            "WHERE lower(t) LIKE %s))"
+            (
+                "(lower(content) LIKE %s ESCAPE '\\' "
+                "OR lower(summary) LIKE %s ESCAPE '\\' "
+                "OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) t "
+                "WHERE lower(t) LIKE %s ESCAPE '\\'))"
+            )
         ]
-        needle = f"%{query.lower()}%"
+        escaped = (
+            query.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        needle = f"%{escaped}%"
         params: list[Any] = [needle, needle, needle]
         if project_id:
             clauses.append("project_id = %s")
