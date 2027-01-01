@@ -117,6 +117,41 @@ def _install_fake_block_api(
     return calls
 
 
+def _assert_capped_search_first_run(
+    first: Any, ingested: list[Any], store: InMemorySyncStateStore
+) -> None:
+    state = store.get("notion-test")
+    assert state is not None
+    assert (first.status, first.docs_synced, first.docs_skipped_dup) == ("ok", 1, 0)
+    assert [document.source_id for document in ingested] == ["notion:first-page"]
+    assert state.checkpoint_json["search_next_cursor"] is None
+    assert state.checkpoint_json["block_page_id"] == "capped-page"
+    assert state.checkpoint_json["block_next_cursor"] == "block-cursor"
+    assert state.checkpoint_json["block_text"] == "one"
+
+
+def _assert_capped_search_second_run(
+    second: Any, ingested: list[Any], search_calls: list[Any], block_calls: list[Any]
+) -> None:
+    assert (
+        second.status,
+        second.docs_synced,
+        second.docs_skipped_dup,
+        [document.source_id for document in ingested],
+        [document.content for document in ingested],
+        [(body.get("start_cursor"), body.get("sort")) for _, body in search_calls],
+        [params for _, params in block_calls],
+    ) == (
+        "ok",
+        2,
+        1,
+        ["notion:first-page", "notion:capped-page", "notion:later-page"],
+        ["first", "one\ntwo", "later"],
+        [(None, None), (None, None)],
+        [{}, {}, {}, {"start_cursor": "block-cursor"}, {}],
+    )
+
+
 def _assert_search_incremental(
     connector: NotionConnector,
     checkpoint: SyncCheckpoint,
@@ -864,6 +899,52 @@ def test_block_content_checkpoint_ignores_malformed_metadata(
     assert block_calls[0][1] == {}
     assert all(
         checkpoint.metadata[key] is None
+        for key in ("block_page_id", "block_next_cursor", "block_text")
+    )
+
+
+def test_capped_block_children_resume_from_saved_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    result_page = {
+        "results": [
+            _page("first-page", _NEW_EDIT),
+            _page("capped-page", _NEW_EDIT),
+            _page("later-page", _NEW_EDIT),
+        ],
+        "next_cursor": "next-search-page",
+        "has_more": True,
+    }
+    search_calls = _install_fake_api(monkeypatch, connector, [result_page, result_page])
+    block_calls = _install_fake_block_api(
+        monkeypatch,
+        connector,
+        [
+            _block_response("first"),
+            _block_response("one", "block-cursor", True),
+            _block_response("first"),
+            _block_response("two", "block-cursor", True),
+            _block_response("later"),
+        ],
+    )
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    config = _config(max_pages=1)
+    ingested = []
+
+    first = runner.run(connector, config, ingest=ingested.append)
+
+    _assert_capped_search_first_run(first, ingested, store)
+
+    second = runner.run(connector, config, ingest=ingested.append)
+
+    _assert_capped_search_second_run(second, ingested, search_calls, block_calls)
+    state = store.get("notion-test")
+    assert state is not None
+    assert state.checkpoint_json["search_next_cursor"] == "next-search-page"
+    assert all(
+        state.checkpoint_json[key] is None
         for key in ("block_page_id", "block_next_cursor", "block_text")
     )
 
