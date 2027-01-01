@@ -202,6 +202,32 @@ def test_malformed_certification_timestamps_fail_closed():
         assert result.is_active is False
 
 
+def test_certification_rejects_blank_launcher_fingerprint():
+    store = _FakeModelStore()
+
+    def unexpected_store_call(*args, **kwargs):
+        raise AssertionError("blank launcher fingerprint reached the model store")
+
+    store.get_model = unexpected_store_call
+    store.record_certification = unexpected_store_call
+    with _client(store) as client:
+        for fingerprint in ("", " ", "\t\r\n", "\u2003"):
+            payload = _certification_payload()
+            payload["launcher_fingerprint"] = fingerprint
+            response = client.post(
+                "/umrs/models/mdl-alice/certifications",
+                params={"user_id": "admin", "is_admin": "true"},
+                json=payload,
+            )
+            assert response.status_code == 422, (fingerprint, response.text)
+            errors = response.json()["detail"]
+            assert any(
+                error["loc"][-1] == "launcher_fingerprint" for error in errors
+            )
+
+    assert store.certifications == {}
+
+
 def test_record_certification_rejects_non_boolean_smoke_passed():
     store = _FakeModelStore()
     now = datetime.now(timezone.utc).isoformat()
