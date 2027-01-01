@@ -104,6 +104,10 @@ from ..jobs.models import Job, JobAttempt
 from ..jobs.store import JobNotFoundError, JobStore
 from ..knowledge.actors import AGENT_ACTOR, HUMAN_ACTOR, normalize_actor
 from ..pipeline_sdk.staged_s3 import split_s3_ref
+from ..shared.storage.project_storage import (
+    ProjectStorageUnavailable,
+    resolve_bucket_store,
+)
 from ..shared.storage.s3_config import get_s3_config
 from ..workflow_plans import PLAN_ID_PREFIX
 from .typed_errors import PlatformError, raise_typed
@@ -451,6 +455,16 @@ def _native_result_checksum(metrics: dict[str, Any]) -> rm.Checksum:
     return rm.Checksum(value=value, state="pending")
 
 
+def _native_result_bucket(job: Job) -> str:
+    """Resolve the result bucket with the same project binding as the writer."""
+    default = get_s3_config()
+    try:
+        store = resolve_bucket_store(default.bucket, job.project_id or None, default=default)
+    except ProjectStorageUnavailable as exc:
+        raise_typed(PlatformError.projects("unavailable", str(exc)), cause=exc)
+    return store.bucket if store is not None else default.bucket
+
+
 def _batch_result_manifest(
     job: Job, attempt: JobAttempt | None
 ) -> rm.ResultManifest | None:
@@ -466,7 +480,7 @@ def _batch_result_manifest(
     if not isinstance(key, str) or not key:
         return None
     output = rm.OutputEntry(
-        bucket=get_s3_config().bucket,
+        bucket=_native_result_bucket(job),
         key=key,
         role=rm.ROLE_FINAL,
         partial=False,
@@ -505,7 +519,7 @@ def _model_eval_result_manifest(
     if not isinstance(key, str) or not key:
         return None
     output = rm.OutputEntry(
-        bucket=get_s3_config().bucket,
+        bucket=_native_result_bucket(job),
         key=key,
         role=rm.ROLE_FINAL,
         partial=False,
