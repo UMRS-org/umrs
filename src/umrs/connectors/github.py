@@ -149,6 +149,9 @@ class GitHubConnector(Connector):
         branch = config.settings.get("branch", "main")
         include_issues = config.settings.get("include_issues", False)
 
+        if config.settings.get("max_pages") == 0:
+            return
+
         # Fetch file tree
         tree = self._fetch_tree(repo, token, branch)
         for item in tree:
