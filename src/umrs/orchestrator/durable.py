@@ -327,8 +327,10 @@ class DurableOrchestrationService:
 
         logger.info("Shutting down DurableOrchestrationService")
 
-        for job_service in self._job_services:
-            await job_service.shutdown(timeout)
+        results = await asyncio.gather(
+            *(job_service.shutdown(timeout) for job_service in self._job_services),
+            return_exceptions=True,
+        )
         if self._job_services:
             from umrs.jobs.service import set_job_service
 
@@ -343,6 +345,9 @@ class DurableOrchestrationService:
 
         self._started = False
         logger.info("DurableOrchestrationService shutdown complete")
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def provision_durable(
         self,
