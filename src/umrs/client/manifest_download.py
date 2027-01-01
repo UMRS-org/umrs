@@ -33,13 +33,13 @@ def download_manifest_outputs(
     if not isinstance(manifest, Mapping):
         raise UMRSError("The result manifest is not an object", code="unexpected_reply")
     root = Path(dest).expanduser()
-    planned: list[tuple[str, str, Path]] = []
+    planned: list[tuple[str, str, Path, str | None]] = []
     reserved: dict[str, tuple[str, Path]] = {}
     for entry in _object_entries(manifest):
         bucket, key = _object_location(entry)
         target = local_target(root, key, "")
         _reserve_destination(root, target, key, reserved)
-        planned.append((bucket, key, target))
+        planned.append((bucket, key, target, _declared_sha256(entry)))
     if not planned:
         raise UMRSError(
             "The result manifest has no downloadable object-store outputs; "
@@ -47,9 +47,11 @@ def download_manifest_outputs(
             code="no_downloadable_outputs",
         )
     _make_root(root)
-    for bucket, key, target in planned:
-        download_object(transport, bucket, key, target)
-    return [target for _bucket, _key, target in planned]
+    for bucket, key, target, expected_sha256 in planned:
+        download_object(
+            transport, bucket, key, target, expected_sha256=expected_sha256
+        )
+    return [target for _bucket, _key, target, _sha256 in planned]
 
 
 def _object_entries(manifest: Mapping[str, Any]):
@@ -85,6 +87,18 @@ def _object_location(entry: Mapping[str, Any]) -> tuple[str, str]:
             code="manifest_output_location_missing",
         )
     return bucket, key
+
+
+def _declared_sha256(entry: Mapping[str, Any]) -> str | None:
+    """The declared digest, when this output carries a SHA-256 checksum."""
+    checksum = entry.get("checksum")
+    if not isinstance(checksum, Mapping):
+        return None
+    algorithm = checksum.get("algorithm")
+    value = checksum.get("value")
+    if algorithm != "sha256" or not isinstance(value, str) or not value:
+        return None
+    return value.lower()
 
 
 def _reserve_destination(

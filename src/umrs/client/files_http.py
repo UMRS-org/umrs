@@ -324,7 +324,12 @@ def _planned_targets(
 
 
 def download_object(
-    transport: GatewayTransport, bucket: str, key: str, target: Path
+    transport: GatewayTransport,
+    bucket: str,
+    key: str,
+    target: Path,
+    *,
+    expected_sha256: str | None = None,
 ) -> None:
     """Copy one object to *target*. A broken copy never gets the final name."""
     partial = target.with_name(f".{uuid.uuid4().hex}.part")
@@ -345,6 +350,11 @@ def download_object(
             "size",
             f"Could not download {bucket}/{key}",
         )
+        if expected_sha256 is not None and file_sha256(partial) != expected_sha256:
+            raise UMRSError(
+                f"Downloaded bytes for {bucket}/{key} do not match the declared SHA-256",
+                code="download_integrity",
+            )
         partial.replace(target)
     except OSError as exc:
         raise UMRSError(
