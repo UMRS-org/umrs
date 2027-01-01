@@ -28,6 +28,7 @@ _DRIVE_API = "https://www.googleapis.com/drive/v3"
 _MAX_FILE_SIZE = 10_000_000  # 10 MB media response limit
 # A sync without max_files still gets a finite number of Drive API pages.
 _DEFAULT_MAX_API_PAGES = 100
+_PAGE_TOKEN_KEY = "next_page_token"
 _RFC3339_RE = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2})[Tt](?P<time>\d{2}:\d{2}:\d{2})"
     r"(?P<fraction>\.\d+)?(?P<zone>[Zz]|[+-]\d{2}:\d{2})$"
@@ -74,6 +75,29 @@ def _checkpoint_modified_time(checkpoint: SyncCheckpoint | None) -> str | None:
     if last_sync.tzinfo is None:
         last_sync = last_sync.replace(tzinfo=timezone.utc)
     return last_sync.astimezone(timezone.utc).isoformat()
+
+
+def _pending_page_token(
+    checkpoint: SyncCheckpoint | None, max_files: int | None
+) -> str | None:
+    if max_files is not None:
+        return None
+    metadata = getattr(checkpoint, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    token = metadata.get(_PAGE_TOKEN_KEY)
+    return token if isinstance(token, str) and token else None
+
+
+def _set_pending_page_token(
+    checkpoint: SyncCheckpoint | None,
+    token: str | None,
+    max_files: int | None,
+    checkpoint_time: str | None,
+) -> None:
+    if checkpoint is not None and max_files is None and checkpoint_time is None:
+        # The runner merges metadata with the prior checkpoint, so null clears it.
+        checkpoint.metadata[_PAGE_TOKEN_KEY] = token
 
 
 def _is_stale(
@@ -168,9 +192,14 @@ class GoogleDriveConnector(Connector):
         max_files = _max_files(config)
         if max_files == 0:
             return
-        checkpoint_time = _checkpoint_modified_time(checkpoint)
+        pending_page_token = _pending_page_token(checkpoint, max_files)
+        checkpoint_time = (
+            None if pending_page_token else _checkpoint_modified_time(checkpoint)
+        )
         emitted = 0
-        for file in self._list_files(config, token, checkpoint_time):
+        for file in self._list_files(
+            config, token, checkpoint_time, checkpoint, pending_page_token
+        ):
             if _is_stale(
                 file.get("modifiedTime"),
                 checkpoint_time,
@@ -189,6 +218,8 @@ class GoogleDriveConnector(Connector):
         config: ConnectorConfig,
         token: str,
         checkpoint_time: str | None,
+        checkpoint: SyncCheckpoint | None = None,
+        pending_page_token: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         include_shared = config.settings.get("include_shared", False)
         max_files = _max_files(config)
@@ -196,9 +227,9 @@ class GoogleDriveConnector(Connector):
             return
         query = _drive_query(config, checkpoint_time)
 
-        # A page token is valid only for this listing, never across sync runs.
-        page_token = None
-        seen_page_tokens = set()
+        # Only a default-capped initial listing resumes its unconsumed token.
+        page_token = pending_page_token
+        seen_page_tokens = {page_token} if page_token else set()
         fetched_pages = 0
         page_budget = None if max_files is not None else _DEFAULT_MAX_API_PAGES
 
@@ -215,7 +246,10 @@ class GoogleDriveConnector(Connector):
             yield from files
 
             page_token = data.get("nextPageToken")
-            if not page_token or page_token in seen_page_tokens:
+            if page_token in seen_page_tokens:
+                page_token = None
+            _set_pending_page_token(checkpoint, page_token, max_files, checkpoint_time)
+            if not page_token:
                 break
             seen_page_tokens.add(page_token)
 
