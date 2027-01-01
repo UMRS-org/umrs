@@ -17,7 +17,7 @@ _ANCHOR_STATEMENT = (
     "UPDATE catalog_objects AS object SET node_id = %s "
     "WHERE object.project_id = %s AND object.s3_key = %s "
     "AND EXISTS ( SELECT 1 FROM knowledge_nodes AS node "
-    "WHERE node.node_id = %s AND node.project_id = object.project_id )"
+    "WHERE node.node_id = %s AND node.project_id = object.project_id AND TRUE )"
 )
 
 
