@@ -33,11 +33,14 @@ from umrs.hosts.identity import (
     presented_host,
     sign_heartbeat_token,
     sign_host_token,
+    sign_use_token,
 )
 from umrs.hosts.janitor import HostJanitor, HostSession
+from umrs.hosts.mcp_launch import McpInstanceConfig
 from umrs.hosts.placement import HOST_UNAVAILABLE, PlacementRefused, PlacementRequest, place
 from umrs.hosts.registry import HostRegistry
-from umrs.hosts.runtime import INLINE_HOST_ID
+from umrs.hosts.runtime import INLINE_HOST_ID, SandboxConfig, WorkerSpec
+from umrs.hosts.work import HostWork, mcp_document
 from umrs.jobs.secret_broker import SecretBroker
 
 pytest.importorskip("cryptography")
@@ -352,6 +355,65 @@ def test_unenrolled_host_is_refused_from_the_next_request(site):
     assert site.beat(key).status_code == 200
     site.keys.unenroll(HOST)
     assert code(site.beat(key)) == (401, "hosts.host_unenrolled")
+
+
+def test_mcp_claim_answer_is_role_specific_and_session_shape_is_unchanged(site):
+    key = site.enroll()
+    assert site.beat(key).status_code == 200
+    site.registry.register(HOST, launch_mode="agent", roles=("session", "mcp"))
+    broker = SecretBroker(venue=VENUE)
+    work = HostWork(registry=site.registry, broker=broker)
+    site.http.app.state.host_work = work
+    cfg = McpInstanceConfig(
+        instance_id="job-mcp-api",
+        attempt_id="attempt-api",
+        server_name="docs",
+        image="registry.example/mcp@sha256:" + "d" * 64,
+        proxy_image="registry.example/proxy@sha256:" + "e" * 64,
+        credentials=("API_KEY",),
+    )
+    work.offer_mcp(HOST, cfg)
+
+    def claim() -> Any:
+        site.clock += 1
+        token = sign_use_token(
+            key, "claim", b"{}", venue=VENUE, host_id=HOST, now=site.clock
+        )
+        answer = site.http.post(
+            "/umrs/hosts/claim", content=b"{}", headers={HOST_TOKEN_HEADER: token}
+        )
+        assert answer.status_code == 200, answer.text
+        return answer.json()["assignment"]
+
+    mcp = claim()
+    assert set(mcp) == {"assignment_id", "role", "job_id", "mcp", "lease"}
+    assert (mcp["role"], mcp["job_id"], mcp["mcp"]) == (
+        "mcp",
+        "job-mcp-api",
+        mcp_document(cfg),
+    )
+    lease = broker.lease_by_plaintext_token(mcp["lease"]["token"])
+    assert (lease.scope, lease.job_id, lease.host_id) == ("mcp", "job-mcp-api", HOST)
+    assert work.report(HOST, mcp["assignment_id"], "ended").assignment.state == "ended"
+
+    sandbox = SandboxConfig(
+        session_id="sess-api",
+        owner="alice",
+        source_ids=(),
+        default_source_id="",
+        subnet="172.18.52.0/24",
+        infer_host="infer.internal",
+    )
+    work.offer(HOST, sandbox, WorkerSpec(image="worker"), job_id="job-session-api")
+    session = claim()
+    assert set(session) == {"assignment_id", "session_id", "role", "sandbox", "worker", "lease"}
+    assert (session["role"], session["session_id"]) == ("session", "sess-api")
+    lease = broker.lease_by_plaintext_token(session["lease"]["token"])
+    assert (lease.scope, lease.job_id, lease.host_id) == (
+        "inference",
+        "session-sess-api",
+        HOST,
+    )
 
 
 # ── bodies ──────────────────────────────────────────────────────────────────

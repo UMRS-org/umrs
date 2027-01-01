@@ -52,6 +52,7 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 from umrs.hosts.janitor import down_after_seconds, heartbeat_seconds
+from umrs.hosts.mcp_launch import McpInstanceConfig
 from umrs.hosts.registry import HostRegistry
 from umrs.hosts.runtime import SandboxConfig, WorkerSpec
 from umrs.hosts.work_store import Assignment, HostFacts, MemoryWork, PgWork
@@ -149,6 +150,11 @@ def worker_document(spec: WorkerSpec) -> dict[str, Any]:
         "env": [[str(k), str(v)] for k, v in spec.env],
         "rail_path": spec.rail_path,
     }
+
+
+def mcp_document(cfg: McpInstanceConfig) -> dict[str, Any]:
+    """The validated MCP instance reference, with credential key names only."""
+    return {f.name: _plain(getattr(cfg, f.name)) for f in fields(McpInstanceConfig)}
 
 
 def _texts(value: Any) -> list[str]:
@@ -279,6 +285,40 @@ class HostWork:
                 raise WorkRefused(
                     "session_assigned",
                     f"session {cfg.session_id!r} is assigned already",
+                )
+        self._audit("host.offer", item)
+        return self.get(item.assignment_id) or item
+
+    def offer_mcp(
+        self,
+        host_id: str,
+        cfg: McpInstanceConfig,
+        *,
+        job_id: str = "",
+    ) -> Assignment:
+        """Offer an already validated MCP instance to exactly ``host_id``."""
+        document = mcp_document(cfg)
+        _check_documents({}, document)
+        durable_job_id = job_id or cfg.instance_id
+        item = Assignment(
+            assignment_id=f"asg-{uuid.uuid4().hex}",
+            venue=self.venue,
+            host_id=host_id,
+            session_id=cfg.instance_id,
+            role="mcp",
+            job_id=durable_job_id,
+            worker=document,
+        )
+        with self._backend.tx() as tx:
+            why = _offer_refusal(
+                self._backend.host(tx, self.venue, host_id), host_id, "mcp"
+            )
+            if why:
+                raise WorkRefused("host_unavailable", why)
+            if not self._backend.insert(tx, item):
+                raise WorkRefused(
+                    "session_assigned",
+                    f"MCP instance {cfg.instance_id!r} is assigned already",
                 )
         self._audit("host.offer", item)
         return self.get(item.assignment_id) or item
@@ -432,19 +472,27 @@ class HostWork:
 
     def _hand_out(self, tx: Any, item: Assignment, stops: list[Assignment]) -> Claim:
         sandbox = item.sandbox
-        lease, token = self.broker.issue_lease(
-            f"session-{item.session_id}",
-            "inference-token",
-            "inference",
-            lease_seconds=int(sandbox["lease_seconds"]),
-            owner_id=item.owner,
-            session_id=item.session_id,
-            source_ids=tuple(sandbox["source_ids"]),
-            default_source_id=str(sandbox["default_source_id"]),
-            project=item.project,
-            max_lifetime_seconds=int(sandbox["max_lifetime_seconds"]),
-            host_id=item.host_id,
-        )
+        if item.role == "mcp":
+            lease, token = self.broker.issue_lease(
+                item.job_id,
+                "mcp-config",
+                "mcp",
+                host_id=item.host_id,
+            )
+        else:
+            lease, token = self.broker.issue_lease(
+                f"session-{item.session_id}",
+                "inference-token",
+                "inference",
+                lease_seconds=int(sandbox["lease_seconds"]),
+                owner_id=item.owner,
+                session_id=item.session_id,
+                source_ids=tuple(sandbox["source_ids"]),
+                default_source_id=str(sandbox["default_source_id"]),
+                project=item.project,
+                max_lifetime_seconds=int(sandbox["max_lifetime_seconds"]),
+                host_id=item.host_id,
+            )
         claimed = replace(item, state="claimed", lease_id=lease.lease_id)
         saved = self._backend.save(tx, claimed, ("claimed_at",))
         self._audit("lease.issue", saved, lease_id=lease.lease_id)
@@ -489,6 +537,7 @@ __all__ = [
     "WorkRefused",
     "assignment_view",
     "looks_like_secret",
+    "mcp_document",
     "sandbox_document",
     "worker_document",
 ]

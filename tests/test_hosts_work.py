@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields
 from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
@@ -29,6 +30,7 @@ from umrs.hosts.identity import (
     sign_use_token,
 )
 from umrs.hosts.janitor import HostJanitor, _agent_work
+from umrs.hosts.mcp_launch import McpInstanceConfig
 from umrs.hosts.placement import (
     AGENT_LAUNCH_MODES,
     HOST_UNAVAILABLE,
@@ -43,6 +45,7 @@ from umrs.hosts.work import (
     HostWork,
     WorkRefused,
     looks_like_secret,
+    mcp_document,
     sandbox_document,
     worker_document,
 )
@@ -249,6 +252,49 @@ def test_a_claim_hands_out_one_sandbox_and_no_other_once_it_started(site):
     assert given["worker"] == worker_document(WORKER)
     site.report(key, given["assignment_id"], "started")
     assert site.claim(key).json()["assignment"] is None  # nothing else is offered
+
+
+def _assert_mcp_document(assignment: Any, cfg: McpInstanceConfig) -> None:
+    assert (assignment.role, assignment.job_id, assignment.session_id) == (
+        "mcp",
+        "job-mcp-1",
+        "job-mcp-1",
+    )
+    assert assignment.sandbox == {}
+    assert assignment.worker == mcp_document(cfg)
+    assert "credential-value" not in json.dumps(assignment.worker)
+    assert set(assignment.worker) == {field.name for field in fields(McpInstanceConfig)}
+
+
+def test_mcp_claim_uses_mcp_scoped_lease(site):
+    site.up("host-a")
+    site.registry.register("host-a", launch_mode="agent", roles=("mcp",))
+    other_key = site.up("host-b")
+    site.registry.register("host-b", launch_mode="agent", roles=("mcp",))
+    cfg = McpInstanceConfig(
+        instance_id="job-mcp-1",
+        attempt_id="attempt-1",
+        server_name="docs",
+        image="registry.example/mcp@sha256:" + "b" * 64,
+        egress=("api.example.org",),
+        readonly_mounts=("/data/manuals",),
+        proxy_image="registry.example/proxy@sha256:" + "c" * 64,
+        credentials=("API_KEY", "API_SECRET"),
+    )
+    offered = site.work.offer_mcp("host-a", cfg, job_id=cfg.instance_id)
+    _assert_mcp_document(offered, cfg)
+
+    claim = site.work.claim("host-a")
+    assert claim.refusal == ""
+    assert claim.assignment is not None
+    assert (claim.lease.scope, claim.lease.job_id, claim.lease.host_id) == (
+        "mcp",
+        "job-mcp-1",
+        "host-a",
+    )
+    _assert_mcp_document(claim.assignment, cfg)
+    assert site.work.claim("host-b").assignment is None
+    assert site.claim(other_key, "host-b").json()["assignment"] is None
 
 
 def test_the_lease_is_the_workers_and_bound_to_the_claiming_host(site):
