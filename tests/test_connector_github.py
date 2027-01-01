@@ -6,6 +6,7 @@ import io
 import json
 import urllib.error
 import urllib.parse
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -250,6 +251,29 @@ def test_github_default_issue_pagination_is_bounded(monkeypatch):
 
     assert list(connector.fetch(config)) == []
     assert requested_pages == []
+
+
+@pytest.mark.parametrize("include_issues", [False, True])
+def test_zero_max_pages_skips_github_tree_and_issues(monkeypatch, include_issues):
+    connector = GitHubConnector()
+    config = _tree_config()
+    config.settings.update(include_issues=include_issues, max_pages=0)
+    checkpoint = SyncCheckpoint(
+        connector_name="github",
+        last_sync=datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        cursor="2024-01-02T03:04:05+00:00",
+        docs_synced=7,
+        metadata={"branch": "main"},
+    )
+    original_checkpoint = deepcopy(checkpoint)
+
+    def request(*_args, **_kwargs):
+        raise AssertionError("zero max_pages made a GitHub request")
+
+    monkeypatch.setattr(connector, "_request", request)
+
+    assert list(connector.fetch(config, checkpoint)) == []
+    assert checkpoint == original_checkpoint
 
 
 def _assert_default_issue_page(connector, documents, default_max_pages):
