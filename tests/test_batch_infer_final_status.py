@@ -186,6 +186,8 @@ def test_terminal_context_is_consumed_only_after_monitor_commit(
     composite.register(JobType.BATCH_INFER, checker)
     ctx = _context()
     ctx.progress = {"status": state, "s3_key": "jobs/job-final/results.jsonl"}
+    if state == "completed":
+        ctx.progress.update(size_bytes=128, content_hash="a" * 64)
     if state == "failed":
         ctx.progress["error"] = "inference failed"
     elif state == "cancelled":

@@ -1123,7 +1123,63 @@ def test_completed_status_requires_result_identity():
         "pass_count": 8,
         "fail_count": 2,
         "s3_key": "jobs/job-e1/attempt_1/eval_results.jsonl",
+        "size_bytes": 128,
+        "content_hash": hashlib.sha256(b"eval results").hexdigest(),
     }
+    result = asyncio.run(check(progress))
+    assert result.status == "succeeded"
+    assert result.metrics == progress
+
+
+def test_completed_status_requires_result_digest():
+    registry = ModelEvalTaskRegistry()
+    checker = ModelEvalStatusChecker(eval_registry=registry)
+    valid_identity = {
+        "s3_key": "jobs/job-e1/attempt_1/eval_results.jsonl",
+        "size_bytes": 128,
+        "content_hash": hashlib.sha256(b"eval results").hexdigest(),
+    }
+    invalid_identities = [
+        {"s3_key": valid_identity["s3_key"], "content_hash": valid_identity["content_hash"]},
+        {"s3_key": valid_identity["s3_key"], "size_bytes": 128},
+        {**valid_identity, "size_bytes": ""},
+        {**valid_identity, "size_bytes": None},
+        {**valid_identity, "size_bytes": "128"},
+        {**valid_identity, "size_bytes": 1.5},
+        {**valid_identity, "size_bytes": True},
+        {**valid_identity, "size_bytes": -1},
+        {**valid_identity, "content_hash": ""},
+        {**valid_identity, "content_hash": None},
+        {**valid_identity, "content_hash": 42},
+        {**valid_identity, "content_hash": "not-a-sha256"},
+        {**valid_identity, "content_hash": "a" * 63},
+        {**valid_identity, "content_hash": "a" * 65},
+        {**valid_identity, "content_hash": "g" * 64},
+        {**valid_identity, "content_hash": "A" * 64},
+    ]
+
+    async def check(progress):
+        ctx = _ctx()
+        ctx.progress = progress
+        await registry.register(ctx)
+        try:
+            result = await checker.check_status(_attempt(), _job({}))
+            assert await registry.get(ctx.attempt_id) is ctx
+            repeated = await checker.check_status(_attempt(), _job({}))
+            assert repeated.status == result.status
+            assert repeated.exit_reason == result.exit_reason
+            assert await registry.get(ctx.attempt_id) is ctx
+            return result
+        finally:
+            await registry.remove(ctx.attempt_id)
+
+    for identity in invalid_identities:
+        progress = {"status": "completed", "pass_count": 8, **identity}
+        result = asyncio.run(check(progress))
+        assert result.status == "failed"
+        assert "completed status requires" in result.exit_reason
+
+    progress = {"status": "completed", "pass_count": 8, **valid_identity}
     result = asyncio.run(check(progress))
     assert result.status == "succeeded"
     assert result.metrics == progress
@@ -1143,6 +1199,8 @@ class TestStatusChecker:
             "pass_count": 8,
             "fail_count": 2,
             "s3_key": "jobs/job-e1/attempt_1/eval_results.jsonl",
+            "size_bytes": 128,
+            "content_hash": hashlib.sha256(b"eval results").hexdigest(),
         }
         asyncio.run(get_eval_registry().register(ctx))
         try:
@@ -1305,6 +1363,8 @@ def _terminal_eval_context(state):
         ctx.progress["error"] = "evaluation failed after partial results"
     elif state == "cancelled":
         ctx.progress["cancel_reason"] = "stop requested"
+    elif state == "completed":
+        ctx.progress["content_hash"] = hashlib.sha256(b"eval results").hexdigest()
     return ctx
 
 
