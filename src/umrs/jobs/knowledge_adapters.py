@@ -4740,6 +4740,7 @@ async def _write_chunk(
     ``modality`` is the modality admitted by the writer's resolved space.
     With a stamp the rows land proposed and carry it, except a chunk that is
     established already."""
+    from umrs.knowledge.rag_upload_mint import MINT_CHUNK_CLASS, MINT_PART_OF_RELATION
     from umrs.knowledge.store import KnowledgeEdge, KnowledgeNode
 
     chunk_id = target.chunk_id(index)
@@ -4754,6 +4755,7 @@ async def _write_chunk(
         content_hash=chunk_md5,
         graph_id=target.graph_id,
         search_text=search_text,
+        node_class=MINT_CHUNK_CLASS,
     )
     edge = KnowledgeEdge(
         edge_id=_chunk_edge_id(target, index),
@@ -4763,6 +4765,7 @@ async def _write_chunk(
         relation_type="part_of",
         content={"kind": "part_of", "origin": "knowledge_embed"},
         graph_id=target.graph_id,
+        relation_class=MINT_PART_OF_RELATION,
     )
     if tier.stamp:
         (proposed,), (edge,) = _as_proposed_tier([node], [edge], stamp=tier.stamp)

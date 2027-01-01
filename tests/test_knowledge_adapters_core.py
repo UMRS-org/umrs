@@ -391,3 +391,55 @@ async def test_write_chunks_stamps_resolved_modality(
     await ka._write_embedded_chunks(store, "art-1", "p1", "", embedded, ka.KnowledgeEmbedResult())
 
     assert store.vector_modalities == [expected_modality]
+
+
+@pytest.mark.asyncio
+async def test_write_chunks_declares_typed_document_classes():
+    """Chunk graph rows declare their ADR-081 classes without changing facets."""
+
+    class RecordingStore:
+        def __init__(self):
+            self.nodes = []
+            self.edges = []
+            self.vectors = []
+            self.keep_established = False
+
+        async def upsert_node(self, node, **kwargs):
+            if self.keep_established:
+                return False
+            self.nodes.append((node, kwargs))
+            return True
+
+        async def upsert_edge(self, edge, **kwargs):
+            self.edges.append((edge, kwargs))
+
+        async def upsert_node_embedding(self, node_id, model_name, vector, **kwargs):
+            self.vectors.append((node_id, model_name, vector, kwargs))
+
+    store = RecordingStore()
+    conn = object()
+    target = ka._ChunkTarget("art-1", "p1", "g1", "", "fixed-v0")
+    chunk = {"text": "body", "start": 0, "end": 4}
+    vector = [0.1, 0.2]
+
+    await ka._write_chunk(store, conn, target, 0, chunk, vector, "model", ka._ChunkTier({}))
+
+    (node, node_kwargs), = store.nodes
+    (edge, edge_kwargs), = store.edges
+    (node_id, model_name, written_vector, vector_kwargs), = store.vectors
+    assert (node.node_class, node.node_type) == ("r4:TextChunk", "entity")
+    assert (edge.relation_class, edge.relation_type) == ("r4:partOf", "part_of")
+    assert node.content == ka._chunk_content(target, 0, chunk)[0]
+    assert (node_id, model_name, written_vector) == (node.node_id, "model", vector)
+    assert all(
+        kwargs["conn"] is conn for kwargs in (node_kwargs, edge_kwargs, vector_kwargs)
+    )
+
+    store.keep_established = True
+    assert (
+        await ka._write_chunk(
+            store, conn, target, 0, chunk, vector, "model", ka._ChunkTier({})
+        )
+        is None
+    )
+    assert (len(store.nodes), len(store.edges), len(store.vectors)) == (1, 1, 1)
