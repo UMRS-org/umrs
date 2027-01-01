@@ -25,6 +25,7 @@ _IMAGE_EXIF_VALUE_CHARS = 200
 _IMAGE_TEXT_ITEMS = 20
 _IMAGE_METADATA_CHARS = 4_000
 _AUDIO_METADATA_CHARS = 200
+_FLAC_STREAMINFO_LENGTH = 34
 
 
 def extract_content(
@@ -76,7 +77,7 @@ def _decode_text(content: bytes) -> str:
 
 
 def _extract_audio_content(filename: str, content: bytes) -> tuple[str, str, list[str]]:
-    text = _extract_wav_metadata(content)
+    text = _extract_wav_metadata(content) or _extract_flac_metadata(content)
     if text:
         return text, text, []
     return f"audio file {filename}", "", []
@@ -116,6 +117,38 @@ def _extract_wav_metadata(content: bytes) -> str:
     text = (
         f"format=WAV; channels={channels}; sample_rate={sample_rate}; "
         f"sample_width={sample_width}; duration_seconds={duration:.6f}"
+    )
+    return text[:_AUDIO_METADATA_CHARS]
+
+
+def _extract_flac_metadata(content: bytes) -> str:
+    """Return bounded STREAMINFO facts, or an empty string for other audio."""
+    stream = io.BytesIO(content)
+    if stream.read(4) != b"fLaC":
+        return ""
+    header = stream.read(4)
+    if len(header) != 4 or (header[0] & 0x7F) != 0:
+        return ""
+    if int.from_bytes(header[1:4], "big") != _FLAC_STREAMINFO_LENGTH:
+        return ""
+    payload = stream.read(_FLAC_STREAMINFO_LENGTH)
+    if len(payload) != _FLAC_STREAMINFO_LENGTH:
+        return ""
+
+    packed = int.from_bytes(payload[10:18], "big")
+    sample_rate = packed >> 44
+    channels = ((packed >> 41) & 0x07) + 1
+    bits_per_sample = ((packed >> 36) & 0x1F) + 1
+    total_samples = packed & ((1 << 36) - 1)
+    if sample_rate <= 0 or not 4 <= bits_per_sample <= 32:
+        return ""
+    duration = total_samples / sample_rate
+    if not math.isfinite(duration):
+        return ""
+    text = (
+        f"format=FLAC; channels={channels}; sample_rate={sample_rate}; "
+        f"bits_per_sample={bits_per_sample}; total_samples={total_samples}; "
+        f"duration_seconds={duration:.6f}"
     )
     return text[:_AUDIO_METADATA_CHARS]
 
