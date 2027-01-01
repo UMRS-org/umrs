@@ -25,10 +25,11 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from .actors import keep_established_sql, row_written
+from .claim_store import Claim, ClaimStore, _prepare_new
 from .edge_typing import prepare_edge
 from .graph_registry import default_graph_id
 from .node_typing import prepare_row
@@ -276,6 +277,141 @@ def typed_node_params(node: KnowledgeNode, prepared: PreparedNode) -> list[Any]:
     ]
 
 
+_CLAIM_CLASS = "r4:Claim"
+# The first name is the canonical prepared-attribute name; the others are
+# legacy names retained in content.undeclared by prepare_row.
+_CLAIM_ATTRIBUTES = {
+    "kind": ("kind",),
+    "subject": ("subject",),
+    "property": ("property",),
+    "qualifier": ("qualifier",),
+    "value": ("value",),
+    "unit": ("unit",),
+    "polarity": ("polarity",),
+    "statement": ("statement",),
+    "stated_at": ("r4:statedAt", "stated_at"),
+    "source_section": ("source_section",),
+    "source_span": ("source_span",),
+    "method": ("method",),
+    "lifecycle": ("lifecycle",),
+    "superseded_by": ("superseded_by",),
+    "revision_of": ("revision_of",),
+    "evidence_refs": ("evidence_refs",),
+    "created_by": ("created_by",),
+}
+
+
+def _claim_stated_at(value: Any) -> datetime:
+    """Convert the ontology's date value to the claim table's timestamp."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    if isinstance(value, str):
+        try:
+            parsed_date = date.fromisoformat(value)
+        except ValueError:
+            parsed_date = None
+        if parsed_date is not None:
+            return datetime(
+                parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=timezone.utc
+            )
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("Claim stated_at must be an ISO date or datetime") from exc
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    raise TypeError("Claim stated_at must be an ISO date or datetime")
+
+
+def _claim_from_prepared(node: KnowledgeNode, prepared: PreparedNode) -> Claim:
+    """Build the existing Claim model from declared and legacy attributes."""
+    attrs = dict(prepared.content.get(UNDECLARED_KEY, {}))
+    attrs.update(prepared.attrs)
+    values = {
+        target: next(attrs[name] for name in names if name in attrs)
+        for target, names in _CLAIM_ATTRIBUTES.items()
+        if any(name in attrs for name in names)
+    }
+    _require_claim_values(values, node.node_id)
+    values["stated_at"] = _claim_stated_at(values["stated_at"])
+    values.update(
+        claim_id=node.node_id,
+        project_id=node.project_id,
+        graph_id=node_graph(node),
+        node_id=node.node_id,
+        kind=values.get("kind") or prepared.node_class,
+    )
+    # Validate before the node UPSERT as well as in create_claim: a direct
+    # caller may not have opened the transaction that KnowledgeStore uses.
+    return _prepare_new(Claim(**values))
+
+
+def _require_claim_values(values: dict[str, Any], node_id: str) -> None:
+    missing = [name for name in ("subject", "property", "stated_at") if not values.get(name)]
+    if missing:
+        raise ValueError(f"Claim {node_id!r} is missing {', '.join(missing)}")
+
+
+def _claim_json_value(value: Any) -> Any:
+    """Make a Claim date/datetime safe for the pool's bare ``json.dumps``."""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return value
+
+
+def _normalize_claim_prepared(prepared: PreparedNode) -> PreparedNode:
+    """Keep normalized Claim timestamps in the node JSON as well as the Claim."""
+    attrs = {
+        key: _claim_json_value(value) if key in ("r4:statedAt", "stated_at") else value
+        for key, value in prepared.attrs.items()
+    }
+    content = dict(prepared.content)
+    undeclared = content.get("undeclared")
+    if isinstance(undeclared, Mapping):
+        content["undeclared"] = {
+            key: _claim_json_value(value) if key in ("r4:statedAt", "stated_at") else value
+            for key, value in undeclared.items()
+        }
+    return replace(prepared, attrs=attrs, content=content)
+
+
+def _typed_claim(
+    node: KnowledgeNode, prepared: PreparedNode, ctx: TypingContext
+) -> tuple[PreparedNode, Claim | None]:
+    if not ctx.is_a(prepared.node_class, _CLAIM_CLASS):
+        return prepared, None
+    prepared = _normalize_claim_prepared(prepared)
+    # The bundled ontology calls statedAt a date, while Claim and migration
+    # 0184 require a timestamp.  Keep a caller's timezone-aware datetime out
+    # of the date violation; the mapper below preserves its offset.
+    stated_at = node.attrs.get("r4:statedAt", node.attrs.get("stated_at"))
+    if isinstance(stated_at, (date, datetime)) or (
+        isinstance(stated_at, str) and len(stated_at) > 10
+    ):
+        prepared = replace(
+            prepared,
+            violations=tuple(
+                item
+                for item in prepared.violations
+                if not (item.code == "attr_datatype" and item.detail == "r4:statedAt")
+            ),
+        )
+    refuse_if_enforcing(ctx, prepared.violations)
+    return prepared, _claim_from_prepared(node, prepared)
+
+
+async def _write_typed_claim(db: Any, claim: Claim) -> None:
+    """Insert a new Claim, while retaining the node upsert's idempotence."""
+    store = ClaimStore(conn=db)
+    existing = await store.get_claim(claim.project_id, claim.claim_id)
+    if existing is not None and replace(
+        existing, created_at=claim.created_at, updated_at=claim.updated_at
+    ) == claim:
+        return
+    await store.create_claim(claim)
+
+
 def typed_edge_params(edge: KnowledgeEdge, prepared: PreparedEdge) -> list[Any]:
     """Parameters of :data:`UPSERT_TYPED_EDGE_SQL`."""
     return [
@@ -339,8 +475,11 @@ async def write_typed_node(
     if ctx is None:
         return None
     prepared = prepare_row(ctx, _draft(node))
+    prepared, claim = _typed_claim(node, prepared, ctx)
     refuse_if_enforcing(ctx, prepared.violations)
     status = await db.execute(UPSERT_TYPED_NODE_SQL, *typed_node_params(node, prepared))
+    if claim is not None and row_written(status):
+        await _write_typed_claim(db, claim)
     await record_gaps(db, graph_id=node_graph(node), writer=writer, gaps=prepared.gaps)
     return row_written(status)
 

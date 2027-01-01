@@ -27,6 +27,8 @@ from typing import Any
 
 from umrs.scopes.visibility import EVERY_ROW
 
+from .graph_registry import default_graph_id
+
 
 class ClaimLifecycle(str, enum.Enum):
     """The four values admitted by migration 0184."""
@@ -159,6 +161,12 @@ _LINKAGE_SQL = """SELECT n.node_id
     JOIN knowledge_graphs AS g ON g.graph_id = n.graph_id
     WHERE n.project_id = $1 AND n.graph_id = $2 AND n.node_id = $3
     AND g.project_id = $1 AND {visible}"""
+_LEGACY_LINKAGE_SQL = """SELECT n.node_id
+    FROM knowledge_nodes AS n
+    JOIN knowledge_graphs AS g ON g.graph_id = $2
+    WHERE n.project_id = $1 AND n.node_id = $3
+    AND (n.graph_id = $2 OR n.graph_id = '')
+    AND g.project_id = $1 AND {visible}"""
 _SUPERSEDE_PREDECESSOR_SQL = """UPDATE knowledge_claims
     SET lifecycle = 'superseded', superseded_by = $3, updated_at = $4
     WHERE project_id = $1 AND claim_id = $2
@@ -284,9 +292,11 @@ async def _assert_linkage(conn: Any, claim: Claim) -> None:
     # explicit scope predicate required for every tiered-table read; the
     # project and graph predicates above still prevent cross-project linkage.
     reads = EVERY_ROW
+    legacy_default = claim.graph_id == default_graph_id(claim.project_id)
+    sql = _LEGACY_LINKAGE_SQL if legacy_default else _LINKAGE_SQL
     visible, scope_params = reads.rows("n", first=4)
     row = await conn.fetchrow(
-        _LINKAGE_SQL.format(visible=visible),
+        sql.format(visible=visible),
         claim.project_id,
         claim.graph_id,
         claim.node_id,
