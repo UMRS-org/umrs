@@ -18,7 +18,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, Query, status
 
-from ..artifact_registry.models import Artifact, ArtifactQuery
+from ..artifact_registry.models import Artifact, ArtifactLineageEdge, ArtifactQuery
 from ..artifact_registry.store import (
     ArtifactNotFoundError,
     ArtifactStore,
@@ -53,6 +53,49 @@ def _require_artifact_scope(artifact, caller_project: str, is_admin: bool) -> No
     raise_typed(
         PlatformError.artifacts("not_found", "Artifact not found"),
     )
+
+
+def _lineage_endpoint_projects(
+    store: ArtifactStore,
+    root: Artifact,
+    edges: list[ArtifactLineageEdge],
+) -> dict[uuid.UUID, str | None]:
+    """Load each lineage endpoint's project without exposing its metadata."""
+    projects = {root.id: root.project_id}
+    for edge in edges:
+        for artifact_id in (edge.artifact_id, edge.parent_artifact_id):
+            if artifact_id not in projects:
+                artifact = store.get(artifact_id)
+                projects[artifact_id] = artifact.project_id if artifact else None
+    return projects
+
+
+def _prune_lineage_at_project_boundary(
+    edges: list[ArtifactLineageEdge],
+    root_id: uuid.UUID,
+    endpoint_projects: dict[uuid.UUID, str | None],
+    caller_project: str,
+) -> list[ArtifactLineageEdge]:
+    """Keep same-project edges reachable from the root in their store order."""
+    reachable = {root_id}
+    previous_size = 0
+    while len(reachable) != previous_size:
+        previous_size = len(reachable)
+        for edge in edges:
+            if edge.artifact_id not in reachable:
+                continue
+            parent_id = edge.parent_artifact_id
+            if endpoint_projects[parent_id] != caller_project:
+                continue
+            reachable.add(parent_id)
+
+    return [
+        edge
+        for edge in edges
+        if edge.artifact_id in reachable
+        and endpoint_projects[edge.artifact_id] == caller_project
+        and endpoint_projects[edge.parent_artifact_id] == caller_project
+    ]
 
 
 logger = logging.getLogger(__name__)
@@ -201,6 +244,11 @@ async def get_lineage(
             )
         _require_artifact_scope(artifact, caller_project, is_admin)
         edges = store.lineage(aid, depth=depth)
+        if not is_admin:
+            endpoint_projects = _lineage_endpoint_projects(store, artifact, edges)
+            edges = _prune_lineage_at_project_boundary(
+                edges, aid, endpoint_projects, caller_project
+            )
         return [
             {
                 "artifact_id": str(e.artifact_id),

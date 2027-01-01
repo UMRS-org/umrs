@@ -8,16 +8,21 @@ pattern family as '''wave-1 artifact-routes conn-pool fix post-state''').
 
 from __future__ import annotations
 
+import asyncio
+import uuid
+from types import SimpleNamespace
+
 import pytest
 from fastapi import HTTPException
 from umrs.api import artifact_routes as ar
+from umrs.artifact_registry.models import ArtifactLineageEdge
 
 
-def _art(project_id):
+def _art(project_id, artifact_id=None):
     from umrs.artifact_registry.models import Artifact
 
     return Artifact(
-        id=None,
+        id=artifact_id,
         artifact_type="file",
         name="x",
         owner_id=None,
@@ -62,3 +67,68 @@ class TestArtifactScope:
         with pytest.raises(HTTPException) as exc:
             ar._require_artifact_scope(None, "proj-a", False)
         assert exc.value.status_code == 404
+
+
+def test_lineage_does_not_cross_project_boundary(monkeypatch):
+    names = (
+        "root",
+        "parent",
+        "grandparent",
+        "foreign_parent",
+        "foreign_child",
+        "foreign_intermediate",
+        "hidden_descendant",
+    )
+    ids = {name: uuid.UUID(int=index) for index, name in enumerate(names, 1)}
+    projects = {
+        "root": "proj-a",
+        "parent": "proj-a",
+        "grandparent": "proj-a",
+        "foreign_parent": "proj-b",
+        "foreign_child": "proj-b",
+        "foreign_intermediate": "proj-b",
+        "hidden_descendant": "proj-a",
+    }
+    artifacts = {ids[name]: _art(projects[name], ids[name]) for name in names}
+    edges = [
+        ArtifactLineageEdge(ids["root"], ids["parent"], "derived_from"),
+        ArtifactLineageEdge(ids["root"], ids["foreign_parent"], "derived_from"),
+        ArtifactLineageEdge(ids["parent"], ids["grandparent"], "copied_from"),
+        ArtifactLineageEdge(ids["foreign_parent"], ids["foreign_child"], "imported_from"),
+        ArtifactLineageEdge(ids["grandparent"], ids["foreign_intermediate"], "derived_from"),
+        ArtifactLineageEdge(ids["foreign_intermediate"], ids["hidden_descendant"], "derived_from"),
+    ]
+    depths = []
+
+    def lineage(_artifact_id, depth=3):
+        depths.append(depth)
+        return list(edges if depth == 3 else edges[:2])
+
+    store = SimpleNamespace(
+        get=artifacts.get,
+        lineage=lineage,
+        close=lambda: None,
+    )
+    pool = SimpleNamespace(getconn=lambda: None, putconn=lambda _conn: None)
+    monkeypatch.setattr(ar, "get_optional_job_store", lambda: SimpleNamespace(db_pool=pool))
+    monkeypatch.setattr(ar, "ArtifactStore", lambda *_args, **_kwargs: store)
+
+    def serialized(selected_edges):
+        return [
+            {
+                "artifact_id": str(edge.artifact_id),
+                "parent_artifact_id": str(edge.parent_artifact_id),
+                "relation": edge.relation,
+            }
+            for edge in selected_edges
+        ]
+
+    shallow = asyncio.run(ar.get_lineage(str(ids["root"]), 1, "proj-a", False))
+    assert shallow == serialized([edges[0]])
+
+    result = asyncio.run(ar.get_lineage(str(ids["root"]), 3, "proj-a", False))
+    assert result == serialized([edges[0], edges[2]])
+
+    admin_result = asyncio.run(ar.get_lineage(str(ids["root"]), 3, "proj-a", True))
+    assert admin_result == serialized(edges)
+    assert depths == [1, 3, 3]
