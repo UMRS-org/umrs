@@ -131,6 +131,53 @@ def _create(client: TestClient, parts: int = 2) -> str:
     return resp.json()["manifest"]["manifest_id"]
 
 
+def test_legacy_manifest_uses_project_bound_store(client, s3, monkeypatch):
+    import umrs.api.intake_uploads as mod
+
+    bound_s3 = FakeS3Client()
+    bound_s3._check_bucket = lambda bucket: bound_s3.buckets_seen.add(bucket)
+    bound = _FakeConfig(bound_s3)
+    bound.bucket = "project-bucket"
+    monkeypatch.setattr(mod, "bucket_store", lambda *_args: bound)
+
+    created = client.post(
+        "/umrs/uploads/manifests",
+        json={"target_key": "proj-a/inputs/big-dataset.tiff", "expected_parts": 1},
+        headers=_headers(),
+    )
+
+    assert created.status_code == 200, created.text
+    manifest = created.json()["manifest"]
+    assert manifest["target_bucket"] == "project-bucket"
+    assert created.json()["status"] == "ok"
+
+    fetched = client.get(
+        f"/umrs/uploads/manifests/{manifest['manifest_id']}", headers=_headers()
+    )
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["manifest"]["target_bucket"] == "project-bucket"
+    assert s3.buckets_seen == set()
+
+
+def test_legacy_manifest_refuses_unreadable_project_store(client, store, monkeypatch):
+    import umrs.api.intake_uploads as mod
+    from umrs.shared.storage.project_storage import ProjectStorageUnavailable
+
+    def unreadable(bucket, project, default):
+        raise ProjectStorageUnavailable("registry unreadable")
+
+    monkeypatch.setattr(mod, "bucket_store", unreadable)
+    response = client.post(
+        "/umrs/uploads/manifests",
+        json={"target_key": "proj-a/inputs/big-dataset.tiff", "expected_parts": 1},
+        headers=_headers(),
+    )
+
+    assert response.status_code == 503
+    assert response.headers["x-platform-error-code"] == "projects.unavailable"
+    assert store._manifests == {}
+
+
 class TestManifestLifecycle:
     def test_create_and_fetch(self, client):
         manifest_id = _create(client, parts=3)
