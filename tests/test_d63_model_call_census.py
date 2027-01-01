@@ -54,6 +54,7 @@ RESOLVER_SYMBOLS = frozenset(
         "is_public_row",
         "resolve_candidates",
         "resolve_registry_endpoint",
+        "resolve_service_role_candidates",  # wraps resolve_candidates (service_roles)
         # The host classifier the setting gate itself applies
         # (``umrs.shared.endpoint_locality``). A service with no database
         # gates on it alone and treats every project as sensitive.
@@ -81,6 +82,7 @@ MODEL_CALL_CENSUS = {
     "jobs/batch_infer.py": "gated",
     "jobs/model_eval.py": "gated",
     "knowledge/ocr.py": "gated",
+    "knowledge/media_embedding.py": "gated",
     # Through the resolver (2026-12-24, second batch): registry rows, the
     # environment's backend and a step's own pin; the RAG answer model.
     "api/rag_service.py": "gated",

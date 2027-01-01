@@ -39,6 +39,7 @@ import boto3
 from ..knowledge import canonical_identity
 from ..knowledge.bundle_export import KnowledgeExportResult
 from ..knowledge.text_embedder import TEXT_EMBEDDER_ENV, configured_text_embedder
+from . import knowledge_media_chain as media_chain
 from . import knowledge_ocr_chain as ocr_chain
 from .models import Job, JobAttempt, JobType
 from .scheduler import OrchestratorBackend
@@ -144,6 +145,8 @@ class KnowledgeUnderstandResult:
     # OCR job of their own ({artifact_id, job_id}); neither is a failed item.
     skipped_stages: list[dict[str, Any]] = field(default_factory=list)
     ocr_jobs: list[dict[str, Any]] = field(default_factory=list)
+    # Media the embed job encodes: nothing to understand (knowledge_media_chain).
+    media: int = 0
 
 
 @dataclass
@@ -1149,6 +1152,7 @@ class KnowledgeUnderstandBackend(OrchestratorBackend):
             f"knowledge_understand|project={project_id}|"
             f"ir_ids={len(result.ir_ids)}|already={result.already_ir}|fail={len(result.failed_items)}"
             f"|no_object={result.no_object}|partial={len(result.partial_reads)}"
+            f"|media={result.media}"
             f"|same_as={result.same_as_proposed}|kept={result.established_kept}"
         )
 
@@ -2195,6 +2199,9 @@ async def _run_understand(
                     ),
                 }
             )
+            continue
+        if media_chain.passes_understand(src):
+            result.media += 1
             continue
         await _understand_one_artifact(
             job,
@@ -4184,7 +4191,8 @@ class KnowledgeUnderstandStatusChecker(BackendStatusChecker):
             ir_ids = _knowledge_ref_counts(ref, "ir_ids")
             already = _knowledge_ref_counts(ref, "already")
             failed = _knowledge_ref_counts(ref, "fail")
-            if ir_ids == 0 and already == 0 and failed > 0:
+            media = _knowledge_ref_counts(ref, "media")
+            if ir_ids + already + media == 0 and failed > 0:
                 return AttemptCheckResult.failed(
                     _with_first_failure(
                         f"understand: all {failed} artifact(s) failed, no IR produced", attempt
@@ -5398,9 +5406,13 @@ class KnowledgeEmbedBackend(OrchestratorBackend):
                 return (
                     f"knowledge_embed|mode=degraded|reason={reason}|project={project_id}"
                 )
+            store = KnowledgeStore(pool)
+            texts = await media_chain.embed_media(
+                store, sources, (project_id, graph_id), (s3_client, s3_bucket), result, job
+            )
             await _embed_sources(
-                KnowledgeStore(pool),
-                sources,
+                store,
+                texts,
                 project_id,
                 graph_id,
                 chunk_embedder,

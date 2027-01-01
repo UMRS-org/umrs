@@ -356,7 +356,18 @@ def run_retrieve(
         rerank=site_reranker(),
         fetch_bytes=_artifact_fetcher(),
     )
-    return result.to_dict()
+    return _with_media(db, scoped, result.to_dict())
+
+
+def _with_media(db: Any, spec: RetrieveSpec, answer: dict[str, Any]) -> dict[str, Any]:
+    """``media``: the images that match the question, beside the passages.
+    Absent on a site without a media encoder, and in legacy mode."""
+    from umrs.knowledge.media_embedding import media_enabled
+    from umrs.knowledge.retrieval.media import media_lane
+
+    if spec.threshold is None and media_enabled():
+        answer["media"], answer["lanes"]["media"] = media_lane(db, spec)
+    return answer
 
 
 def _db(request: Request) -> Any:

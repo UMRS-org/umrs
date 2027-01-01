@@ -152,9 +152,18 @@ def is_ocr_row(endpoint: Any) -> bool:
     return normalized_model_type(meta.get("model_type")) in ("ocr", "vlm")
 
 
+def is_embedding_row(endpoint: Any) -> bool:
+    """A row that serves vectors (``embedding``)."""
+    from umrs.model_registry.models import normalized_model_type
+
+    meta = getattr(endpoint, "metadata", None) or {}
+    return normalized_model_type(meta.get("model_type")) == "embedding"
+
+
 _ROLES: dict[str, Callable[[Any], bool]] = {
     "chat": is_chat_row,
     "ocr": is_ocr_row,
+    "embedding": is_embedding_row,
     "any": lambda _endpoint: True,
 }
 

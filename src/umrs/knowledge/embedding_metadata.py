@@ -248,6 +248,7 @@ def select_stale_artifacts(
     after: str | None = None,
     held_by: HeldBy | None = None,
     skip_failed: bool = False,
+    skip_media: bool = False,
 ) -> list[str]:
     """Active artifact ids needing (re)embedding under ``target_model``.
 
@@ -266,7 +267,9 @@ def select_stale_artifacts(
     each artifact once — an artifact that fails and turns stale again
     during the pass is not visited twice. With ``held_by``, artifacts an
     unfinished job of those types already holds are skipped, and with
-    ``skip_failed``, artifacts this model and scheme failed permanently.
+    ``skip_failed``, artifacts this model and scheme failed permanently. With
+    ``skip_media``, artifacts the media encoder embedded: a text model never
+    makes them current, so every text pass would embed them again.
     """
     embedding_dim = validate_embedding_dim(embedding_dim)
     modality = validate_reindex_modality(modality)
@@ -286,6 +289,8 @@ def select_stale_artifacts(
         clause, extra = _failed_clause(model, chunk_scheme)
         where += clause
         params += extra
+    if skip_media:
+        where += " AND NOT coalesce(metadata, '{}'::jsonb) ? 'media_embedding'"
     cur = conn.cursor()
     cur.execute(
         f"SELECT artifact_id FROM knowledge_artifacts WHERE {where} "
