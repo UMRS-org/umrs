@@ -252,6 +252,68 @@ def test_stats_json_reports_vector_and_index_metrics(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == rows
 
 
+@pytest.mark.parametrize("failing_read", ["registry", "metrics"])
+def test_stats_database_failure_returns_no_db(monkeypatch, capsys, failing_read):
+    seen = []
+
+    @contextlib.contextmanager
+    def fake_conn():
+        yield CONN
+
+    monkeypatch.setattr(cli, "registry_conn", fake_conn)
+    registry_result = (
+        psycopg2.Error("catalog unavailable") if failing_read == "registry" else [ME5B]
+    )
+    _patch(monkeypatch, seen, embedding_space_store, "list_spaces", registry_result)
+    if failing_read == "metrics":
+        _patch(
+            monkeypatch,
+            seen,
+            embedding_space_index,
+            "capacity_metrics",
+            psycopg2.Error("catalog unavailable"),
+        )
+
+    assert _run(["stats"]) == cli.EXIT_NO_DB
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: database: catalog unavailable\n"
+    assert "Traceback" not in captured.err
+
+
+def test_stats_commit_failure_returns_no_db(monkeypatch, capsys):
+    rolled_back = []
+
+    class Connection:
+        def commit(self):
+            raise psycopg2.Error("commit unavailable")
+
+        def rollback(self):
+            rolled_back.append(True)
+
+    connection = Connection()
+
+    class Pool:
+        def getconn(self):
+            return connection
+
+        def putconn(self, conn):
+            assert conn is connection
+
+    from umrs.cli.admin import cascade
+
+    monkeypatch.setattr(cascade, "cli_db_pool", lambda: Pool())
+    seen = []
+    _patch(monkeypatch, seen, embedding_space_store, "list_spaces", [ME5B])
+    _patch(monkeypatch, seen, embedding_space_index, "capacity_metrics", [])
+
+    assert _run(["stats"]) == cli.EXIT_NO_DB
+    captured = capsys.readouterr()
+    assert captured.err == "error: database: commit unavailable\n"
+    assert "Traceback" not in captured.err
+    assert rolled_back == [True]
+
+
 def test_dry_run_prints_and_runs_nothing(calls, capsys):
     assert _run(["index", "--dry-run"]) == cli.EXIT_OK
     out = capsys.readouterr().out.splitlines()

@@ -266,8 +266,8 @@ def _aiff_facts_are_valid(facts: tuple[int, int, int, int]) -> bool:
     )
 
 
-def _aiff_header_facts(content: bytes) -> tuple[int, int, int, int] | None:
-    """Read and validate uncompressed AIFF facts without reading audio frames."""
+def _aiff_header_facts(content: bytes) -> tuple[tuple[int, int, int, int], bytes] | None:
+    """Read and validate AIFF/AIFF-C facts without reading audio frames."""
     comm = _aiff_comm_chunk(content)
     if comm is None or len(comm) < 18:
         return None
@@ -279,33 +279,34 @@ def _aiff_header_facts(content: bytes) -> tuple[int, int, int, int] | None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             with aifc.open(io.BytesIO(content), "rb") as reader:
-                if reader.getcomptype() != b"NONE":
-                    return None
                 facts = (
                     reader.getnchannels(),
                     reader.getframerate(),
                     reader.getsampwidth(),
                     reader.getnframes(),
                 )
+                compression_type = reader.getcomptype()
         if not _aiff_facts_are_valid(facts):
             return None
     except Exception:  # noqa: BLE001 — malformed audio keeps the safe fallback
         return None
-    return facts
+    return facts, compression_type
 
 
 def _extract_aiff_metadata(content: bytes) -> str:
-    """Return bounded uncompressed AIFF facts, or an empty string for other audio."""
+    """Return bounded AIFF/AIFF-C facts, or an empty string for other audio."""
     payload_bounds = _aiff_payload_bounds(content)
     if payload_bounds is None:
         return ""
-    facts = _aiff_header_facts(content)
-    if facts is None:
+    header = _aiff_header_facts(content)
+    if header is None:
         return ""
+    facts, compression_type = header
     channels, sample_rate, sample_width, frame_count = facts
-    expected_length = frame_count * channels * sample_width
-    if not _aiff_payload_matches_frames(content, payload_bounds, expected_length):
-        return ""
+    if compression_type == b"NONE":
+        expected_length = frame_count * channels * sample_width
+        if not _aiff_payload_matches_frames(content, payload_bounds, expected_length):
+            return ""
     duration = frame_count / sample_rate
     if not math.isfinite(duration):
         return ""

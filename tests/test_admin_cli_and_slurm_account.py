@@ -584,6 +584,45 @@ class TestSlurmAccountDirective:
         assert "#SBATCH --account" not in translated.slurm_script
 
 
+@pytest.mark.parametrize("runtime", ["singularity", "Singularity", "SINGULARITY"])
+def test_singularity_runtime_is_refused(runtime: str) -> None:
+    from umrs.orchestrator.hybrid.k8s_slurm_scheduler import (
+        K8sResourceSpec,
+        K8sToSlurmTranslator,
+    )
+
+    translator = K8sToSlurmTranslator(container_runtime=runtime)
+    pod = K8sResourceSpec(
+        api_version="v1",
+        kind="Pod",
+        metadata={"name": "hello"},
+        spec={"containers": [{"name": "c", "image": "busybox"}]},
+    )
+
+    with pytest.raises(ValueError, match="singularity"):
+        translator.translate(pod)
+
+
+def test_default_translator_renders_docker_without_singularity() -> None:
+    from umrs.orchestrator.hybrid.k8s_slurm_scheduler import (
+        K8sResourceSpec,
+        K8sToSlurmTranslator,
+    )
+
+    pod = K8sResourceSpec(
+        api_version="v1",
+        kind="Pod",
+        metadata={"name": "hello"},
+        spec={"containers": [{"name": "c", "image": "busybox"}]},
+    )
+
+    translated = K8sToSlurmTranslator().translate(pod)
+
+    assert translated.slurm_spec.container_runtime == "docker"
+    assert "docker run --rm" in translated.slurm_script
+    assert "singularity" not in translated.slurm_script.lower()
+
+
 class TestUserContextSlurmAccount:
     def test_from_headers_parses_slurm_account(self) -> None:
         from umrs.shared.isolation import UserContext

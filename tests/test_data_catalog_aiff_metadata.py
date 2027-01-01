@@ -156,7 +156,11 @@ def test_odd_sized_pcm_frame_with_chunk_padding_exposes_metadata(separate_paddin
         ),
         ("duplicate-infinite-rate.aiff", _aiff_with_infinite_second_comm()),
         ("ssnd-offset.aiff", _chunk_field(_pcm_aiff(), b"SSND", 8, 32_001)),
-        ("compressed.aifc", _pcm_aiff(form_type=b"AIFC", compression=b"ULAW")),
+        (
+            "compressed.aifc",
+            # ULAW is supported now; retain a reader-unsupported fallback case.
+            _pcm_aiff(form_type=b"AIFC", compression=b"ULAW").replace(b"ULAW", b"fl32", 1),
+        ),
     ],
 )
 def test_malformed_or_unsupported_aiff_keeps_generic_fallback(filename, content):

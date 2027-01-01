@@ -12,7 +12,12 @@ def render_sbatch_script(
     model_path: str,
     **kwargs: Any,
 ) -> str:
-    """Generate sbatch script content for a Singularity Mini-RiVault job."""
+    """Refuse the retired Singularity Mini-RiVault script (ADR-061)."""
+    raise RuntimeError(
+        "Legacy Slurm Singularity script rendering is retired (ADR-061): "
+        "use the supported wrapper-job or Slurm-Podman submission path."
+    )
+
     env_overrides = kwargs.get("env", {}) or {}
 
     partition = kwargs.get("partition_override") or kwargs.get(

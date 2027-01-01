@@ -41,6 +41,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -569,6 +570,23 @@ class BatchInferStatusChecker(BackendStatusChecker):
         if not isinstance(s3_key, str) or not s3_key:
             return AttemptCheckResult.failed(
                 "completed status requires a non-empty string s3_key"
+            )
+        size_bytes = progress.get("size_bytes")
+        if (
+            isinstance(size_bytes, bool)
+            or not isinstance(size_bytes, int)
+            or size_bytes < 0
+        ):
+            return AttemptCheckResult.failed(
+                "completed status requires a nonnegative integer size_bytes"
+            )
+        content_hash = progress.get("content_hash")
+        if not isinstance(content_hash, str) or re.fullmatch(
+            r"[0-9a-f]{64}", content_hash
+        ) is None:
+            return AttemptCheckResult.failed(
+                "completed status requires a 64-character lowercase hexadecimal "
+                "content_hash"
             )
         return AttemptCheckResult.succeeded(metrics=dict(progress))
 
