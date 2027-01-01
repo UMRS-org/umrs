@@ -98,8 +98,13 @@ def validate_reindex_payload(spec: dict) -> dict:
     missing = REINDEX_PAYLOAD_KEYS - spec.keys()
     if missing:
         raise EmbeddingMetadataError(f"reindex spec missing keys: {sorted(missing)}")
-    model = str(spec.get(TARGET_MODEL_KEY) or "").strip()
-    index = str(spec.get(INDEX_NAME_KEY) or "").strip()
+    model = spec.get(TARGET_MODEL_KEY)
+    index = spec.get(INDEX_NAME_KEY)
+    for name, value in ((TARGET_MODEL_KEY, model), (INDEX_NAME_KEY, index)):
+        if not isinstance(value, str):
+            raise EmbeddingMetadataError(f"{name} must be a string")
+    model = model.strip()
+    index = index.strip()
     if not model:
         raise EmbeddingMetadataError("target_model must be non-empty")
     if not index:

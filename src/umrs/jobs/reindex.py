@@ -126,8 +126,15 @@ class _PassTotals:
 def validate_knowledge_reindex_spec(spec: dict) -> dict:
     """Submit-time contract enforcement for KNOWLEDGE_REINDEX jobs."""
     base = validate_reindex_payload(spec)
-    database = str(spec.get("database") or "").strip() if isinstance(spec, dict) else ""
-    table = str(spec.get("table") or "").strip() if isinstance(spec, dict) else ""
+    database = spec.get("database") if isinstance(spec, dict) else None
+    table = spec.get("table") if isinstance(spec, dict) else None
+    for name, value in (("database", database), ("table", table)):
+        if not isinstance(value, str):
+            raise EmbeddingMetadataError(
+                f"knowledge_reindex spec.{name} must be a string"
+            )
+    database = database.strip()
+    table = table.strip()
     _require_nonempty(database, "knowledge_reindex requires spec.database")
     _require_nonempty(table, "knowledge_reindex requires spec.table")
     dim = validate_embedding_dim(spec.get("embedding_dim"))
