@@ -19,7 +19,8 @@ The pool is an asyncpg pool.  JSON values are passed as Python values, as in
 from __future__ import annotations
 
 import enum
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -296,10 +297,29 @@ async def _assert_linkage(conn: Any, claim: Claim) -> None:
 
 
 class ClaimStore:
-    """Asyncpg store for project-scoped claims and their currency history."""
+    """Asyncpg store for project-scoped claims and their currency history.
 
-    def __init__(self, pool: Any) -> None:
+    A connection-bound store leaves transaction ownership with its caller.
+    """
+
+    def __init__(self, pool: Any = None, *, conn: Any = None) -> None:
+        if (pool is None) == (conn is None):
+            raise ValueError("ClaimStore needs exactly one pool or connection")
         self._pool = pool
+        self._conn = conn
+
+    @asynccontextmanager
+    async def _connection(self, *, write: bool = False) -> AsyncIterator[Any]:
+        """Use the caller's connection, or acquire a pool connection."""
+        if self._conn is not None:
+            yield self._conn
+            return
+        if write:
+            async with self._pool.acquire() as conn, conn.transaction():
+                yield conn
+            return
+        async with self._pool.acquire() as conn:
+            yield conn
 
     async def create_claim(
         self,
@@ -308,22 +328,21 @@ class ClaimStore:
     ) -> Claim:
         """Insert a candidate or current claim without changing any other row."""
         prepared = _prepare_new(_coerce_claim(claim, claim_fields))
-        async with self._pool.acquire() as conn:
-            async with conn.transaction():
-                await _assert_linkage(conn, prepared)
-                try:
-                    await conn.execute(_INSERT_CLAIM_SQL, *_claim_params(prepared))
-                except Exception as exc:
-                    if _is_unique_violation(exc):
-                        raise ClaimConflictError(
-                            f"claim {prepared.claim_id!r} conflicts with an existing claim"
-                        ) from exc
-                    raise
+        async with self._connection(write=True) as conn:
+            await _assert_linkage(conn, prepared)
+            try:
+                await conn.execute(_INSERT_CLAIM_SQL, *_claim_params(prepared))
+            except Exception as exc:
+                if _is_unique_violation(exc):
+                    raise ClaimConflictError(
+                        f"claim {prepared.claim_id!r} conflicts with an existing claim"
+                    ) from exc
+                raise
         return prepared
 
     async def get_claim(self, project_id: str, claim_id: str) -> Claim | None:
         """Read one claim only when it belongs to ``project_id``."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(_SELECT_CLAIM_SQL, project_id, claim_id)
         return _claim_from_row(row) if row is not None else None
 
@@ -336,7 +355,7 @@ class ClaimStore:
         qualifier: str = "",
     ) -> Claim | None:
         """Read the current claim at one project/graph functional coordinate."""
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             row = await conn.fetchrow(
                 _SELECT_CURRENT_SQL, project_id, graph_id, subject, property, qualifier
             )
@@ -360,7 +379,7 @@ class ClaimStore:
             params.append(lifecycle)
             sql += f" AND lifecycle = ${len(params)}"
         sql += " ORDER BY created_at, claim_id"
-        async with self._pool.acquire() as conn:
+        async with self._connection() as conn:
             rows = await conn.fetch(sql, *params)
         return [_claim_from_row(row) for row in rows]
 
@@ -379,7 +398,7 @@ class ClaimStore:
         must remain identical; old evidence is retained and new refs are added
         in deterministic order.
         """
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection(write=True) as conn:
             row = await conn.fetchrow(_LOCK_CLAIM_SQL, project_id, claim_id)
             if row is None:
                 raise ClaimNotFoundError(
@@ -472,7 +491,7 @@ class ClaimStore:
 
     async def retract_claim(self, project_id: str, claim_id: str) -> Claim:
         """Retract a candidate/current claim, retaining all evidence and links."""
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection(write=True) as conn:
             row = await conn.fetchrow(_LOCK_CLAIM_SQL, project_id, claim_id)
             if row is None:
                 raise ClaimNotFoundError(
@@ -495,7 +514,7 @@ class ClaimStore:
             return await self.retract_claim(project_id, claim_id)
         if target != "current":
             raise ClaimTransitionError(claim_id, "unknown", target)
-        async with self._pool.acquire() as conn, conn.transaction():
+        async with self._connection(write=True) as conn:
             row = await conn.fetchrow(_LOCK_CLAIM_SQL, project_id, claim_id)
             if row is None:
                 raise ClaimNotFoundError(

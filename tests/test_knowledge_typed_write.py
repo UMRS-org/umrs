@@ -20,10 +20,13 @@ import uuid
 from typing import Any
 
 import pytest
+from test_knowledge_claims import _claim, _FakeConnection, _seed_claim_nodes
+from test_knowledge_claims import _Pool as _ClaimPool
 from umrs.knowledge import rag_upload_mint as mint
 from umrs.knowledge import store as store_mod
 from umrs.knowledge import term_registry as reg
 from umrs.knowledge import typed_write as tw
+from umrs.knowledge.claim_store import Claim, ClaimStore
 from umrs.knowledge.edge_typing import prepare_edge
 from umrs.knowledge.node_typing import prepare_row
 from umrs.knowledge.ontologies import bundled_by_ref
@@ -167,6 +170,92 @@ def _store_with_registry(
 
 
 # ── hermetic ─────────────────────────────────────────────────────────────────
+
+
+class _CountingClaimPool(_ClaimPool):
+    def __init__(self, connection: _FakeConnection) -> None:
+        super().__init__(connection)
+        self.acquisitions = 0
+
+    def acquire(self) -> Any:
+        self.acquisitions += 1
+        return super().acquire()
+
+
+async def _exercise_claim_store(store: ClaimStore) -> None:
+    predecessor = await _exercise_claim_create_transition(store)
+    await _exercise_claim_supersede_retract(store, predecessor)
+
+
+async def _exercise_claim_create_transition(store: ClaimStore) -> Claim:
+    created = await store.create(_claim("claim-1", lifecycle="candidate"))
+    assert created.lifecycle == "candidate"
+    assert await store.read_claim("project-a", "claim-1") == created
+
+    activated = await store.transition_claim("project-a", "claim-1", "current")
+    assert activated.lifecycle == "current"
+    current = await store.current_claim(
+        "project-a", "graph-a", "sample-1", "r4:temperature"
+    )
+    assert current == activated
+    assert await store.list_claims("project-a", "graph-a") == [activated]
+    return activated
+
+
+async def _exercise_claim_supersede_retract(store: ClaimStore, predecessor: Claim) -> None:
+    replacement = await store.supersede(
+        "project-a", "claim-1", _claim("claim-2", value=11)
+    )
+    assert replacement.revision_of == "claim-1"
+    predecessor = await store.get_claim("project-a", "claim-1")
+    assert predecessor is not None
+    assert predecessor.lifecycle == "superseded"
+    assert predecessor.superseded_by == "claim-2"
+
+    retracted = await store.retract("project-a", "claim-2")
+    assert retracted.lifecycle == "retracted"
+
+
+def test_connection_bound_claim_store_uses_caller_transaction() -> None:
+    async def run() -> None:
+        connection = _FakeConnection()
+        _seed_claim_nodes(connection)
+        store = ClaimStore(conn=connection)
+        assert store._pool is None  # No pool exists to acquire on the bound path.
+
+        async with connection.transaction():
+            await _exercise_claim_store(store)
+            assert connection.commits == 0
+            assert connection.rollbacks == 0
+        assert connection.commits == 1
+
+        with pytest.raises(RuntimeError, match="caller rollback"):
+            async with connection.transaction():
+                await store.create_claim(_claim("claim-3", lifecycle="candidate"))
+                raise RuntimeError("caller rollback")
+        assert await store.get_claim("project-a", "claim-3") is None
+        assert connection.commits == 1
+        assert connection.rollbacks == 1
+
+        with pytest.raises(ValueError, match="exactly one"):
+            ClaimStore()
+        with pytest.raises(ValueError, match="exactly one"):
+            ClaimStore(_ClaimPool(connection), conn=connection)
+
+    asyncio.run(run())
+
+
+def test_pool_bound_claim_store_transaction_regression() -> None:
+    async def run() -> None:
+        connection = _FakeConnection()
+        _seed_claim_nodes(connection)
+        pool = _CountingClaimPool(connection)
+        await _exercise_claim_store(ClaimStore(pool))
+        assert pool.acquisitions == 8
+        assert connection.commits == 4
+        assert connection.rollbacks == 0
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
