@@ -310,6 +310,55 @@ def test_api_catalog_regions_scoped_by_project():
     assert s3_client.calls == []
 
 
+def test_api_catalog_regions_forwards_region_kind():
+    _, TestClient, _catalog_test_app = _catalog_api_deps()
+    own = _meta("proj-1/media.mp4", acl_scope="proj-1")
+    other = _meta("proj-2/private.mp4", acl_scope="proj-2")
+    store = _store_with(own, other)
+    media = _region(region_id="media", region_kind="media", region_index=0)
+    text = _region(region_id="text", region_kind="text_span", region_index=1)
+    store.upsert_region(media, "proj-1")
+    store.upsert_region(text, "proj-1")
+    store.upsert_region(_region(region_id="other", derived_from_key=other.s3_key), "proj-2")
+    s3_client = _AclS3Client()
+    app = _catalog_test_app(s3_client, store)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/umrs/catalog/regions",
+            params={"s3_key": own.s3_key, "region_kind": "text_span"},
+            headers={"X-Project-ID": "proj-1"},
+        )
+        denied = client.get(
+            "/umrs/catalog/regions",
+            params={"s3_key": other.s3_key, "region_kind": "text_span"},
+            headers={"X-Project-ID": "proj-1"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "project_id": "proj-1",
+        "s3_key": own.s3_key,
+        "regions": [text.to_dict()],
+    }
+    assert store.region_calls == [
+        {
+            "project_id": "proj-1",
+            "s3_key": own.s3_key,
+            "limit": 100,
+            "time_start_s": None,
+            "time_end_s": None,
+            "bbox": None,
+            "region_kind": "text_span",
+        }
+    ]
+    assert (denied.status_code, denied.headers["x-platform-error-code"]) == (
+        403,
+        "catalog.forbidden",
+    )
+    assert s3_client.calls == []
+
+
 def test_api_catalog_regions_wall_clock_filters_and_normalizes_utc():
     _, TestClient, _catalog_test_app = _catalog_api_deps()
     own = _meta("proj-1/media.mp4", acl_scope="proj-1")

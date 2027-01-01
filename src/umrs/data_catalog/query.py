@@ -98,6 +98,7 @@ def list_catalog_regions(
     time_start_s: float | None = None,
     time_end_s: float | None = None,
     bbox: list[float] | None = None,
+    region_kind: str | None = None,
     wall_start: datetime | None = None,
     wall_end: datetime | None = None,
 ) -> list[CatalogRegion]:
@@ -116,6 +117,7 @@ def list_catalog_regions(
         time_start_s=time_start_s,
         time_end_s=time_end_s,
         bbox=bbox,
+        region_kind=region_kind,
         wall_start=wall_range[0] if wall_range is not None else None,
         wall_end=wall_range[1] if wall_range is not None else None,
     )

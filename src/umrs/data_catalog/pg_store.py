@@ -410,6 +410,7 @@ class CatalogMetaStore:
         time_start_s: float | None = None,
         time_end_s: float | None = None,
         bbox: list[float] | None = None,
+        region_kind: str | None = None,
         wall_start: datetime | None = None,
         wall_end: datetime | None = None,
     ) -> list[CatalogRegion]:
@@ -442,6 +443,9 @@ class CatalogMetaStore:
                 AND (bbox ->> 3)::double precision >= %s"""
             )
             params.extend((bbox[2], bbox[3], bbox[0], bbox[1]))
+        if region_kind is not None:
+            clauses.append("region_kind = %s")
+            params.append(region_kind)
         clauses.extend(_wall_candidate_clause(wall_range))
         limit_clause, limit_params = _region_limit(wall_range, bounded_limit)
         params.extend(limit_params)
