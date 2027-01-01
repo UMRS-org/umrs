@@ -9,10 +9,12 @@ import threading
 import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
+from umrs.config.venues import venue_map
 from umrs.jobs.models import JobType
 from umrs.jobs.store import JobStore
 from umrs.metrics import METRICS
 from umrs.orchestrator.durable import DurableOrchestrationService
+from umrs.orchestrator.site_config import this_site_name
 from umrs.server.job_tracking_handler import (
     DurableJobCommandBackend,
     build_durable_job_db_pool_from_env,
@@ -76,7 +78,9 @@ class DurableJobRuntime:
     ):
         self._db_pool = db_pool
         self._service = service or DurableOrchestrationService(
-            db_pool=db_pool, job_store=job_store
+            db_pool=db_pool,
+            job_store=job_store,
+            venue_names=list(venue_map(this_site_name())),
         )
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
