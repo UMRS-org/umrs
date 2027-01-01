@@ -51,7 +51,7 @@ class SlurmJobSpec:
     gpu_type: str | None = None
     account: str | None = None  # #SBATCH --account=<acct>
     container_image: str = ""
-    container_runtime: str = "singularity"
+    container_runtime: str = "docker"
     command: list[str] = field(default_factory=list)
     environment: dict[str, str] = field(default_factory=dict)
     mounts: list[str] = field(default_factory=list)
@@ -85,7 +85,7 @@ class K8sToSlurmTranslator:
         self,
         default_partition: str = "gpu",
         default_time: str = "02:00:00",
-        container_runtime: str = "singularity",
+        container_runtime: str = "docker",
         model_mount_path: str = "/models",
         gpu_resource_name: str = "nvidia.com/gpu",
         default_account: str | None = None,
@@ -357,14 +357,12 @@ class K8sToSlurmTranslator:
             lines.append("")
 
         # Container command
-        if spec.container_runtime == "singularity":
-            lines.append("# Run container with Singularity")
-            bind_args = " ".join(f"--bind {m}" for m in spec.mounts)
-            cmd = " ".join(spec.command) if spec.command else ""
-            lines.append(
-                f"singularity exec --nv {bind_args} {spec.container_image} {cmd}"
+        if spec.container_runtime.lower() == "singularity":
+            raise ValueError(
+                "singularity container runtime is not supported by the hybrid "
+                "Slurm translator"
             )
-        elif spec.container_runtime == "docker":
+        if spec.container_runtime == "docker":
             lines.append("# Run container with Docker")
             mount_args = " ".join(f"-v {m}" for m in spec.mounts)
             env_args = " ".join(f'-e {k}="{v}"' for k, v in spec.environment.items())
