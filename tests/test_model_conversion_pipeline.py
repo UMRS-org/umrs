@@ -1372,3 +1372,77 @@ def test_offline_conversion_rejects_hardlinked_output(tmp_path):
     )
 
     assert "hard link" in str(error)
+
+
+def _swap_before_the_digest(monkeypatch, swap):
+    """Run ``swap`` after the path checks and before the output is opened."""
+    original = conversion_module._file_sha256_and_size
+
+    def swapped(*args):
+        swap()
+        return original(*args)
+
+    monkeypatch.setattr(conversion_module, "_file_sha256_and_size", swapped)
+
+
+def _offline_with_output(tmp_path, name, output_dir):
+    def fake_runner(argv, *, timeout):
+        _write_valid_offline_result(
+            _config(), SOURCE_SHA256, argv, {name: b"converted weights"}
+        )
+        return SimpleNamespace(returncode=0)
+
+    return _offline_executor(_config(), tmp_path / "source", output_dir), fake_runner
+
+
+@pytest.mark.parametrize("walks", [True, False], ids=["walk", "recheck"])
+@pytest.mark.parametrize("linked", ["weights/model.bin", "weights"], ids=["file", "parent"])
+def test_offline_conversion_rejects_output_replaced_by_symlink_after_validation(
+    tmp_path, monkeypatch, linked, walks
+):
+    output_dir = tmp_path / "output"
+    outside = tmp_path / "outside" / linked
+    (tmp_path / "outside" / "weights").mkdir(parents=True)
+    (tmp_path / "outside" / "weights" / "model.bin").write_bytes(b"converted weights")
+
+    def swap():
+        (output_dir / linked).rename(tmp_path / "original")
+        (output_dir / linked).symlink_to(outside)
+
+    _swap_before_the_digest(monkeypatch, swap)
+    if not walks:
+        monkeypatch.setattr(conversion_module, "_walks_without_links", lambda: False)
+    execute, runner = _offline_with_output(tmp_path, "weights/model.bin", output_dir)
+    error = _assert_offline_execution_error(execute, "output_verification", runner=runner)
+
+    assert "symbolic link" in str(error)
+
+
+def test_recheck_refuses_a_link_that_was_put_back(tmp_path, monkeypatch):
+    """Opened through a link, and the real file is back before the recheck."""
+    root, outside = tmp_path.resolve() / "output", tmp_path / "outside.bin"
+    root.mkdir()
+    for path in (root / "model.bin", outside):
+        path.write_bytes(b"converted weights")
+    opened = os.open
+
+    monkeypatch.setattr(
+        conversion_module.os, "open", lambda _path, flags: opened(outside, flags)
+    )
+    with pytest.raises(ValueError, match="changed while it was opened"):
+        conversion_module._open_and_recheck(root, "model.bin")
+
+
+@pytest.mark.parametrize("walks", [True, False], ids=["walk", "recheck"])
+def test_offline_conversion_accepts_a_root_below_a_linked_directory(
+    tmp_path, monkeypatch, walks
+):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "data")
+    if not walks:
+        monkeypatch.setattr(conversion_module, "_walks_without_links", lambda: False)
+    execute, runner = _offline_with_output(
+        tmp_path, "weights/model.bin", tmp_path / "home" / "output"
+    )
+
+    assert execute(runner=runner)["outputs"][0]["path"] == "weights/model.bin"

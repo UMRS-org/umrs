@@ -148,6 +148,7 @@ async def catalog_regions(
     time_start_s: float | None = Query(None),
     time_end_s: float | None = Query(None),
     bbox: str | None = Query(None, description="Bounding box as x1,y1,x2,y2"),
+    region_kind: str | None = Query(None, description="Exact catalog region kind"),
     wall_start: datetime | None = Query(
         None, description="Inclusive wall-clock interval start (ISO 8601 with timezone)"
     ),
@@ -170,6 +171,7 @@ async def catalog_regions(
             time_start_s=time_start_s,
             time_end_s=time_end_s,
             bbox=parsed_bbox,
+            region_kind=region_kind,
             wall_start=wall_start,
             wall_end=wall_end,
         )

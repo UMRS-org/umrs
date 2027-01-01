@@ -154,6 +154,49 @@ class TestBuildContext:
             )
 
 
+def test_rejects_unknown_inline_metric_before_model_calls():
+    run_one_row = AsyncMock(return_value={"ok": True, "output": "anything", "usage": {}})
+    upload = AsyncMock(return_value="jobs/job-e1/attempt_1/eval_results.jsonl")
+    spec = {
+        "target_model": "m",
+        "bench": [{"prompt": "question", "expected": "answer", "metric": "fuzzy_addr"}],
+    }
+
+    with (
+        patch("umrs.jobs.model_eval.get_registry") as discover,
+        patch("umrs.jobs.model_eval._run_one_row", new=run_one_row),
+        patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+        pytest.raises(ValueError, match="unknown metric 'fuzzy_addr'"),
+    ):
+        _build_context(_job(spec), _attempt())
+
+    discover.assert_not_called()
+    run_one_row.assert_not_called()
+    run_one_row.assert_not_awaited()
+    upload.assert_not_called()
+    upload.assert_not_awaited()
+
+
+def test_supported_inline_metrics_build_context_with_default_fallback():
+    registry = MagicMock()
+    registry.list_all.return_value = [_endpoint(model="m")]
+    bench = [
+        {"prompt": "exact", "expected": "answer", "metric": "exact_trim"},
+        {"prompt": "contains", "expected": "answer", "metric": "contains"},
+        {"prompt": "regex", "expected": "a.*r", "metric": "regex"},
+        {"prompt": "fallback", "expected": "answer"},
+    ]
+
+    with patch("umrs.jobs.model_eval.get_registry", return_value=registry):
+        ctx = _build_context(
+            _job({"target_model": "m", "bench": bench, "metric_default": "contains"}),
+            _attempt(),
+        )
+
+    assert ctx.metric_default == "contains"
+    assert [row["metric"] for row in ctx.bench] == ["exact_trim", "contains", "regex", ""]
+
+
 @pytest.mark.parametrize("lane", ["default", "inline", "file"])
 def test_rejects_invalid_regex_metric_before_model_calls(lane):
     row = {"prompt": "question", "expected": "("}
