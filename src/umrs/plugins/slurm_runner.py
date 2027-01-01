@@ -1,9 +1,4 @@
-"""
-Slurm plugin runner (X-103).
-
-Executes plugins as Slurm jobs with Singularity/Apptainer containers.
-Follows HPC-first design principles.
-"""
+"""Retired Slurm plugin runner (X-103)."""
 
 from __future__ import annotations
 
@@ -23,27 +18,23 @@ logger = logging.getLogger(__name__)
 # Slurm configuration
 SLURM_PARTITION = os.environ.get("SLURM_PARTITION", "gpu")
 SLURM_DEFAULT_TIME = os.environ.get("SLURM_TIME", "02:00:00")
-SINGULARITY_IMAGE_PATH = os.environ.get(
-    "PLUGIN_SINGULARITY_IMAGE", "/opt/rivault/images/plugin-runner.sif"
+_RETIRED_SINGULARITY_ERROR = (
+    "Slurm Singularity plugin execution is retired (ADR-061): "
+    "use the supported Podman or Kubernetes execution path."
 )
 
 
 class SlurmPluginRunner(PluginRunner):
-    """
-    Execute plugins as Slurm jobs (X-103).
+    """Refuse the retired Singularity plugin execution path (ADR-061)."""
 
-    Uses Singularity/Apptainer containers for isolation.
-    Follows HPC-first design:
-    - No runtime downloads
-    - Pre-staged images
-    - Static networking
-    """
+    async def execute(self, spec: PluginSpec) -> PluginResult:
+        """Refuse before the base runner can validate or submit a job."""
+        raise RuntimeError(_RETIRED_SINGULARITY_ERROR)
 
     def __init__(
         self,
         partition: str = SLURM_PARTITION,
         reservation: str = "",
-        singularity_image: str = SINGULARITY_IMAGE_PATH,
         work_dir: str | None = None,
         **kwargs,
     ):
@@ -53,13 +44,11 @@ class SlurmPluginRunner(PluginRunner):
         Args:
             partition: Slurm partition for jobs.
             reservation: Slurm reservation ID (e.g. "demo_day_2026").
-            singularity_image: Path to plugin runner Singularity image.
             work_dir: Working directory for job files.
         """
         super().__init__(**kwargs)
         self.partition = partition
         self.reservation = reservation
-        self.singularity_image = singularity_image
         self.work_dir = Path(work_dir or tempfile.gettempdir()) / "plugin_jobs"
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -71,124 +60,8 @@ class SlurmPluginRunner(PluginRunner):
         plugin_id: str,
         spec: PluginSpec,
     ) -> PluginResult:
-        """Execute plugin as Slurm job."""
-        # Create job directory
-        job_dir = self.work_dir / plugin_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
-            # Generate sbatch script
-            script_path = job_dir / "job.sh"
-            self._generate_sbatch_script(script_path, plugin_id, spec)
-
-            # Submit job
-            slurm_job_id = await self._submit_job(script_path)
-            self._slurm_jobs[plugin_id] = slurm_job_id
-
-            logger.info(f"Submitted Slurm job {slurm_job_id} for plugin {plugin_id}")
-
-            # Wait for completion
-            result = await self._wait_for_completion(
-                plugin_id, slurm_job_id, job_dir, spec
-            )
-
-            return result
-
-        except Exception as e:
-            logger.exception(f"Slurm execution failed for {plugin_id}")
-            return PluginResult(
-                plugin_id=plugin_id,
-                status=PluginStatus.FAILED,
-                error_message=str(e),
-            )
-
-    def _generate_sbatch_script(
-        self,
-        script_path: Path,
-        plugin_id: str,
-        spec: PluginSpec,
-    ) -> None:
-        """Generate sbatch script for plugin execution."""
-        # Calculate time limit
-        hours = spec.timeout_seconds // 3600
-        minutes = (spec.timeout_seconds % 3600) // 60
-        time_limit = f"{hours:02d}:{minutes:02d}:00"
-
-        # GPU configuration
-        gpu_line = ""
-        if spec.gpu_count > 0:
-            gpu_line = f"#SBATCH --gpus={spec.gpu_count}"
-
-        # Environment variables — use SINGULARITYENV_ prefix so they
-        # survive --cleanenv (Singularity propagates SINGULARITYENV_X as X
-        # inside the container).
-        env_vars = self._generate_container_env(spec)
-        env_exports = "\n".join(
-            f"export SINGULARITYENV_{k}='{v}'" for k, v in env_vars.items()
-        )
-
-        # Host-side job directory (metrics are written here, outside the
-        # container, so _collect_results() can find them).
-        host_job_dir = self.work_dir / plugin_id
-
-        # Singularity bind mounts
-        binds = [
-            f"{host_job_dir}:/workspace",
-        ]
-
-        # Bind-mount the step source directory so user scripts are
-        # accessible inside the container at /source.
-        if spec.source_uri and spec.source_type.value == "local_path":
-            binds.append(f"{spec.source_uri}:/source:ro")
-
-        # Add S3 output paths if configured
-        for dest in spec.output_destinations:
-            if dest.startswith("s3://"):
-                # Mount MinIO/S3 credentials
-                binds.append("/etc/minio:/etc/minio:ro")
-                break
-
-        bind_args = ",".join(binds)
-
-        reservation_line = (
-            f"#SBATCH --reservation={self.reservation}" if self.reservation else ""
-        )
-
-        script_content = f"""#!/bin/bash
-#SBATCH --job-name=plugin-{plugin_id[:8]}
-{reservation_line}
-#SBATCH --partition={self.partition}
-#SBATCH --time={time_limit}
-#SBATCH --cpus-per-task={spec.cpu_limit}
-#SBATCH --mem={spec.memory_limit}
-{gpu_line}
-#SBATCH --output={host_job_dir}/slurm-%j.out
-#SBATCH --error={host_job_dir}/slurm-%j.err
-
-# Environment setup (SINGULARITYENV_ prefix → available inside container)
-{env_exports}
-
-# Record start time on host (where _collect_results reads)
-echo "PLUGIN_START=$(date -Iseconds)" >> {host_job_dir}/metrics.txt
-
-# Execute plugin in Singularity container
-singularity exec \\
-    --containall \\
-    --cleanenv \\
-    --bind {bind_args} \\
-    {self.singularity_image} \\
-    python -m umrs.plugins.plugin_runner.entrypoint
-
-EXIT_CODE=$?
-
-# Record end time and exit code on host
-echo "PLUGIN_END=$(date -Iseconds)" >> {host_job_dir}/metrics.txt
-echo "PLUGIN_EXIT_CODE=$EXIT_CODE" >> {host_job_dir}/metrics.txt
-
-exit $EXIT_CODE
-"""
-        script_path.write_text(script_content)
-        os.chmod(script_path, 0o755)
+        """Refuse even if a caller bypasses the public execution boundary."""
+        raise RuntimeError(_RETIRED_SINGULARITY_ERROR)
 
     async def _submit_job(self, script_path: Path) -> str:
         """Submit sbatch script and return job ID."""
