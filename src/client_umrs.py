@@ -5239,6 +5239,7 @@ def _model_certification_request(args):
             limit=args.limit,
             offset=args.offset,
             active_only=args.active_only,
+            launcher_fingerprint=args.launcher_fingerprint,
         )
     if args.certification_action == "show":
         return lambda transport: model_http.get_certification(
@@ -9728,6 +9729,11 @@ def main():
         "--active-only",
         action="store_true",
         help="List only currently active certification evidence",
+    )
+    mcl_p.add_argument(
+        "--launcher-fingerprint",
+        metavar="VALUE",
+        help="List certification evidence for one launcher fingerprint",
     )
     mcs_p = mcert_sub.add_parser("show", help="Show one model certification")
     mcs_p.add_argument("model_id", help="Model identifier")
