@@ -9,7 +9,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from . import provenance
+from . import media_probe, provenance
 from .extract import extract_content
 from .modality import detect_modality, filename_signals, is_document_filename
 from .paths import logical_path_for_object
@@ -198,6 +198,14 @@ def ingest_object(
         tags.append("catalog_sample_truncated")
 
     content_sha256 = _verified_content_sha256(bucket, s3_key, object_etag)
+    facets, facets_extractor, size_bytes, mime_type = _video_facets(
+        s3_client,
+        bucket,
+        s3_key,
+        modality=modality,
+        sampled_content=content,
+        total_size=total_size,
+    )
     meta = CatalogObjectMeta(
         s3_key=s3_key,
         object_etag=object_etag,
@@ -214,6 +222,10 @@ def ingest_object(
         detected_modality=modality,
         extracted_text_ref=extracted_ref,
         content_sha256=content_sha256,
+        size_bytes=size_bytes,
+        mime_type=mime_type,
+        facets=facets,
+        facets_extractor=facets_extractor,
     )
     store.upsert(meta, project_id)
 
@@ -229,6 +241,60 @@ def ingest_object(
         "total_size": total_size,
         "content_sha256": content_sha256,
     }
+
+
+def _video_facets(
+    s3_client: Any,
+    bucket: str,
+    s3_key: str,
+    *,
+    modality: str,
+    sampled_content: bytes,
+    total_size: int,
+) -> tuple[dict[str, Any], str | None, int | None, str | None]:
+    """Probe only video, turning every probe failure into persisted facets."""
+    if modality != "video":
+        return {}, None, None, None
+
+    mime_type = provenance.content_type_for(s3_key)
+    try:
+        result = media_probe.probe_video(
+            s3_client,
+            bucket,
+            s3_key,
+            sampled_content=sampled_content,
+            total_size=total_size,
+            mime_type=mime_type,
+        )
+    except media_probe.MediaProbeError as exc:
+        return _video_probe_failure(exc.state, str(exc), total_size, mime_type)
+    except Exception as exc:  # noqa: BLE001 - an optional probe cannot abort ingest
+        logger.info("Video probe unavailable for %s: %s", s3_key, exc)
+        return _video_probe_failure("unavailable", str(exc), total_size, mime_type)
+
+    facets = {**result.facets, "probe_state": "ok"}
+    return (
+        facets,
+        result.extractor,
+        result.facets["size_bytes"],
+        result.facets["mime_type"],
+    )
+
+
+def _video_probe_failure(
+    state: str,
+    error: str,
+    total_size: int,
+    mime_type: str,
+) -> tuple[dict[str, Any], str, int, str]:
+    facets = {
+        "size_bytes": total_size,
+        "mime_type": mime_type,
+        "probe_version": media_probe.PROBE_VERSION,
+        "probe_state": state,
+        "probe_error": error[:240] or state,
+    }
+    return facets, media_probe.PROBE_VERSION, total_size, mime_type
 
 
 _SUMMARY_LIMIT = 500
