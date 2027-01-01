@@ -1406,19 +1406,33 @@ def _download_target(
     )
 
 
+_DOWNLOAD_ROUTE_SUMMARY = (
+    "Stream a file from project storage (Phase-2l: no presigned URL exposure)"
+)
+_DOWNLOAD_ROUTE_DESCRIPTION = (
+    "Stream the contents of an S3 object to the caller. The platform "
+    "performs the S3 request internally (Phase 2l); never exposes "
+    "presigned URLs to external clients. ADR-115 D-1: one byte range "
+    "(`Range: bytes=a-b | a- | -n`) answers 206, an unsatisfiable one "
+    "416; `If-Range` with another validator, several ranges or a "
+    "malformed one answer the full 200; `HEAD` answers the headers; "
+    "`?disposition=inline` applies to the media allowlist only."
+)
+
+
 @router.api_route(
     "/download/{path:path}",
-    methods=["GET", "HEAD"],
-    summary="Stream a file from project storage (Phase-2l: no presigned URL exposure)",
-    description=(
-        "Stream the contents of an S3 object to the caller. The platform "
-        "performs the S3 request internally (Phase 2l); never exposes "
-        "presigned URLs to external clients. ADR-115 D-1: one byte range "
-        "(`Range: bytes=a-b | a- | -n`) answers 206, an unsatisfiable one "
-        "416; `If-Range` with another validator, several ranges or a "
-        "malformed one answer the full 200; `HEAD` answers the headers; "
-        "`?disposition=inline` applies to the media allowlist only."
-    ),
+    methods=["GET"],
+    operation_id="download_file_stream_umrs_files_download__path__get",
+    summary=_DOWNLOAD_ROUTE_SUMMARY,
+    description=_DOWNLOAD_ROUTE_DESCRIPTION,
+)
+@router.api_route(
+    "/download/{path:path}",
+    methods=["HEAD"],
+    operation_id="download_file_stream_umrs_files_download__path__head",
+    summary=_DOWNLOAD_ROUTE_SUMMARY,
+    description=_DOWNLOAD_ROUTE_DESCRIPTION,
 )
 async def download_file_stream(
     path: str,
