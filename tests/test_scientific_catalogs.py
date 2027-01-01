@@ -469,6 +469,29 @@ class TestVersionChainAndPins:
         ) == ("lab-ingest", source["catalog_id"])
         assert store.get(source["catalog_id"]) == source
 
+    def test_restore_refuses_a_version_that_holds_other_content(self) -> None:
+        store = ScientificCatalogStore(_Conn())
+        old = store.create(spec=_spec(description="old"), owner_id="alice")
+        new = store.create(
+            spec=_spec(version="0.2.0", description="new"), owner_id="alice"
+        )
+        url = f"/umrs/scientific-catalogs/{old['catalog_id']}/restore"
+
+        refused = _client(store).post(
+            url, json={"version": "0.2.0"}, headers=_headers("bob")
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.headers["x-platform-error-code"] == "scientificcatalogs.conflict"
+        assert store.get(new["catalog_id"]) == new
+
+        # A repeated restore is the same request, not a conflict.
+        body = {"version": "0.3.0"}
+        first = _client(store).post(url, json=body, headers=_headers("bob"))
+        again = _client(store).post(url, json=body, headers=_headers("bob"))
+        assert (first.status_code, again.status_code) == (201, 201)
+        assert again.json()["catalog_id"] == first.json()["catalog_id"]
+        assert again.json()["description"] == "old"
+
     def test_versions_chain_oldest_first_with_change_notes(self) -> None:
         store = ScientificCatalogStore(_Conn())
         store.create(spec=_spec(change_note="first"), owner_id="alice")

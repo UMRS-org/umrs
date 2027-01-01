@@ -10,7 +10,7 @@ import logging
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from . import (
@@ -35,6 +35,7 @@ _DATABASE_CURSOR_KEY = "database_next_cursor"
 _BLOCK_PAGE_ID_KEY = "block_page_id"
 _BLOCK_CURSOR_KEY = "block_next_cursor"
 _BLOCK_TEXT_KEY = "block_text"
+_SCAN_STARTED_KEY = "scan_started_at"
 _BLOCK_STATE_KEYS = (_BLOCK_PAGE_ID_KEY, _BLOCK_CURSOR_KEY, _BLOCK_TEXT_KEY)
 
 
@@ -158,26 +159,56 @@ def _combine_block_text(saved_text: str, text_parts: list[str]) -> str:
     return text
 
 
-def _resume_pagination(
-    checkpoint: SyncCheckpoint | None, key: str, body: dict[str, Any]
-) -> tuple[datetime | None, set[str]]:
-    pending_cursor = _pending_cursor(checkpoint, key)
-    last_sync = checkpoint.last_sync if checkpoint and not pending_cursor else None
-    if pending_cursor:
-        body["start_cursor"] = pending_cursor
-    return last_sync, {pending_cursor} if pending_cursor else set()
+def _is_resuming(metadata: dict[str, Any], key: str) -> bool:
+    """Return whether the previous run stopped at its page limit."""
+    return bool(
+        metadata.get(key)
+        or (metadata.get(_BLOCK_PAGE_ID_KEY) and metadata.get(_BLOCK_CURSOR_KEY))
+    )
+
+
+def _incremental_start(checkpoint: SyncCheckpoint) -> datetime | None:
+    """Return the time after which edits have not been read yet.
+
+    The runner advances last_sync after every capped run, but a resumed run
+    never rereads earlier result pages. The start of the scan is then the
+    older, correct bound for the first run after that scan.
+    """
+    scan_started = _parse_last_edited(checkpoint.metadata.get(_SCAN_STARTED_KEY))
+    if checkpoint.last_sync is None or scan_started is None:
+        return checkpoint.last_sync
+    return min(checkpoint.last_sync, scan_started)
 
 
 def _resume_result_page(
     checkpoint: SyncCheckpoint | None, key: str, body: dict[str, Any]
 ) -> tuple[datetime | None, set[str]]:
-    last_sync, seen_cursors = _resume_pagination(checkpoint, key, body)
-    metadata = checkpoint.metadata if checkpoint else {}
-    if metadata.get(_BLOCK_PAGE_ID_KEY) and metadata.get(_BLOCK_CURSOR_KEY):
-        # Refetch the capped result with its original admission window; the
-        # runner has advanced last_sync since the previous attempt.
-        last_sync = None
-    return last_sync, seen_cursors
+    if checkpoint is None:
+        return None, set()
+    pending_cursor = _pending_cursor(checkpoint, key)
+    if pending_cursor:
+        body["start_cursor"] = pending_cursor
+    # Refetch a capped result with its original admission window; the runner
+    # has advanced last_sync since the previous attempt.
+    resuming = _is_resuming(checkpoint.metadata, key)
+    last_sync = None if resuming else _incremental_start(checkpoint)
+    return last_sync, {pending_cursor} if pending_cursor else set()
+
+
+def _save_scan_start(
+    checkpoint: SyncCheckpoint | None, key: str, started: str, resumed: bool
+) -> None:
+    """Keep the start of a scan until a later run has reread from it."""
+    if checkpoint is None:
+        return
+    metadata = checkpoint.metadata
+    if resumed:
+        metadata.setdefault(_SCAN_STARTED_KEY, started)
+    elif _is_resuming(metadata, key):
+        metadata[_SCAN_STARTED_KEY] = started
+    elif _SCAN_STARTED_KEY in metadata:
+        # The runner merges metadata with the prior checkpoint: null clears it.
+        metadata[_SCAN_STARTED_KEY] = None
 
 
 class NotionConnector(Connector):
@@ -215,6 +246,9 @@ class NotionConnector(Connector):
         token = config.credentials["api_token"]
         database_id = config.settings.get("database_id")
         max_pages = config.settings.get("max_pages", _DEFAULT_MAX_PAGES)
+        key = _DATABASE_CURSOR_KEY if database_id else _SEARCH_CURSOR_KEY
+        started = datetime.now(timezone.utc).isoformat()
+        resumed = checkpoint is not None and _is_resuming(checkpoint.metadata, key)
 
         if database_id:
             pages = self._fetch_database(
@@ -223,6 +257,7 @@ class NotionConnector(Connector):
         else:
             pages = self._search_pages(token, config, checkpoint, max_pages)
         yield from pages
+        _save_scan_start(checkpoint, key, started, resumed)
 
     def _search_pages(
         self,
