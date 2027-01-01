@@ -235,11 +235,21 @@ def project_instances(
     project = project_key(project_id)
     if not project:
         return []
-    jobs = _jobs(store, project, (*_WAITING, JobStatus.RUNNING))
-    if include_terminal:
-        jobs += _terminal_jobs(store, project)
+    try:
+        jobs = _jobs(store, project, (*_WAITING, JobStatus.RUNNING))
+        if include_terminal:
+            jobs += _terminal_jobs(store, project)
+    except Exception as exc:
+        raise InstanceLivenessUnavailable("job store read failed") from exc
     jobs.sort(key=lambda job: (job.created_at, job.job_id))
-    return [_instance(job, _active_attempt(store, job)) for job in jobs]
+    found = []
+    for job in jobs:
+        try:
+            attempt = _active_attempt(store, job)
+        except Exception as exc:
+            raise InstanceLivenessUnavailable("job store read failed") from exc
+        found.append(_instance(job, attempt))
+    return found
 
 
 def project_instance(store: Any, project_id: Any, instance_id: str) -> Any:
