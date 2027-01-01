@@ -11,10 +11,15 @@ import numbers
 import os
 import shutil
 import tempfile
+import warnings
 import wave
 import zipfile
 from typing import Any, BinaryIO
 from xml.etree import ElementTree
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    import aifc
 
 from .modality import detect_modality
 
@@ -77,7 +82,11 @@ def _decode_text(content: bytes) -> str:
 
 
 def _extract_audio_content(filename: str, content: bytes) -> tuple[str, str, list[str]]:
-    text = _extract_wav_metadata(content) or _extract_flac_metadata(content)
+    text = (
+        _extract_wav_metadata(content)
+        or _extract_flac_metadata(content)
+        or _extract_aiff_metadata(content)
+    )
     if text:
         return text, text, []
     return f"audio file {filename}", "", []
@@ -148,6 +157,161 @@ def _extract_flac_metadata(content: bytes) -> str:
     text = (
         f"format=FLAC; channels={channels}; sample_rate={sample_rate}; "
         f"bits_per_sample={bits_per_sample}; total_samples={total_samples}; "
+        f"duration_seconds={duration:.6f}"
+    )
+    return text[:_AUDIO_METADATA_CHARS]
+
+
+def _ssnd_payload_bounds(content: bytes, start: int, chunk_size: int) -> tuple[int, int] | None:
+    """Return SSND sound-data bounds without reading its payload."""
+    if chunk_size < 8:
+        return None
+    data_offset = int.from_bytes(content[start : start + 4], "big")
+    if data_offset > chunk_size - 8:
+        return None
+    return start + 8 + data_offset, start + chunk_size
+
+
+def _aiff_form_end(content: bytes) -> int | None:
+    """Return the end of a complete AIFF/AIFF-C FORM container."""
+    if len(content) < 12 or content[:4] != b"FORM" or content[8:12] not in (b"AIFF", b"AIFC"):
+        return None
+    form_end = int.from_bytes(content[4:8], "big") + 8
+    if form_end != len(content):
+        return None
+    return form_end
+
+
+def _aiff_chunk_end(content: bytes, offset: int, form_end: int) -> int | None:
+    """Return the next chunk offset after checking its bounded data and pad."""
+    if form_end - offset < 8:
+        return None
+    chunk_size = int.from_bytes(content[offset + 4 : offset + 8], "big")
+    chunk_end = offset + 8 + chunk_size
+    padded_end = chunk_end + (chunk_size & 1)
+    if padded_end > form_end:
+        return None
+    if chunk_size & 1 and content[chunk_end] != 0:
+        return None
+    return padded_end
+
+
+def _aiff_payload_bounds(content: bytes) -> tuple[int, int] | None:
+    """Validate FORM chunk bounds and return the single SSND payload bounds."""
+    form_end = _aiff_form_end(content)
+    if form_end is None:
+        return None
+
+    offset = 12
+    payload_bounds = None
+    while offset < form_end:
+        chunk_size = int.from_bytes(content[offset + 4 : offset + 8], "big")
+        chunk_end = _aiff_chunk_end(content, offset, form_end)
+        if chunk_end is None:
+            return None
+        if content[offset : offset + 4] == b"SSND":
+            if payload_bounds is not None:
+                return None
+            payload_bounds = _ssnd_payload_bounds(content, offset + 8, chunk_size)
+            if payload_bounds is None:
+                return None
+        offset = chunk_end
+    return payload_bounds
+
+
+def _aiff_comm_chunk(content: bytes) -> bytes | None:
+    """Return the single bounded COMM chunk, excluding its chunk header."""
+    form_end = _aiff_form_end(content)
+    if form_end is None:
+        return None
+    offset = 12
+    comm = None
+    while offset < form_end:
+        chunk_end = _aiff_chunk_end(content, offset, form_end)
+        if chunk_end is None:
+            return None
+        if content[offset : offset + 4] == b"COMM":
+            if comm is not None:
+                return None
+            chunk_size = int.from_bytes(content[offset + 4 : offset + 8], "big")
+            data_end = offset + 8 + chunk_size
+            comm = content[offset + 8 : min(data_end, offset + 26)]
+        offset = chunk_end
+    return comm
+
+
+def _aiff_payload_matches_frames(
+    content: bytes, bounds: tuple[int, int], expected_length: int
+) -> bool:
+    """Match raw PCM bounds, allowing the aifc writer's included odd pad."""
+    payload_start, payload_end = bounds
+    payload_length = payload_end - payload_start
+    if payload_length == expected_length:
+        return True
+    return (
+        expected_length & 1 == 1
+        and payload_length == expected_length + 1
+        and content[payload_end - 1] == 0
+    )
+
+
+def _aiff_facts_are_valid(facts: tuple[int, int, int, int]) -> bool:
+    channels, sample_rate, sample_width, frame_count = facts
+    return (
+        channels > 0
+        and sample_rate > 0
+        and math.isfinite(sample_rate)
+        and 1 <= sample_width <= 4
+        and frame_count >= 0
+    )
+
+
+def _aiff_header_facts(content: bytes) -> tuple[int, int, int, int] | None:
+    """Read and validate uncompressed AIFF facts without reading audio frames."""
+    comm = _aiff_comm_chunk(content)
+    if comm is None or len(comm) < 18:
+        return None
+    sample_bits = int.from_bytes(comm[6:8], "big")
+    rate_exponent = int.from_bytes(comm[8:10], "big") & 0x7FFF
+    if not 1 <= sample_bits <= 32 or rate_exponent == 0x7FFF:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            with aifc.open(io.BytesIO(content), "rb") as reader:
+                if reader.getcomptype() != b"NONE":
+                    return None
+                facts = (
+                    reader.getnchannels(),
+                    reader.getframerate(),
+                    reader.getsampwidth(),
+                    reader.getnframes(),
+                )
+        if not _aiff_facts_are_valid(facts):
+            return None
+    except Exception:  # noqa: BLE001 — malformed audio keeps the safe fallback
+        return None
+    return facts
+
+
+def _extract_aiff_metadata(content: bytes) -> str:
+    """Return bounded uncompressed AIFF facts, or an empty string for other audio."""
+    payload_bounds = _aiff_payload_bounds(content)
+    if payload_bounds is None:
+        return ""
+    facts = _aiff_header_facts(content)
+    if facts is None:
+        return ""
+    channels, sample_rate, sample_width, frame_count = facts
+    expected_length = frame_count * channels * sample_width
+    if not _aiff_payload_matches_frames(content, payload_bounds, expected_length):
+        return ""
+    duration = frame_count / sample_rate
+    if not math.isfinite(duration):
+        return ""
+    text = (
+        f"format=AIFF; channels={channels}; sample_rate={sample_rate}; "
+        f"sample_width={sample_width}; frames={frame_count}; "
         f"duration_seconds={duration:.6f}"
     )
     return text[:_AUDIO_METADATA_CHARS]
