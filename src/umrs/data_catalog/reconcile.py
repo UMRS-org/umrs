@@ -11,6 +11,8 @@ import boto3
 from botocore.config import Config as BotoConfig
 from psycopg2 import pool
 
+from umrs.shared.storage.project_storage import project_s3_config
+
 from .pg_store import CatalogMetaStore, reconcile_project
 
 logger = logging.getLogger(__name__)
@@ -56,12 +58,18 @@ def main(argv: list[str] | None = None) -> int:
         1, 2, args.db_url, **pg_connect_kwargs("catalog-reconcile")
     )
     store = CatalogMetaStore(db_pool)
-    s3_client = _build_s3_client()
+    bound_config = project_s3_config(args.project_id, pool=db_pool)
+    if bound_config is not None:
+        s3_client = bound_config.get_client()
+        bucket = bound_config.bucket
+    else:
+        s3_client = _build_s3_client()
+        bucket = args.bucket
 
     result = reconcile_project(
         store,
         s3_client,
-        args.bucket,
+        bucket,
         args.project_id,
         dry_run=args.dry_run,
     )
