@@ -89,6 +89,13 @@ def test_reindex_spec_rejects_batch_limit_above_page_cap():
         validate_knowledge_reindex_spec({**SPEC, "batch_limit": 10_001})
 
 
+@pytest.mark.parametrize("field", ["target_model", "index_name", "database", "table"])
+@pytest.mark.parametrize("value", [42, True, ["value"], {"name": "value"}])
+def test_reindex_rejects_non_string_required_fields(field, value):
+    with pytest.raises(EmbeddingMetadataError, match=rf"{field}.*string"):
+        validate_knowledge_reindex_spec({**SPEC, field: value})
+
+
 @pytest.mark.parametrize("field", ["project_id", "chunk_scheme"])
 @pytest.mark.parametrize(
     "value",
