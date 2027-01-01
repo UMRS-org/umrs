@@ -710,6 +710,49 @@ def test_source_import_command_queues_server_lane_job(source_import_cli):
     _assert_source_import_json(command, gateway)
 
 
+def test_source_import_forwards_recursive_flag(source_import_cli):
+    command, gateway = source_import_cli
+    gateway.answer = HTTPResult(
+        202, {"status": "queued", "job_id": "job-recursive", "files": 2}
+    )
+    arguments = (
+        "source",
+        "import",
+        "src/a ?",
+        "--path",
+        "images/a.txt",
+        "--path",
+        "images/b.txt",
+        "--bucket",
+        "alice-data",
+        "--prefix",
+        "incoming",
+        "--batch-id",
+        "batch-7",
+    )
+    expected = {
+        "paths": ["images/a.txt", "images/b.txt"],
+        "bucket": "alice-data",
+        "prefix": "incoming",
+        "batch_id": "batch-7",
+    }
+
+    code, out, err = command(*arguments, "--recursive")
+
+    assert code == 0, err
+    assert "job-recursive" in out
+    assert len(gateway.sent) == 1
+    assert json.loads(gateway.sent[0].data) == {**expected, "recursive": True}
+
+    gateway.sent.clear()
+    code, out, err = command(*arguments)
+
+    assert code == 0, err
+    assert "job-recursive" in out
+    assert len(gateway.sent) == 1
+    assert json.loads(gateway.sent[0].data) == expected
+
+
 # -- the public surface ------------------------------------------------------
 
 

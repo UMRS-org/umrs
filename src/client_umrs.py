@@ -5766,6 +5766,18 @@ def _action_project_https(ctx) -> int:
     return 1
 
 
+def _source_import_body(args) -> dict:
+    """Build a legacy source import body, adding recursion only when requested."""
+    body = {"paths": args.paths, "bucket": args.bucket}
+    if args.prefix is not None:
+        body["prefix"] = args.prefix
+    if args.batch_id is not None:
+        body["batch_id"] = args.batch_id
+    if args.recursive:
+        body["recursive"] = True
+    return body
+
+
 def _source_pull_import_body(args) -> dict:
     """Build a source pull body without changing its non-recursive default."""
     body = {
@@ -5796,11 +5808,7 @@ def _source_https_request(transport, args) -> dict:
         result = transport.request("DELETE", f"/umrs/sources/{source_id}")
         return data_reply(result, "tombstoned")
     if args.source_action == "import":
-        body = {"paths": args.paths, "bucket": args.bucket}
-        if args.prefix is not None:
-            body["prefix"] = args.prefix
-        if args.batch_id is not None:
-            body["batch_id"] = args.batch_id
+        body = _source_import_body(args)
         result = transport.request(
             "POST", f"/umrs/sources/{source_id}/import", json_body=body
         )
@@ -10144,6 +10152,11 @@ def main():
     )
     source_import_p.add_argument(
         "--batch-id", default=None, help="Optional import batch identifier"
+    )
+    source_import_p.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Recursively expand source directories before importing",
     )
     source_import_p.add_argument(
         "--json",
