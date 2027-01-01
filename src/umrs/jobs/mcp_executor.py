@@ -432,7 +432,8 @@ def _in_grace(started_at: datetime | None) -> bool:
         return False
     if started_at.tzinfo is None:
         started_at = started_at.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) - started_at < START_GRACE
+    age = datetime.now(timezone.utc) - started_at
+    return timedelta(0) <= age < START_GRACE
 
 
 def front_executor() -> McpFrontExecutor | None:
