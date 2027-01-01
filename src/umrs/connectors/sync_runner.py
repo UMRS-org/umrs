@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -229,8 +230,7 @@ class ConnectorSyncRunner:
     ) -> None:
         """Write cursor + stats + DLQ back to the durable store."""
         dlq = ((prior.dlq if prior else []) + report.dead_letters)[_DLQ_CAP_DROP:]
-        checkpoint_payload = dict(prior.checkpoint_json if prior else {})
-        checkpoint_payload.update(checkpoint.metadata)
+        checkpoint_payload = _checkpoint_payload(prior, checkpoint, report)
         if report.docs_blocked:
             checkpoint_payload["last_scan"] = {
                 "blocked": report.docs_blocked,
@@ -274,8 +274,22 @@ def _checkpoint_from(prior: SyncStateRecord | None, name: str) -> SyncCheckpoint
         cursor=prior.cursor,
         docs_synced=prior.docs_synced,
         errors=prior.errors_count,
-        metadata=dict(prior.checkpoint_json or {}),
+        # Connectors may mutate nested resume state in place.  Keep that
+        # state detached from the store's prior record for failed-run restore.
+        metadata=deepcopy(prior.checkpoint_json or {}),
     )
+
+
+def _checkpoint_payload(
+    prior: SyncStateRecord | None,
+    checkpoint: SyncCheckpoint,
+    report: SyncRunReport,
+) -> dict[str, Any]:
+    """Keep connector resume metadata unchanged when a document fails ingest."""
+    payload = dict(prior.checkpoint_json if prior else {})
+    if not report.docs_failed:
+        payload.update(checkpoint.metadata)
+    return payload
 
 
 def _advance_cursor(cursor_hook, doc: Document, cursor: str | None, report: SyncRunReport):
@@ -295,6 +309,8 @@ def _cursor_for_persistence(
     report: SyncRunReport,
 ) -> str | None:
     """Select a derived cursor only after a completely successful ingest."""
+    if report.docs_failed:
+        return prior.cursor if prior else None
     cursor = checkpoint.cursor or (prior.cursor if prior else None)
     # DLQ'd ingest failures retain their historical ``ok`` report status,
     # but must not commit a cursor past documents that were not ingested.
