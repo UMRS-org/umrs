@@ -577,7 +577,12 @@ def test_durable_provision_path_records_limits_from_the_catalog_entry():
         registry=registry,
         port_manager=MagicMock(allocate=MagicMock(return_value=11434)),
     )
-    spec = {"model": "glm-5.3", "model_path": "/models/glm-5.3", "ttl_sec": 0}
+    spec = {
+        "model": "glm-5.3",
+        "model_path": "/models/glm-5.3",
+        "launcher_fingerprint": "launcher-test",
+        "ttl_sec": 0,
+    }
     job = Job(
         job_id="job-glm",
         project_id="proj-1",
