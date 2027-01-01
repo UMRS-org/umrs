@@ -334,17 +334,19 @@ class GraphRegistryStore(_SyncPoolStore):
                 meta.project_id and graph_id_is_default(meta.graph_id, meta.project_id)
             )
             scope = (graph_id, legacy_default, meta.project_id)
-            node_rows = self._content_nodes(cur, scope, node_limit, reads)
-            edge_rows = self._content_edges(cur, scope, edge_limit, reads)
+            node_rows = self._content_nodes(cur, scope, node_limit + 1, reads)
+            edge_rows = self._content_edges(cur, scope, edge_limit + 1, reads)
             return {
                 "graph_id": meta.graph_id,
                 "name": meta.name,
                 "kind": meta.kind,
                 "project_id": meta.project_id,
                 "owner_id": meta.owner_id,
-                "nodes": [_content_node_dict(row) for row in node_rows],
-                "edges": [_content_edge_dict(row) for row in edge_rows],
-                "truncated": len(node_rows) == node_limit,
+                "nodes": [_content_node_dict(row) for row in node_rows[:node_limit]],
+                "edges": [_content_edge_dict(row) for row in edge_rows[:edge_limit]],
+                "truncated": (
+                    len(node_rows) > node_limit or len(edge_rows) > edge_limit
+                ),
             }
 
     def _content_graph(self, cur: Any, identifier: str) -> KnowledgeGraphMeta | None:

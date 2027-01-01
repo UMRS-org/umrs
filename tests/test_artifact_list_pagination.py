@@ -101,7 +101,8 @@ def test_list_preserves_filters_and_limit_offset_parameters():
     assert " ".join(sql.split()) == (
         "SELECT * FROM artifacts WHERE artifact_type = %s AND owner_id = %s "
         "AND project_id = %s AND execution_id = %s AND job_id = %s "
-        "AND name LIKE %s ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s"
+        "AND name LIKE %s ESCAPE '\\' ORDER BY created_at DESC, id DESC "
+        "LIMIT %s OFFSET %s"
     )
     assert params == [
         "dataset",
@@ -113,6 +114,20 @@ def test_list_preserves_filters_and_limit_offset_parameters():
         7,
         14,
     ]
+
+
+def test_name_prefix_treats_like_wildcards_as_literal_characters():
+    conn = _FakeConnection()
+    store = ArtifactStore(lambda: conn)
+
+    store.list(ArtifactQuery(name_prefix=r"sample%_\prefix"))
+
+    sql, params = conn.cursor_instance.calls[0]
+    assert " ".join(sql.split()) == (
+        "SELECT * FROM artifacts WHERE name LIKE %s ESCAPE '\\' "
+        "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s"
+    )
+    assert params == [r"sample\%\_\\prefix%", 100, 0]
 
 
 def test_list_equal_created_at_pages_have_stable_membership():

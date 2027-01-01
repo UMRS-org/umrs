@@ -150,6 +150,22 @@ class TestEvidenceTenantBinding:
         )
         assert r.status_code == 403
 
+    def test_create_binds_verified_creator(self):
+        c, store = _evidence_client()
+        r = c.post(
+            "/umrs/evidence",
+            headers=_signed("alice", "proj-a"),
+            json={
+                "project_id": "proj-a",
+                "claim_id": "c1",
+                "created_by": "mallory",
+            },
+        )
+        assert r.status_code == 200, r.text
+        stored = store.get_evidence(r.json()["evidence_id"])
+        assert stored.project_id == "proj-a"
+        assert stored.created_by == "alice"
+
     def test_create_own_project_ok(self):
         c, _ = _evidence_client()
         r = c.post(

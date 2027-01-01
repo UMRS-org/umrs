@@ -209,6 +209,17 @@ class _Conn:
         return "INSERT 0 1"
 
 
+class _ConcurrentConn(_Conn):
+    def __init__(self, concurrent):
+        super().__init__(())
+        self.concurrent = concurrent
+
+    async def execute(self, sql, *args):
+        await super().execute(sql, *args)
+        self.rows.append(dict(zip(es.COLUMNS, es.space_to_row(self.concurrent), strict=True)))
+        return "INSERT 0 0"
+
+
 def _require(conn, name, site=()):
     calls: list[int] = []
 
@@ -218,6 +229,87 @@ def _require(conn, name, site=()):
 
     space = asyncio.run(guard.require_writer_space(conn, name, site_spaces=site_spaces))
     return space, calls
+
+
+def _concurrent_registration_call(monkeypatch, sync, stored, candidate=None):
+    candidate = stored if candidate is None else candidate
+    if sync:
+        conn = Mock()
+        monkeypatch.setattr(
+            guard.embedding_space_store,
+            "list_spaces",
+            Mock(side_effect=[[], [stored]]),
+        )
+        monkeypatch.setattr(guard.embedding_space_store, "seed_spaces", Mock(return_value=[]))
+    else:
+        conn = _ConcurrentConn(stored)
+
+    def call(**kwargs):
+        if sync:
+            return guard.require_writer_space_sync(
+                conn, candidate.model_name, site_spaces=lambda: [candidate], **kwargs
+            )
+        return asyncio.run(
+            guard.require_writer_space(
+                conn, candidate.model_name, site_spaces=lambda: [candidate], **kwargs
+            )
+        )
+
+    return call, conn
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+def test_concurrent_registration_rereads_identical_active_row_and_checks_modality(
+    monkeypatch, sync
+):
+    stored = dataclasses.replace(ME5B, modalities=("image",), source="admin")
+    candidate = dataclasses.replace(stored, source="site")
+    checked = []
+    require_modality = guard.require_modality
+
+    def record_modality(space, modality):
+        checked.append(space)
+        return require_modality(space, modality)
+
+    monkeypatch.setattr(guard, "require_modality", record_modality)
+    call, _ = _concurrent_registration_call(monkeypatch, sync, stored, candidate)
+    assert call(modality="image") == stored
+    assert checked[-1] == stored
+    assert checked[-1] is not candidate
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("status", ["candidate", "retired"])
+def test_concurrent_registration_does_not_admit_inactive_row(monkeypatch, sync, status):
+    stored = dataclasses.replace(ME5B, status=status)
+    call, _ = _concurrent_registration_call(monkeypatch, sync, stored, ME5B)
+    with pytest.raises(UnregisteredEmbeddingModel):
+        call()
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+def test_concurrent_registration_refuses_same_id_with_different_definition(monkeypatch, sync):
+    stored = dataclasses.replace(ME5B, dimension=1024)
+    call, _ = _concurrent_registration_call(monkeypatch, sync, stored, ME5B)
+    with pytest.raises(EmbeddingSpaceError) as err:
+        call()
+    assert err.value.code == es.CODE_EXISTS
+    assert ME5B.space_id in str(err.value)
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+def test_concurrent_registration_refuses_claimed_name_with_different_definition(monkeypatch, sync):
+    stored = dataclasses.replace(
+        ME5B,
+        space_id="other_space",
+        model_name="/models/other",
+        legacy_names=(ME5B.model_name,),
+    )
+    call, _ = _concurrent_registration_call(monkeypatch, sync, stored, ME5B)
+    with pytest.raises(EmbeddingSpaceError) as err:
+        call()
+    assert err.value.code == es.CODE_NAME_TAKEN
+    assert ME5B.model_name in str(err.value)
 
 
 def test_a_registered_model_is_admitted_without_reading_the_site_file():

@@ -6,10 +6,12 @@ import csv
 import io
 import itertools
 import json
+import math
 import numbers
 import os
 import shutil
 import tempfile
+import wave
 import zipfile
 from typing import Any, BinaryIO
 from xml.etree import ElementTree
@@ -22,6 +24,7 @@ _IMAGE_EXIF_SEQUENCE_DEPTH = 2
 _IMAGE_EXIF_VALUE_CHARS = 200
 _IMAGE_TEXT_ITEMS = 20
 _IMAGE_METADATA_CHARS = 4_000
+_AUDIO_METADATA_CHARS = 200
 
 
 def extract_content(
@@ -48,6 +51,8 @@ def extract_content(
         text = _extract_image_metadata(content)
         summary = text or f"Image file {filename}"
         return summary[:500], text, []
+    if modality == "audio":
+        return _extract_audio_content(filename, content)
     if modality == "notebook":
         from ..knowledge.parse_notebook import parse_notebook
 
@@ -68,6 +73,51 @@ def _decode_text(content: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return ""
+
+
+def _extract_audio_content(filename: str, content: bytes) -> tuple[str, str, list[str]]:
+    text = _extract_wav_metadata(content)
+    if text:
+        return text, text, []
+    return f"audio file {filename}", "", []
+
+
+def _wav_payload_is_complete(reader: wave.Wave_read, frame_count: int, frame_size: int) -> bool:
+    """Read PCM frames in bounded chunks to reject truncated data chunks."""
+    remaining = frame_count
+    while remaining:
+        frames = min(remaining, 4096)
+        data = reader.readframes(frames)
+        if len(data) != frames * frame_size:
+            return False
+        remaining -= frames
+    return not reader.readframes(1)
+
+
+def _extract_wav_metadata(content: bytes) -> str:
+    """Return bounded PCM WAV facts, or an empty string for other audio."""
+    if content[:4] != b"RIFF" or content[8:12] != b"WAVE":
+        return ""
+    try:
+        with wave.open(io.BytesIO(content), "rb") as reader:
+            channels = reader.getnchannels()
+            sample_rate = reader.getframerate()
+            sample_width = reader.getsampwidth()
+            frame_count = reader.getnframes()
+            if not _wav_payload_is_complete(reader, frame_count, channels * sample_width):
+                return ""
+        if sample_rate <= 0:
+            return ""
+        duration = frame_count / sample_rate
+        if not math.isfinite(duration):
+            return ""
+    except Exception:  # noqa: BLE001 — malformed audio keeps the safe fallback
+        return ""
+    text = (
+        f"format=WAV; channels={channels}; sample_rate={sample_rate}; "
+        f"sample_width={sample_width}; duration_seconds={duration:.6f}"
+    )
+    return text[:_AUDIO_METADATA_CHARS]
 
 
 def _extract_structured(filename: str, content: bytes) -> tuple[str, list[str]]:
