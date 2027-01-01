@@ -1,111 +1,19 @@
-"""
-Launcher Stack — discover and version the runtime environment inside a SIF image.
+"""Serializable runtime metadata for a mini-RiVault SIF image.
 
-A LauncherStack captures the complete runtime identity of a mini-RiVault SIF:
-vLLM version, CUDA version, available parsers, FlashInfer/Triton/Torch versions,
-and Python version.  This identity is used to:
-
-1. Bind CertificationResults to a specific stack version (invalidated on upgrade)
-2. Preflight-validate parser availability before sbatch
-3. Generate reproducible runtime fingerprints for audit/debugging
-
-The stack is discovered by executing Python introspection commands inside the
-SIF via ``singularity exec`` on the remote AI4S login node (SSH).
+A LauncherStack captures the runtime identity used to bind certifications,
+preflight-validate parser availability, and generate reproducible fingerprints.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
-import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from umrs.orchestrator.ssh_control import SSHControlManager
-
-logger = logging.getLogger(__name__)
-
-#: Python one-liner that prints JSON describing the runtime stack.
-_LAUNCHER_STACK_PROBE = r"""
-import json, sys
-info = {"error": None}
-try:
-    import vllm
-    info["vllm_version"] = vllm.__version__
-except Exception as e:
-    info["vllm_version"] = None
-    info["error"] = info["error"] or f"vllm: {e}"
-
-try:
-    import torch
-    info["torch_version"] = torch.__version__
-    info["cuda_version"] = torch.version.cuda
-except Exception as e:
-    info["torch_version"] = None
-    info["cuda_version"] = None
-
-try:
-    import flashinfer
-    info["flashinfer_version"] = getattr(flashinfer, "__version__", "unknown")
-except Exception:
-    info["flashinfer_version"] = None
-
-try:
-    import triton
-    info["triton_version"] = getattr(triton, "__version__", "unknown")
-except Exception:
-    info["triton_version"] = None
-
-try:
-    info["python_version"] = sys.version.split()[0]
-except Exception:
-    info["python_version"] = None
-
-# Discover available tool-call parsers
-try:
-    from vllm.entrypoints.openai.tool_parsers import ToolParserManager
-    parsers = []
-    if hasattr(ToolParserManager, "tool_parsers"):
-        parsers = list(ToolParserManager.tool_parsers.keys())
-    elif hasattr(ToolParserManager, "get_parser"):
-        # Fallback: try known parser names
-        known = ["hermes", "deepseek_v3", "deepseek_v4", "glm45", "glm47",
-                  "kimi_k2", "gemma4", "gpt_oss", "llama3", "mistral"]
-        parsers = [p for p in known if _parser_available(ToolParserManager, p)]
-    info["available_tool_parsers"] = sorted(parsers)
-except Exception:
-    info["available_tool_parsers"] = None
-
-# Discover available reasoning parsers
-try:
-    from vllm.reasoning import ReasoningParserManager
-    r_parsers = []
-    if hasattr(ReasoningParserManager, "reasoning_parsers"):
-        r_parsers = list(ReasoningParserManager.reasoning_parsers.keys())
-    info["available_reasoning_parsers"] = sorted(r_parsers)
-except Exception:
-    info["available_reasoning_parsers"] = None
-
-def _parser_available(mgr, name):
-    try:
-        mgr.get_parser(name)
-        return True
-    except Exception:
-        return False
-
-print(json.dumps(info, default=str))
-"""
+from typing import Any
 
 
 @dataclass
 class LauncherStack:
-    """Discovered runtime identity of a mini-RiVault SIF image.
-
-    All fields except ``sif_path`` and ``sif_sha256`` are discovered by
-    executing the probe script inside the SIF.  Fields can be ``None`` when
-    the corresponding package is not installed or the probe fails.
-    """
+    """Runtime identity of a mini-RiVault SIF image, loaded from metadata."""
 
     sif_path: str
     sif_sha256: str = ""
@@ -186,76 +94,3 @@ class LauncherStack:
             probe_error=data.get("probe_error"),
             fingerprint=data.get("fingerprint", ""),
         )
-
-    @classmethod
-    async def discover(
-        cls,
-        sif_path: str,
-        ssh_manager: SSHControlManager,
-        *,
-        sif_sha256: str = "",
-    ) -> LauncherStack:
-        """Discover the runtime stack by probing the SIF on the remote host.
-
-        Executes ``singularity exec <sif> python -c "..."`` via SSH to
-        extract version information from the installed packages.
-
-        Args:
-            sif_path: Absolute path to the SIF on the remote host.
-            ssh_manager: Connected SSHControlManager to the remote host.
-            sif_sha256: Pre-computed SHA256 (used for fingerprinting).
-
-        Returns:
-            A LauncherStack with discovered information populated.
-
-        Raises:
-            RuntimeError: If the SSH command fails or the SIF cannot be
-                executed (missing singularity, corrupt SIF, etc.).
-        """
-        # Sanitize the probe script for shell injection safety.
-        # The probe is self-contained Python with single-quoted JSON;
-        # we pass it via stdin to avoid shell escaping issues.
-        probe_cmd = (
-            f"singularity exec --cleanenv {_sh_quote(sif_path)} "
-            f"python -c {_sh_quote(_LAUNCHER_STACK_PROBE)}"
-        )
-
-        result = await ssh_manager.run_remote(probe_cmd, timeout=90)
-
-        if not result.ok:
-            return cls(
-                sif_path=sif_path,
-                sif_sha256=sif_sha256,
-                probe_error=f"SSH probe failed (rc={result.returncode}): {result.stderr[:500]}",
-            )
-
-        try:
-            raw = json.loads(result.stdout)
-        except json.JSONDecodeError as exc:
-            return cls(
-                sif_path=sif_path,
-                sif_sha256=sif_sha256,
-                probe_error=f"Probe output not valid JSON: {exc}",
-            )
-
-        return cls(
-            sif_path=sif_path,
-            sif_sha256=sif_sha256,
-            vllm_version=raw.get("vllm_version"),
-            torch_version=raw.get("torch_version"),
-            cuda_version=raw.get("cuda_version"),
-            python_version=raw.get("python_version"),
-            flashinfer_version=raw.get("flashinfer_version"),
-            triton_version=raw.get("triton_version"),
-            available_tool_parsers=raw.get("available_tool_parsers"),
-            available_reasoning_parsers=raw.get("available_reasoning_parsers"),
-            probe_error=raw.get("error"),
-        )
-
-
-def _sh_quote(value: str) -> str:
-    """Single-quote a string for safe use in a shell command."""
-    # Python's shlex.quote is safer but may not be available on remote.
-    # Single-quoting handles most cases; the probe script has no single quotes.
-    escaped = value.replace("'", "'\\''")
-    return f"'{escaped}'"
