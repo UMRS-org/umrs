@@ -10,7 +10,7 @@ import pytest
 from umrs.connectors import ConnectorConfig, ConnectorType, Document, SyncCheckpoint
 from umrs.connectors.slack import SlackConnector
 from umrs.connectors.sync_runner import ConnectorSyncRunner
-from umrs.connectors.sync_state import InMemorySyncStateStore
+from umrs.connectors.sync_state import InMemorySyncStateStore, SyncStateRecord
 
 
 def _config() -> ConnectorConfig:
@@ -320,6 +320,291 @@ def test_slack_max_messages_stops_history_pagination(monkeypatch):
         {"channel": "C1", "limit": "100"},
         {"channel": "C2", "limit": "100"},
     ]
+
+
+def _fake_capped_history_api(pages, calls):
+    def _api_get(url, _token, params):
+        assert url.endswith("/conversations.history")
+        calls.append(dict(params))
+        return pages[params.get("cursor") or params.get("oldest") or ""]
+
+    return _api_get
+
+
+def _run_capped_sync(runner, connector, config, ingested):
+    return runner.run(connector, config, ingest=ingested.append)
+
+
+def _assert_capped_resume_state(store, config, cursor, oldest):
+    saved = store.get(config.name)
+    assert saved.checkpoint_json["history_cursor"] == cursor
+    assert saved.checkpoint_json["history_oldest"] == oldest
+
+
+def _assert_capped_resume_run(runner, connector, config, ingested):
+    result = _run_capped_sync(runner, connector, config, ingested)
+    assert result.docs_synced == 1
+
+
+def test_slack_capped_sync_resumes_history_cursor(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=False, max_messages=1)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    initial_oldest = "1699999999.000000"
+    store.put(
+        SyncStateRecord(
+            name=config.name,
+            connector_type=config.connector_type.value,
+            cursor=initial_oldest,
+        )
+    )
+    calls = []
+    ingested = []
+    pages = {
+        initial_oldest: {
+            "messages": [{"ts": "1700000003.000003", "user": "u3", "text": "newest"}],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "history-page-2"},
+        },
+        "history-page-2": {
+            "messages": [{"ts": "1700000002.000002", "user": "u2", "text": "middle"}],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "history-page-3"},
+        },
+        "history-page-3": {
+            "messages": [{"ts": "1700000001.000001", "user": "u1", "text": "oldest"}],
+            "has_more": False,
+        },
+        "1700000003.000003": {
+            "messages": [{"ts": "1700000004.000004", "user": "u4", "text": "new"}],
+            "has_more": False,
+        },
+    }
+    monkeypatch.setattr(connector, "_api_get", _fake_capped_history_api(pages, calls))
+
+    _assert_capped_resume_run(runner, connector, config, ingested)
+    _assert_capped_resume_state(
+        store, config, {"C1": "history-page-2"}, {"C1": initial_oldest}
+    )
+    _assert_capped_resume_run(runner, connector, config, ingested)
+    _assert_capped_resume_state(store, config, {"C1": "history-page-3"}, {"C1": initial_oldest})
+    _assert_capped_resume_run(runner, connector, config, ingested)
+    _assert_capped_resume_state(store, config, {}, {})
+    _assert_capped_resume_run(runner, connector, config, ingested)
+    assert [doc.content for doc in ingested] == ["newest", "middle", "oldest", "new"]
+    assert calls[1]["cursor"] == "history-page-2"
+    assert calls[2]["cursor"] == "history-page-3"
+    assert calls[3]["oldest"] == "1700000003.000003"
+
+
+def test_slack_repeated_history_cursor_preserves_resume_position(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=False, max_messages=0)
+    checkpoint = SyncCheckpoint(
+        connector_name=config.name,
+        cursor="1700000003.000003",
+        metadata={
+            "history_cursor": {"C1": "history-page-2"},
+            "history_oldest": {"C1": "1699999999.000000"},
+        },
+    )
+    calls = []
+    pages = {
+        "history-page-2": {
+            "messages": [{"ts": "1700000002.000002", "user": "u2", "text": "middle"}],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "history-page-2"},
+        }
+    }
+    monkeypatch.setattr(connector, "_api_get", _fake_capped_history_api(pages, calls))
+
+    assert len(list(connector.fetch(config, checkpoint))) == 1
+    assert len(calls) == 1
+    assert (
+        checkpoint.metadata["history_cursor"],
+        checkpoint.metadata["history_oldest"],
+    ) == ({"C1": "history-page-2"}, {"C1": "1699999999.000000"})
+
+    pages["history-page-2"] = {
+        "messages": [{"ts": "1700000002.000002", "user": "u2", "text": "middle"}],
+        "has_more": True,
+    }
+    assert len(list(connector.fetch(config, checkpoint))) == 1
+    assert checkpoint.metadata["history_oldest"] == {"C1": "1699999999.000000"}
+
+    pages["history-page-2"] = {
+        "messages": [{"ts": "1700000001.000001", "user": "u1", "text": "oldest"}],
+        "has_more": False,
+    }
+    assert len(list(connector.fetch(config, checkpoint))) == 1
+    assert checkpoint.metadata["history_cursor"] == {}
+    assert checkpoint.metadata["history_oldest"] == {}
+
+
+def test_slack_history_resume_positions_are_per_channel(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(include_threads=False, max_messages=1)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    store.put(
+        SyncStateRecord(
+            name=config.name,
+            connector_type=config.connector_type.value,
+            cursor="100.000000",
+        )
+    )
+    calls = []
+
+    def _api_get(url, _token, params):
+        assert url.endswith("/conversations.history")
+        calls.append(dict(params))
+        channel = params["channel"]
+        cursor = params.get("cursor")
+        if cursor:
+            return {
+                "messages": [
+                    {"ts": "101.000000", "user": "u", "text": f"{channel} old"}
+                ],
+                "has_more": False,
+            }
+        return {
+            "messages": [
+                {"ts": "103.000000", "user": "u", "text": f"{channel} new"}
+            ],
+            "has_more": True,
+            "response_metadata": {"next_cursor": f"next-{channel}"},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+    runner.run(connector, config, ingest=lambda _doc: None)
+    saved = store.get(config.name)
+    assert saved.checkpoint_json["history_cursor"] == {
+        "C1": "next-C1",
+        "C2": "next-C2",
+    }
+    assert saved.checkpoint_json["history_oldest"] == {
+        "C1": "100.000000",
+        "C2": "100.000000",
+    }
+
+    runner.run(connector, config, ingest=lambda _doc: None)
+    assert calls[2]["cursor"] == "next-C1"
+    assert calls[2]["oldest"] == "100.000000"
+    assert calls[3]["cursor"] == "next-C2"
+    assert calls[3]["oldest"] == "100.000000"
+
+
+def test_slack_legacy_history_cursor_remains_readable(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1", "C2"], include_threads=False)
+    checkpoint = SyncCheckpoint(
+        connector_name=config.name,
+        cursor="newest",
+        metadata={"history_cursor": "legacy-cursor", "history_oldest": "original"},
+    )
+    calls = []
+
+    def _api_get(url, _token, params):
+        calls.append(dict(params))
+        return {"messages": [], "has_more": False}
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+    assert list(connector.fetch(config, checkpoint)) == []
+    assert calls == [
+        {
+            "channel": channel,
+            "limit": "100",
+            "cursor": "legacy-cursor",
+            "oldest": "original",
+        }
+        for channel in ("C1", "C2")
+    ]
+
+
+def test_slack_capped_thread_does_not_advance_history_page(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=3)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    ingested = []
+    calls = []
+    parent = {
+        "ts": "1700000003.000003",
+        "thread_ts": "1700000003.000003",
+        "reply_count": 3,
+        "user": "u1",
+        "text": "root",
+    }
+    replies = [
+        {"ts": f"170000000{index}.00000{index}", "user": "u", "text": f"reply {index}"}
+        for index in (4, 5, 6)
+    ]
+
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.replies":
+            return {"messages": [parent, *replies], "has_more": False}
+        if params.get("cursor") == "next-history":
+            return {"messages": [], "has_more": False}
+        return {
+            "messages": [parent],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "next-history"},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+    _run_capped_sync(runner, connector, config, ingested)
+    saved = store.get(config.name)
+    assert (
+        saved.checkpoint_json.get("history_cursor", {}),
+        saved.checkpoint_json.get("history_oldest", {}),
+    ) == ({}, {})
+    _run_capped_sync(runner, connector, config, ingested)
+
+    assert [doc.content for doc in ingested[:3]] == ["root", "reply 4", "reply 5"]
+    history_calls = [params for endpoint, params in calls if endpoint == "conversations.history"]
+    assert "cursor" not in history_calls[1]
+    assert history_calls[1]["oldest"] == "1700000005.000005"
+
+
+def test_slack_capped_completed_thread_saves_history_cursor(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=2)
+    checkpoint = SyncCheckpoint(connector_name=config.name, cursor="100.000000")
+    parent = {
+        "ts": "200.000000",
+        "thread_ts": "200.000000",
+        "reply_count": 1,
+        "user": "u1",
+        "text": "root",
+    }
+
+    def _api_get(url, _token, _params):
+        if url.endswith("/conversations.replies"):
+            return {
+                "messages": [parent, {"ts": "201.000000", "user": "u2", "text": "reply"}],
+                "has_more": False,
+            }
+        return {
+            "messages": [parent],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "older-history"},
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+    documents = list(connector.fetch(config, checkpoint))
+
+    assert [doc.content for doc in documents] == ["root", "reply"]
+    assert checkpoint.metadata["history_cursor"] == {"C1": "older-history"}
+    assert checkpoint.metadata["history_oldest"] == {"C1": "100.000000"}
 
 
 def test_slack_zero_max_messages_uses_bounded_default(monkeypatch):
