@@ -415,6 +415,31 @@ def test_model_failure_stops_a_blocked_loader(monkeypatch):
     assert _prefetch_threads() == []
 
 
+@pytest.mark.parametrize("output_count", [1, 3], ids=["fewer", "more"])
+def test_model_output_cardinality_mismatch_fails_before_store(
+    monkeypatch, loader, output_count,
+):
+    monkeypatch.setenv("UMRS_INFERENCE_BATCH_SIZE", "0")
+
+    class _MalformedModel(_FakeModel):
+        def compute_embeddings(self, objects):
+            self.calls.append(list(objects))
+            return [f"emb:{n}" for n in range(output_count)]
+
+    model, store, done = _MalformedModel(), _Store(), []
+    with pytest.raises(
+        ValueError, match=rf"returned {output_count} embeddings for 2 loaded objects",
+    ):
+        embeddings.compute_and_store_embedding_batch(
+            [_item("a", 1, model), _item("b", 1, model)], store_fn=store,
+            on_bucket_done=lambda i, ok: done.append((i, ok)),
+        )
+
+    assert store.calls == []
+    assert done == []
+    assert _prefetch_threads() == []
+
+
 def test_loader_starts_no_batch_after_the_consumer_left():
     """Review U1: a put racing the consumer's drain could succeed after the
     stop, and the loader went on to a full S3 load of the next batch while

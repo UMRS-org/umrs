@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from pathlib import Path
 
 import pytest
 from umrs.jobs.models import DEFAULT_BACKOFFS, JobType
 from umrs.knowledge.embedding_metadata import (
+    ChunkStamp,
     EmbeddingMetadataError,
     mark_embeddings_stale,
     select_stale_artifacts,
+    stamp_artifact_embedded,
     stamp_embeddings_current,
     validate_reindex_payload,
 )
@@ -40,6 +44,18 @@ class _FakeConn:
 
     def cursor(self):
         return self._cursor
+
+
+class _FakeAsyncPool:
+    def __init__(self):
+        self.statements: list[tuple] = []
+
+    @contextlib.asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    async def execute(self, query, *params):
+        self.statements.append((query, params))
 
 
 # ── payload contract ──────────────────────────────────────────────────────
@@ -184,6 +200,45 @@ def test_mark_stale_full_reindex():
     assert mark_embeddings_stale(conn) == 12
     query, _ = cur.statements[0]
     assert "embedding_status = 'current'" in query
+
+
+def test_chunk_stamp_rejects_inconsistent_counts():
+    pool = _FakeAsyncPool()
+    invalid_counts = (
+        (-1, 0),
+        (1, -1),
+        (True, 1),
+        (1, True),
+        (False, 0),
+        (0, False),
+        (1, 2),
+    )
+    for total, indexed in invalid_counts:
+        with pytest.raises(EmbeddingMetadataError):
+            stamp = ChunkStamp("fixed-v0", total, indexed)
+            asyncio.run(
+                stamp_artifact_embedded(
+                    pool, "art-1", model="bge-m3", dim=1024, chunks=stamp
+                )
+            )
+    assert pool.statements == []
+
+    valid_counts = ((0, 0), (2, 2), (3, 1))
+    for total, indexed in valid_counts:
+        stamp = ChunkStamp("fixed-v0", total, indexed)
+        assert (stamp.total, stamp.indexed) == (total, indexed)
+        asyncio.run(
+            stamp_artifact_embedded(
+                pool, "art-1", model="bge-m3", dim=1024, chunks=stamp
+            )
+        )
+
+    assert len(pool.statements) == len(valid_counts)
+    for (query, params), (total, indexed) in zip(
+        pool.statements, valid_counts, strict=True
+    ):
+        assert "'chunks_total', $5::int, 'chunks_indexed', $6::int" in query
+        assert params[-3:] == ("fixed-v0", total, indexed)
 
 
 # ── migration 0073 ────────────────────────────────────────────────────────

@@ -122,6 +122,36 @@ class TestBuildContext:
         ):
             _build_context(_job({"model": "m", "prompts": ["a"]}), _attempt())
 
+    def test_execution_options_require_declared_types(self):
+        spec = {"model": "qwen3-8b", "prompts": ["a"]}
+        invalid_max_content_len = (0, -1, True, False, 1.5, 1.0, "8000", "many", None)
+        invalid_continue_on_error = (0, 1, 0.0, 1.0, "false", "true", None)
+
+        with patch(
+            "umrs.jobs.batch_infer._resolve_ready_endpoint", return_value=_endpoint()
+        ) as resolve_endpoint:
+            for value in invalid_max_content_len:
+                with pytest.raises(ValueError, match="max_content_len"):
+                    _build_context(_job({**spec, "max_content_len": value}), _attempt())
+            resolve_endpoint.assert_not_called()
+
+            for value in invalid_continue_on_error:
+                with pytest.raises(ValueError, match="continue_on_error"):
+                    _build_context(_job({**spec, "continue_on_error": value}), _attempt())
+            resolve_endpoint.assert_not_called()
+
+            default_ctx = _build_context(_job(spec), _attempt())
+            explicit_ctx = _build_context(
+                _job({**spec, "max_content_len": 120, "continue_on_error": False}),
+                _attempt(),
+            )
+
+        assert default_ctx.max_content_len == 8000
+        assert default_ctx.continue_on_error is True
+        assert explicit_ctx.max_content_len == 120
+        assert explicit_ctx.continue_on_error is False
+        assert resolve_endpoint.call_count == 2
+
 
 class TestExecuteLoop:
     def test_continue_on_error_completes_with_partial_failure(self):

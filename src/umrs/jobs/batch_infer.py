@@ -186,6 +186,23 @@ def _validate_input_lane(
     return prompts_ref, _validate_inline(prompt_inline)
 
 
+def _validate_execution_options(spec: dict[str, Any]) -> tuple[int, bool]:
+    """Execution options retain their declared JSON types and defaults."""
+    max_content_len = spec.get("max_content_len", 8000)
+    if (
+        isinstance(max_content_len, bool)
+        or not isinstance(max_content_len, int)
+        or max_content_len <= 0
+    ):
+        raise ValueError("batch_infer spec.max_content_len must be a positive integer")
+    continue_on_error = spec.get("continue_on_error", True)
+    if not isinstance(continue_on_error, bool):
+        raise ValueError(  # noqa: TRY004 — spec validation uses ValueError
+            "batch_infer spec.continue_on_error must be a boolean"
+        )
+    return max_content_len, continue_on_error
+
+
 def _resolve_ready_endpoint(project_id: str, model: str) -> Any:
     """The project's READY/DEGRADED endpoint serving the model, through the
     one gated resolver (gap D-63): a sensitive project is refused a public
@@ -212,6 +229,7 @@ def _build_context(job: Job, attempt: JobAttempt) -> BatchTaskContext:
         raise ValueError("batch_infer requires spec.model (endpoint catalog name)")
     project_id = job.project_id or spec.get("project_id") or ""
     prompts_ref, prompt_inline = _validate_input_lane(spec)
+    max_content_len, continue_on_error = _validate_execution_options(spec)
     endpoint = _resolve_ready_endpoint(project_id, model)
     return BatchTaskContext(
         job_id=job.job_id,
@@ -221,8 +239,8 @@ def _build_context(job: Job, attempt: JobAttempt) -> BatchTaskContext:
         model=model,
         prompts_ref=prompts_ref,
         prompts=prompt_inline,
-        max_content_len=int(spec.get("max_content_len", 8000)),
-        continue_on_error=bool(spec.get("continue_on_error", True)),
+        max_content_len=max_content_len,
+        continue_on_error=continue_on_error,
         endpoint_host=endpoint.host,
         endpoint_port=endpoint.port,
         endpoint_model=endpoint.model,

@@ -161,8 +161,12 @@ def _scope_fields(spec: dict) -> dict:
     """
     from umrs.knowledge.chunking import resolve_scheme
 
-    project = str(spec.get("project_id") or "").strip()
+    project = spec.get("project_id")
     scheme = spec.get("chunk_scheme")
+    for name, value in (("project_id", project), ("chunk_scheme", scheme)):
+        if value is not None and not isinstance(value, str):
+            raise EmbeddingMetadataError(f"{name} must be a string or null")
+    project = project.strip() if project is not None else None
     try:
         scheme = resolve_scheme(scheme) if scheme else None
     except ValueError as exc:
