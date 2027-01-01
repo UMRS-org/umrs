@@ -90,7 +90,7 @@ def _hermetic_provision(entry):
 
 
 def _submit_with_certification(
-    monkeypatch, mode, certification=None, mock_orchestrator=None
+    monkeypatch, mode, certification=None, mock_orchestrator=None, launcher_fingerprint=""
 ):
     """Submit one registered endpoint with the supplied certification evidence."""
     from umrs.jobs import (
@@ -106,6 +106,8 @@ def _submit_with_certification(
 
     monkeypatch.setattr(adapters, "_CERTIFICATION_MODE", mode)
     spec = {"model": "uncertified-model", "model_path": "/models/uncertified"}
+    if launcher_fingerprint:
+        spec["launcher_fingerprint"] = launcher_fingerprint
     job = Job(
         job_id="job-certification-guidance",
         project_id="proj-1",
@@ -254,6 +256,27 @@ def test_enforce_rejects_certification_without_launcher_fingerprint(monkeypatch)
     mock_orchestrator.submit_job.assert_not_awaited()
 
 
+def test_enforce_rejects_serving_without_launcher_fingerprint(monkeypatch):
+    mock_orchestrator = AsyncMock()
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _submit_with_certification(
+            monkeypatch,
+            "hard",
+            certification={
+                "cert_id": "cert-request-missing-launcher-fingerprint",
+                "launcher_fingerprint": "launcher-test",
+                "smoke_test_passed": True,
+            },
+            mock_orchestrator=mock_orchestrator,
+        )
+
+    message = str(exc_info.value)
+    assert "serving request is missing launcher_fingerprint" in message
+    assert "umrs model certify" in message
+    mock_orchestrator.submit_job.assert_not_awaited()
+
+
 def test_enforce_rejects_expired_certification(monkeypatch):
     """Expired rows are absent, while current and non-expiring rows still serve."""
     import json
@@ -350,10 +373,13 @@ def test_enforce_rejects_expired_certification(monkeypatch):
     expired_orchestrator.submit_job.assert_not_awaited()
 
     for model_id in ("model-unexpired", "model-null-expiry"):
-        certification = active(model_id)
+        certification = active(model_id, "launcher-fingerprint")
         assert certification is not None
         result, mock_orchestrator = _submit_with_certification(
-            monkeypatch, "hard", certification=certification
+            monkeypatch,
+            "hard",
+            certification=certification,
+            launcher_fingerprint="launcher-fingerprint",
         )
         assert result == "slurm-certification-guidance"
         mock_orchestrator.submit_job.assert_awaited_once()
@@ -1063,6 +1089,7 @@ class TestAdapters:
         spec = {
             "model": "test-model",
             "model_path": "/models/test",
+            "launcher_fingerprint": "launcher-test",
             "gpu_count": 1,
             "max_model_len": 4096,
             "ttl_sec": 3600,
@@ -1141,6 +1168,7 @@ class TestAdapters:
         spec = {
             "model": "test-model",
             "model_path": "/models/test",
+            "launcher_fingerprint": "launcher-test",
             "gpu_count": 1,
             "max_model_len": 4096,
             "ttl_sec": 3600,
@@ -1278,6 +1306,7 @@ class TestAdapters:
         spec = {
             "model": "test-model",
             "model_path": "/models/test",
+            "launcher_fingerprint": "launcher-test",
             "gpu_count": 1,
             "max_model_len": 262144,
             "ttl_sec": 0,
@@ -1372,6 +1401,7 @@ class TestAdapters:
         spec = {
             "model": "test-model",
             "model_path": "/models/test",
+            "launcher_fingerprint": "launcher-test",
             "tier": "project",
             "mounts": {
                 "mcp_servers": [{"source": "/home/alice/tools", "target": "/mcp-servers/tools"}],
@@ -1454,6 +1484,7 @@ class TestAdapters:
 
         spec = {
             "model": "qwen3-8b",
+            "launcher_fingerprint": "launcher-test",
             "max_model_len": 4096,
         }
         idempotency_key = compute_idempotency_key(
