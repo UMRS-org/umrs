@@ -106,6 +106,7 @@ def list_certifications(
     limit: int = 100,
     offset: int = 0,
     active_only: bool = False,
+    launcher_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Read one page of certification history, optionally only active evidence."""
     try:
@@ -122,6 +123,8 @@ def list_certifications(
     params: dict[str, Any] = {"limit": limit, "offset": offset}
     if active_only:
         params["active_only"] = "true"
+    if launcher_fingerprint is not None:
+        params["launcher_fingerprint"] = launcher_fingerprint
     result = transport.request("GET", path, params=params)
     if result.ok and isinstance(result.body, list):
         return {"status": "ok", "certifications": result.body}

@@ -487,7 +487,9 @@ def _certification_list_records():
     ]
 
 
-def _assert_certification_list_json(umrs, gateway, records, path):
+def _assert_certification_list_json(
+    umrs, gateway, records, path, *arguments, query=""
+):
     code, out, err = umrs.command(
         "--output",
         "json",
@@ -499,6 +501,7 @@ def _assert_certification_list_json(umrs, gateway, records, path):
         "2",
         "--offset",
         "1",
+        *arguments,
     )
     assert (code, err) == (0, "")
     assert len(gateway.sent) == 2
@@ -509,18 +512,20 @@ def _assert_certification_list_json(umrs, gateway, records, path):
     )
     request = gateway.sent[-1]
     assert request.method == "GET"
-    assert request.full_url == f"{path}?limit=2&offset=1"
+    assert request.full_url == f"{path}?limit=2&offset=1{query}"
     assert request.data is None
     assert json.loads(out) == {"status": "ok", "certifications": records}
 
 
-def _assert_certification_list_text(umrs, gateway, path):
-    code, out, err = umrs.command("model", "certification", "list", _MODEL_ID)
+def _assert_certification_list_text(umrs, gateway, path, *arguments, query=""):
+    code, out, err = umrs.command(
+        "model", "certification", "list", _MODEL_ID, *arguments
+    )
     assert (code, err, len(gateway.sent), gateway.sent[-1].full_url) == (
         0,
         "",
         4,
-        f"{path}?limit=100&offset=0",
+        f"{path}?limit=100&offset=0{query}",
     )
     for value in (
         "cert-1",
@@ -613,6 +618,64 @@ def test_model_certification_list_active_only_over_https(umrs, gateway):
     assert request.full_url == (
         f"{_GATEWAY}/gw/models/mdl-a%2Fb%20c/certifications"
         "?limit=100&offset=0&active_only=true"
+    )
+
+
+def test_model_certification_list_filters_launcher_fingerprint_over_https(
+    umrs, gateway
+):
+    records = _certification_list_records()
+    path = f"{_GATEWAY}/gw/models/mdl-a%2Fb%20c/certifications"
+    fingerprint = "launcher/a b+c"
+    gateway.answer = HTTPResult(200, records)
+
+    _assert_certification_list_json(
+        umrs,
+        gateway,
+        records,
+        path,
+        "--launcher-fingerprint",
+        fingerprint,
+        query="&launcher_fingerprint=launcher%2Fa+b%2Bc",
+    )
+    _assert_certification_list_text(
+        umrs,
+        gateway,
+        path,
+        "--launcher-fingerprint",
+        fingerprint,
+        query="&launcher_fingerprint=launcher%2Fa+b%2Bc",
+    )
+
+
+def test_model_certification_list_combines_launcher_fingerprint_and_active_only(
+    umrs, gateway
+):
+    records = _certification_list_records()
+    fingerprint = "launcher/a b+c"
+    gateway.answer = HTTPResult(200, records)
+
+    code, out, err = umrs.command(
+        "--output",
+        "json",
+        "model",
+        "certification",
+        "list",
+        _MODEL_ID,
+        "--active-only",
+        "--launcher-fingerprint",
+        fingerprint,
+    )
+
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {"status": "ok", "certifications": records}
+    assert len(gateway.sent) == 2
+    request = gateway.sent[-1]
+    assert request.method == "GET"
+    assert request.full_url == (
+        f"{_GATEWAY}/gw/models/mdl-a%2Fb%20c/certifications"
+        "?limit=100&offset=0&active_only=true"
+        "&launcher_fingerprint=launcher%2Fa+b%2Bc"
     )
 
 
