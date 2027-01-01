@@ -185,14 +185,26 @@ class PgEvidenceStore:
             )
             return [_row_to_evidence(row) for row in cur.fetchall()]
 
-    def update_status(self, evidence_id: str, status: EvidenceStatus) -> bool:
-        """Update evidence status; True when the item exists."""
+    def update_status(
+        self,
+        evidence_id: str,
+        status: EvidenceStatus,
+        *,
+        reviewed_by: str | None = None,
+    ) -> bool:
+        """Update status and record a verified reviewer when present."""
         now = datetime.now(timezone.utc).isoformat()
+        metadata_sql = ""
+        params: list[Any] = [status.value, now]
+        if reviewed_by is not None:
+            metadata_sql = ", metadata = metadata || %s::jsonb"
+            params.append(json.dumps({"reviewed_by": reviewed_by}))
+        params.append(evidence_id)
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE evidence_items SET status = %s, updated_at = %s "
-                "WHERE evidence_id = %s",
-                (status.value, now, evidence_id),
+                "UPDATE evidence_items SET status = %s, updated_at = %s"
+                f"{metadata_sql} WHERE evidence_id = %s",
+                tuple(params),
             )
             return cur.rowcount > 0
 

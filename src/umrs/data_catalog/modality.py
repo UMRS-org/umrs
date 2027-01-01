@@ -152,12 +152,48 @@ def _is_ebml_video(head: bytes) -> bool:
     return doctype in _EBML_VIDEO_DOCTYPES
 
 
+def _ogg_page_starts_with_theora(
+    head: bytes, offset: int, body_offset: int, segment_count: int
+) -> bool:
+    return (
+        (head[offset + 5] & 0x01) == 0
+        and segment_count > 0
+        and head[offset + 27] >= 7
+        and head[body_offset : body_offset + 7] == b"\x80theora"
+    )
+
+
+def _is_ogg_theora(head: bytes) -> bool:
+    """Check only the first packet of each Ogg beginning-of-stream page."""
+    head = head[:4096]
+    offset = 0
+    while offset + 27 <= len(head):
+        if head[offset : offset + 4] != b"OggS" or head[offset + 4] != 0:
+            return False
+        segment_count = head[offset + 26]
+        body_offset = offset + 27 + segment_count
+        if body_offset > len(head):
+            return False
+        if head[offset + 5] & 0x02 and _ogg_page_starts_with_theora(
+            head, offset, body_offset, segment_count
+        ):
+            return True
+        offset = body_offset + sum(head[offset + 27 : body_offset])
+    return False
+
+
+def _refine_magic_modality(magic: bytes, label: str, head: bytes) -> str:
+    if magic == b"RIFF":
+        return _RIFF_MODALITIES.get(head[8:12], "video")
+    if magic == b"OggS" and _is_ogg_theora(head):
+        return "video"
+    return label
+
+
 def _magic_modality(head: bytes) -> str | None:
     for magic, label in _MAGIC.items():
         if head.startswith(magic):
-            if magic == b"RIFF":
-                return _RIFF_MODALITIES.get(head[8:12], "video")
-            return label
+            return _refine_magic_modality(magic, label, head)
     if head.startswith((b"%PDF", b"PK\x03\x04")):
         return "document"
     if head.startswith(_EBML_MAGIC):

@@ -465,7 +465,11 @@ def _venue_start_stop(restarted, store, backend):
             job_type=JobType.ENDPOINT_PROVISION,
             project_id="project",
             user_id="user",
-            spec={"venue": "standalone", "model": "fake-model"},
+            spec={
+                "venue": "standalone",
+                "model": "fake-model",
+                "launcher_fingerprint": "launcher-test",
+            },
         )
     )
     _pass(restarted)
@@ -548,7 +552,11 @@ def test_failed_attempt_exhausts_retries_without_orphans(monkeypatch):
                 job_type=JobType.ENDPOINT_PROVISION,
                 project_id="project",
                 user_id="user",
-                spec={"venue": "standalone", "model": "fake-model"},
+                spec={
+                    "venue": "standalone",
+                    "model": "fake-model",
+                    "launcher_fingerprint": "launcher-test",
+                },
             )
         )
         job = store.jobs[job_id]
