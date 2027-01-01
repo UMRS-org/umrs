@@ -167,6 +167,15 @@ def chunk_scope_clause(spec: RetrieveSpec) -> tuple[str, list[Any]]:
     return sql, [*params, *exclude_params]
 
 
+def media_scope_clause(spec: RetrieveSpec) -> tuple[str, list[Any]]:
+    """The media lane's project, graph, read and exclusion scope."""
+    gate, params = gate_clause(spec)
+    exclude, exclude_params = _exclude_clause(spec)
+    alive = artifact_alive_predicate("n")
+    sql = f"{gate} AND n.content->>'kind' = 'media' AND {alive}{exclude}"
+    return sql, [*params, *exclude_params]
+
+
 # ── the lane ────────────────────────────────────────────────────────────────
 
 

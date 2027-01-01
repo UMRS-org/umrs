@@ -52,6 +52,7 @@ from typing import Any
 
 from umrs.knowledge.embedding_spaces import (
     EmbeddingSpace,
+    EmbeddingSpaceError,
     UnregisteredEmbeddingModel,
     space_filter_sql,
     vector_cast_sql,
@@ -59,7 +60,7 @@ from umrs.knowledge.embedding_spaces import (
 from umrs.knowledge.text_embedder import embedding_space
 
 from . import ann
-from .dense import chunk_scope_clause, query_rows, vector_literal
+from .dense import chunk_scope_clause, media_scope_clause, query_rows, vector_literal
 from .types import BatchEncoder, RetrieveSpec
 
 PROBES_VERSION = "null-v1"
@@ -179,7 +180,9 @@ def scope_signature(
     """``(vectors in scope, their latest updated_at)`` in one statement."""
     if space is None:
         space = ann.query_space(pool, model)
-    where, params = chunk_scope_clause(spec)
+    where, params = (
+        chunk_scope_clause(spec) if spec.modality == "text" else media_scope_clause(spec)
+    )
     sql, args = ann.count_query(
         space, where=where, where_params=params, modality=spec.modality
     )
@@ -280,7 +283,9 @@ def probe_cosines(
     """Each probe's exact top-1 cosine in the resolved space, in ONE statement."""
     if space is None:
         space = ann.query_space(pool, model)
-    where, params = chunk_scope_clause(spec)
+    where, params = (
+        chunk_scope_clause(spec) if spec.modality == "text" else media_scope_clause(spec)
+    )
     sql = _PROBE_SQL.format(
         embedding=vector_cast_sql(space, "e.embedding"),
         where=f"e.modality = %s AND {space_filter_sql(space)} AND {where}",
@@ -291,6 +296,20 @@ def probe_cosines(
         pool, sql, [spec.modality, *params, list(range(len(literals))), literals]
     )
     return [1.0 - float(distance) for _i, distance in rows if distance is not None]
+
+
+def _probe_space(
+    pool: Any, spec: RetrieveSpec, probe_model: str
+) -> EmbeddingSpace | None:
+    """Resolve a reported probe model, failing closed only for media."""
+    try:
+        return ann.query_space(pool, probe_model)
+    except UnregisteredEmbeddingModel:
+        return None
+    except EmbeddingSpaceError:
+        if spec.modality == "text":
+            raise
+        return None
 
 
 def _compute(
@@ -306,11 +325,8 @@ def _compute(
     if not vectors:
         return None
     if probe_model != model:
-        try:
-            probe_space = ann.query_space(pool, probe_model)
-        except UnregisteredEmbeddingModel:
-            return None
-        if probe_space.space_id != space.space_id:
+        probe_space = _probe_space(pool, spec, probe_model)
+        if probe_space is None or probe_space.space_id != space.space_id:
             return None
     cosines = probe_cosines(pool, spec, model, vectors, space=space)
     if len(cosines) < 2:
@@ -322,6 +338,21 @@ def _compute(
         model=embedding_space(model),
     )
     return stats, tuple(float(v) for v in vectors[NULL_PROBES_V1.index(ENCODING_PROBE)])
+
+
+def _space_for_null(
+    pool: Any, spec: RetrieveSpec, model: str
+) -> EmbeddingSpace | None:
+    """Resolve media fail-closed while preserving text registry exceptions."""
+    try:
+        space = ann.query_space(pool, model)
+    except (EmbeddingSpaceError, UnregisteredEmbeddingModel):
+        if spec.modality == "text":
+            raise
+        return None
+    if spec.modality != "text" and spec.modality not in space.modalities:
+        return None
+    return space
 
 
 def null_for(
@@ -341,7 +372,9 @@ def null_for(
     cached null is served only while the encoder encodes
     :data:`ENCODING_PROBE` as it did when the null was computed.
     """
-    space = ann.query_space(pool, model)
+    space = _space_for_null(pool, spec, model)
+    if space is None:
+        return None
     if vectors is None:
         vectors, stamp = scope_signature(pool, spec, model, space=space)
     count = int(vectors)
