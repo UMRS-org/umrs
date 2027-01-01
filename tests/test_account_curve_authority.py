@@ -9,6 +9,7 @@ unchanged.
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 
 from umrs.admin.user_store import UserStore
 from umrs.core.session_curve_provider import SessionCredentialsProvider
@@ -108,9 +109,12 @@ def test_cli_revoke_verb_stamps_the_record(tmp_path):
     from umrs.cli.admin.main import _cmd_zmq_revoke_curve_key
 
     args = SimpleNamespace(name="alice")
+    before = datetime.now(timezone.utc)
     rc = _cmd_zmq_revoke_curve_key(args, store)
+    after = datetime.now(timezone.utc)
     assert rc == 0
-    assert store.get("alice").curve_key_revoked_at.startswith("2026-")
+    revoked_at = datetime.fromisoformat(store.get("alice").curve_key_revoked_at)
+    assert before <= revoked_at <= after
 
 
 # ---------------------------------------------------------------------------
