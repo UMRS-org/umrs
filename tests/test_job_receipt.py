@@ -30,6 +30,7 @@ from umrs.jobs.models import AttemptStatus, Job, JobAttempt, JobStatus, JobType
 from umrs.jobs.store import JobNotFoundError
 from umrs.server.workflow_runner import _stamp_ingest_selection
 from umrs.shared.step_ingest import ingest_selection
+from umrs.shared.storage.project_storage import ProjectStorageUnavailable
 
 from umrs_protocol import result_manifest as rm
 
@@ -39,6 +40,17 @@ ALICE = CallerIdentity(user_id="alice", project_id="pa")
 BOB = CallerIdentity(user_id="bob", project_id="pb")
 ALICE_ELSEWHERE = CallerIdentity(user_id="alice", project_id="pb")
 ADMIN = CallerIdentity(user_id="root", project_id="ops", is_admin=True)
+
+
+@pytest.fixture(autouse=True)
+def _unbound_project_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep receipt tests hermetic unless a test supplies a binding resolver."""
+    monkeypatch.setattr(
+        receipt_api,
+        "resolve_bucket_store",
+        lambda _bucket, _project_id, *, default: default,
+    )
+
 
 OUTPUTS = [
     {
@@ -348,6 +360,88 @@ def test_batch_infer_receipt_manifest_carries_result_checksum(
             },
         }
     ]
+
+
+def test_batch_receipt_uses_project_bound_result_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "jobs/job/attempt_3/results.jsonl"
+    job = _job()
+    job.job_type = JobType.BATCH_INFER
+    job.spec = {"model": "e5-base"}
+    attempt = _attempt("att-batch", 3, {"s3_key": key})
+    default = SimpleNamespace(bucket="default-results")
+    monkeypatch.setattr(receipt_api, "get_s3_config", lambda: default)
+
+    def resolve(bucket: str, project_id: str | None, *, default: Any) -> Any:
+        assert bucket == "default-results"
+        assert project_id == "pa"
+        return SimpleNamespace(bucket="bound-results")
+
+    monkeypatch.setattr(receipt_api, "resolve_bucket_store", resolve)
+    batch = receipt_api._batch_result_manifest(job, attempt)
+    assert batch is not None
+    assert batch.outputs[0].bucket == "bound-results"
+
+    job.job_type = JobType.MODEL_EVAL
+    job.spec = {"target_model": "eval-target"}
+    evaluation = receipt_api._model_eval_result_manifest(job, attempt)
+    assert evaluation is not None
+    assert evaluation.outputs[0].bucket == "bound-results"
+
+    job.job_type = JobType.BATCH_INFER
+    job.spec = {"model": "e5-base"}
+
+    def resolve_unbound(_bucket: str, project_id: str | None, *, default: Any) -> Any:
+        assert project_id == "pa"
+        return default
+
+    monkeypatch.setattr(receipt_api, "resolve_bucket_store", resolve_unbound)
+    unbound = receipt_api._batch_result_manifest(job, attempt)
+    assert unbound is not None
+    assert unbound.outputs[0].bucket == "default-results"
+
+
+@pytest.mark.parametrize(
+    ("job_type", "spec"),
+    [
+        (JobType.BATCH_INFER, {"model": "e5-base"}),
+        (JobType.MODEL_EVAL, {"target_model": "eval-target"}),
+    ],
+)
+def test_native_receipt_fails_closed_when_project_binding_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+    job_type: JobType,
+    spec: dict[str, str],
+) -> None:
+    job = _job()
+    job.job_type = job_type
+    job.spec = spec
+    attempt = _attempt("att-batch", 3, {"s3_key": "jobs/job/results.jsonl"})
+    job.commit_attempt_id = attempt.attempt_id
+
+    class _NativeStore(_Store):
+        def get_job(self, _job_id: str) -> Job:
+            return job
+
+        def get_attempts_for_job(self, _job_id: str) -> list[JobAttempt]:
+            return [attempt]
+
+    monkeypatch.setattr(
+        receipt_api,
+        "get_s3_config",
+        lambda: SimpleNamespace(bucket="default-results"),
+    )
+
+    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
+        raise ProjectStorageUnavailable("registry unreadable")
+
+    monkeypatch.setattr(receipt_api, "resolve_bucket_store", unavailable)
+
+    response = _receipt(_NativeStore())
+    assert response.status_code == 503
+    assert response.headers["x-platform-error-code"] == "projects.unavailable"
+    assert response.json() == {"detail": "registry unreadable"}
 
 
 def test_batch_infer_receipt_without_completed_result_has_no_manifest(
