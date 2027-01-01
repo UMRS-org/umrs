@@ -399,6 +399,37 @@ class TestFailClosed:
         assert res.json()["error"] == "quota.unavailable"
         assert calls == [] and ("deny", "quota.unavailable") in broker.ops
 
+    @pytest.mark.parametrize("scope", ["user", "project"])
+    @pytest.mark.parametrize("value", [-1, True, False, 1.5, "10"])
+    def test_malformed_token_usage_fails_closed(self, monkeypatch, scope, value):
+        pool = _Pool(used={scope: value})
+        app, _pool, broker, calls = _app(
+            monkeypatch, pool=pool, limits_fn=_limits(**{f"tokens_per_day_{scope}": 100})
+        )
+        unsealed = []
+        monkeypatch.setattr(
+            "umrs.infer_proxy.app._unseal_api_key",
+            lambda *_args: unsealed.append(True) or "provider-key",
+        )
+
+        res = _post(app)
+
+        assert res.status_code == 503
+        assert res.headers["x-platform-error-code"] == "quota.unavailable"
+        assert res.json()["error"] == "quota.unavailable"
+        assert ("deny", "quota.unavailable") in broker.ops
+        assert calls == [] and unsealed == []
+
+    def test_zero_token_usage_is_allowed(self, monkeypatch):
+        app, _pool, _broker, calls = _app(
+            monkeypatch,
+            pool=_Pool(used={"user": 0}),
+            limits_fn=_limits(tokens_per_day_user=100),
+        )
+
+        assert _post(app).status_code == 200
+        assert len(calls) == 1
+
     def test_limits_unreadable_is_503(self, monkeypatch):
         def broken(*_a):
             raise RuntimeError("rules table unreadable")
