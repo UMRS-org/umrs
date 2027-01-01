@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", DeprecationWarning)
     import aifc
+    import sunau
 
 from .modality import detect_modality
 
@@ -31,6 +32,8 @@ _IMAGE_TEXT_ITEMS = 20
 _IMAGE_METADATA_CHARS = 4_000
 _AUDIO_METADATA_CHARS = 200
 _FLAC_STREAMINFO_LENGTH = 34
+_AU_UNKNOWN_SIZE = 0xFFFFFFFF
+_AU_SAMPLE_WIDTHS = {1: 1, 2: 1, 3: 2, 4: 3, 5: 4, 27: 1}
 
 
 def extract_content(
@@ -86,6 +89,7 @@ def _extract_audio_content(filename: str, content: bytes) -> tuple[str, str, lis
         _extract_wav_metadata(content)
         or _extract_flac_metadata(content)
         or _extract_aiff_metadata(content)
+        or _extract_au_metadata(content)
     )
     if text:
         return text, text, []
@@ -312,6 +316,54 @@ def _extract_aiff_metadata(content: bytes) -> str:
         return ""
     text = (
         f"format=AIFF; channels={channels}; sample_rate={sample_rate}; "
+        f"sample_width={sample_width}; frames={frame_count}; "
+        f"duration_seconds={duration:.6f}"
+    )
+    return text[:_AUDIO_METADATA_CHARS]
+
+
+def _au_payload_length(content: bytes) -> int | None:
+    """Return the remaining AU payload length after checking its header bounds."""
+    if len(content) < 24 or content[:4] != b".snd":
+        return None
+    data_offset = int.from_bytes(content[4:8], "big")
+    if data_offset < 24 or data_offset > len(content):
+        return None
+    data_size = int.from_bytes(content[8:12], "big")
+    payload_length = len(content) - data_offset
+    if data_size != _AU_UNKNOWN_SIZE and data_size != payload_length:
+        return None
+    return payload_length
+
+
+def _extract_au_metadata(content: bytes) -> str:
+    """Return bounded AU facts using stored rather than decoded sample widths."""
+    payload_length = _au_payload_length(content)
+    if payload_length is None:
+        return ""
+    encoding = int.from_bytes(content[12:16], "big")
+    sample_width = _AU_SAMPLE_WIDTHS.get(encoding)
+    if sample_width is None:
+        return ""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            with sunau.open(io.BytesIO(content), "rb") as reader:
+                channels = reader.getnchannels()
+                sample_rate = reader.getframerate()
+    except Exception:  # noqa: BLE001 — malformed audio keeps the safe fallback
+        return ""
+    if channels <= 0 or sample_rate <= 0:
+        return ""
+    frame_size = channels * sample_width
+    if payload_length % frame_size:
+        return ""
+    frame_count = payload_length // frame_size
+    duration = frame_count / sample_rate
+    if not math.isfinite(duration):
+        return ""
+    text = (
+        f"format=AU; channels={channels}; sample_rate={sample_rate}; "
         f"sample_width={sample_width}; frames={frame_count}; "
         f"duration_seconds={duration:.6f}"
     )
