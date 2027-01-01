@@ -187,6 +187,25 @@ def test_a_graph_without_a_seeded_registry_filters_on_facets_only() -> None:
         compile_find(None, _SCOPE, FindQuery(class_name="r4:Video"))
 
 
+def test_find_status_filter_is_bound_and_cursor_bound() -> None:
+    unfiltered = _plan()
+    proposed = _plan(status="proposed")
+    established = _plan(status="established")
+
+    assert proposed.where_sql == f"{unfiltered.where_sql} AND n.status = $6"
+    assert proposed.params == (*unfiltered.params, "proposed")
+    assert established.where_sql == f"{unfiltered.where_sql} AND n.status = $6"
+    assert established.params == (*unfiltered.params, "established")
+    cursor = encode_cursor(20, proposed.digest)
+    assert decode_cursor(cursor, proposed.digest) == 20
+    with pytest.raises(CursorError):
+        decode_cursor(cursor, established.digest)
+    with pytest.raises(CursorError):
+        decode_cursor(cursor, unfiltered.digest)
+    assert "status" in _refused(status="not_stated")
+    assert "status" in _refused(status=_HOSTILE)
+
+
 def _assert_near_plan(plan: Any) -> None:
     fragments = (
         "cr.node_id = n.node_id OR co.node_id = n.node_id",
@@ -712,6 +731,29 @@ def test_find_near_request_reaches_compiler_and_omission_is_unchanged(monkeypatc
         True,
         False,
     )
+
+
+def test_find_status_request_reaches_compiler_and_omission_is_unchanged(
+    monkeypatch: Any,
+) -> None:
+    client, plans = _route_compiler(monkeypatch)
+    url = "/umrs/knowledge/graphs/g-x/find"
+    headers = {"X-Project-ID": "p-mine"}
+
+    response = client.post(url, json={"status": "proposed"}, headers=headers)
+    assert response.status_code == 200, response.text
+    response = client.post(url, json={}, headers=headers)
+    assert response.status_code == 200, response.text
+    assert client.post(url, json={"status": "not_stated"}, headers=headers).status_code == 422
+
+    assert plans[0].params[-1] == "proposed"
+    assert "n.status = $6" in plans[0].where_sql
+    unfiltered = compile_find(
+        _CTX, GraphScope("p-mine", "g-x", False), FindQuery()
+    )
+    assert plans[1].where_sql == unfiltered.where_sql
+    assert plans[1].params == unfiltered.params
+    assert plans[1].digest == unfiltered.digest
 
 
 def test_find_near_bad_values_are_typed_before_find_sql(monkeypatch: Any) -> None:

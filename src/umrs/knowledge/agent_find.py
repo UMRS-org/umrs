@@ -100,6 +100,7 @@ def scope_sql(alias: str) -> str:
 _ROW_COLUMNS = (
     "n.node_id, n.label, n.node_type, n.node_class, n.status, n.attrs, n.invalidated_at"
 )
+_REVIEW_STATUSES = frozenset({"proposed", "established"})
 # The key and the value are jsonpath variables; the path text is constant.
 _PATH_OPS = {
     "ne": "!=",
@@ -184,6 +185,7 @@ class FindQuery:
 
     class_name: str | None = None
     node_type: str | None = None
+    status: str | None = None
     q: str | None = None
     where: tuple[Predicate, ...] = ()
     related: Related | None = None
@@ -395,6 +397,10 @@ def _basic_clauses(query: FindQuery, params: _Params) -> list[str]:
         if query.node_type not in BUCKETS:
             raise FindError("node_type is not one of the node facets")
         clauses.append(f"n.node_type = {params.add(query.node_type)}")
+    if query.status is not None:
+        if query.status not in _REVIEW_STATUSES:
+            raise FindError("status must be proposed or established")
+        clauses.append(f"n.status = {params.add(query.status)}")
     if query.q is not None:
         needle = params.add(_text(query.q, "q").lower())
         clauses.append(f"position({needle}::text in lower(n.label)) > 0")
