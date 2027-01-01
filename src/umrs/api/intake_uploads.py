@@ -66,6 +66,7 @@ from umrs.data_catalog.intake_uploads import (
 )
 
 from ..knowledge.access_scope import writable_project_for
+from ..shared.storage.project_storage import ProjectStorageUnavailable
 from ..shared.storage.s3_config import S3Config, get_s3_config
 from . import _intake_complete as complete
 from . import _intake_direct as direct
@@ -74,7 +75,7 @@ from . import _intake_parts as parts
 from . import _intake_record as record
 from . import _intake_verify as verify
 from ._scope_identity import request_caller_scope
-from .files import get_project_id, validate_key
+from .files import bucket_store, get_project_id, validate_key
 from .typed_errors import PlatformError, raise_typed
 
 logger = logging.getLogger(__name__)
@@ -164,13 +165,20 @@ def create_manifest(
             store=_get_store(),
             default_store=config,
         )
+    try:
+        config = bucket_store(None, scoped_project, config)
+    except ProjectStorageUnavailable as exc:
+        raise_typed(
+            PlatformError.projects("unavailable", "Project storage unavailable"),
+            cause=exc,
+        )
     return _create_legacy(body, scoped_project, config)
 
 
 def _create_legacy(
     body: CreateManifestRequest, scoped_project: str, config: S3Config
 ) -> dict[str, Any]:
-    """The pre-I-1 form: a project-namespaced key in the default bucket."""
+    """The pre-I-1 form: a project-namespaced key in the project's store."""
     target_key = validate_key(str(body.target_key), scoped_project)
     manifest = new_manifest(
         project_id=scoped_project,
