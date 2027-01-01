@@ -502,7 +502,7 @@ class HybridOrchestrator(OrchestratorBackend):
         elif self._authority == ExecutionAuthority.COMPOSE:
             image = kwargs.get("image", cfg.k8s_image or DEFAULT_MINI_RIVAULT_IMAGE)
         else:  # Slurm
-            image = kwargs.get("image", cfg.singularity_image)
+            image = kwargs.get("image", DEFAULT_MINI_RIVAULT_IMAGE)
 
         return LaunchSpec(
             image=image,
