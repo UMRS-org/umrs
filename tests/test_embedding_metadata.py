@@ -124,6 +124,20 @@ def test_stamp_records_model_dim_time_and_status():
     )
 
 
+def test_sync_stamp_clears_permanent_failure_record():
+    cur = _FakeCursor(rowcount=1)
+    ts = "2026-01-01T00:00:00+00:00"
+    done = stamp_embeddings_current(
+        _FakeConn(cur), ["a"], model="m", dim=8, embedded_at=ts
+    )
+    assert done == 1
+    query, params = cur.statements[0]
+    assert "metadata = COALESCE(metadata, '{}'::jsonb) - 'embed_failed'" in query
+    assert "SET embedding_model = %s, embedding_dim = %s, embedded_at = %s" in query
+    assert "embedding_status = 'current', updated_at = %s" in query
+    assert params == ("m", 8, ts, ts, ["a"])
+
+
 def test_stamp_noop_on_empty_and_validates():
     assert stamp_embeddings_current(_FakeConn(_FakeCursor()), [], model="m", dim=8) == 0
     with pytest.raises(EmbeddingMetadataError, match="dim"):
