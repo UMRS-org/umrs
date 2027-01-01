@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from umrs.knowledge.access_scope import VISIBILITY_SYSTEM, visibility_predicate
+from umrs.scopes.visibility import EVERY_ROW
 
 from .schema import CatalogObjectMeta, CatalogRegion, CatalogState
 from .scoring import CatalogHit, allowed, score_meta, token_matches, tokenize
@@ -367,6 +368,37 @@ class CatalogMetaStore:
             cur.execute(
                 self._INSERT, (*[values[column] for column in self._COLUMNS], now)
             )
+            conn.commit()
+
+    def anchor_node(self, project_id: str, s3_key: str, node_id: str) -> None:
+        """Associate an existing catalog object with an existing in-project node."""
+        canonical_project = (project_id or "").strip()
+        if not canonical_project or not s3_key or not node_id:
+            raise ValueError(
+                "project_id, s3_key and node_id are required for node anchoring"
+            )
+        # This write-time integrity check must also find a projected node that
+        # is still proposed in the caller's work scope; it returns no knowledge.
+        visible, scope_params = EVERY_ROW.rows("node")
+        with self._get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE catalog_objects AS object
+                SET node_id = %s
+                WHERE object.project_id = %s AND object.s3_key = %s
+                  AND EXISTS (
+                      SELECT 1 FROM knowledge_nodes AS node
+                      WHERE node.node_id = %s AND node.project_id = object.project_id
+                        AND {visible}
+                  )
+                """,
+                (node_id, canonical_project, s3_key, node_id, *scope_params),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                raise ValueError(
+                    "catalog object or in-project knowledge node does not exist"
+                )
             conn.commit()
 
     def upsert_region(self, region: CatalogRegion, project_id: str) -> None:
