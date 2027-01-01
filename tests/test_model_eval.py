@@ -1007,6 +1007,36 @@ def test_bench_row_rejects_non_string_prompt_and_expected(lane, field, value):
     run_one_row.assert_not_awaited()
 
 
+def test_completed_status_requires_result_identity():
+    registry = ModelEvalTaskRegistry()
+    checker = ModelEvalStatusChecker(eval_registry=registry)
+
+    async def check(progress):
+        ctx = _ctx()
+        ctx.progress = progress
+        await registry.register(ctx)
+        try:
+            return await checker.check_status(_attempt(), _job({}))
+        finally:
+            await registry.remove(ctx.attempt_id)
+
+    for result_key in ({}, {"s3_key": ""}, {"s3_key": 42}):
+        progress = {"status": "completed", "pass_count": 8, **result_key}
+        result = asyncio.run(check(progress))
+        assert result.status == "failed"
+        assert "non-empty string s3_key" in result.exit_reason
+
+    progress = {
+        "status": "completed",
+        "pass_count": 8,
+        "fail_count": 2,
+        "s3_key": "jobs/job-e1/attempt_1/eval_results.jsonl",
+    }
+    result = asyncio.run(check(progress))
+    assert result.status == "succeeded"
+    assert result.metrics == progress
+
+
 class TestStatusChecker:
     def test_unknown_stays_running(self):
         asyncio.run(get_eval_registry().remove("att-e1"))

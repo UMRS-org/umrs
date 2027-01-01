@@ -510,6 +510,15 @@ class ModelEvalStatusChecker(BackendStatusChecker):
     def job_type(self) -> JobType:
         return JobType.MODEL_EVAL
 
+    @staticmethod
+    def _completed_result(progress: dict[str, Any]) -> AttemptCheckResult:
+        s3_key = progress.get("s3_key")
+        if not isinstance(s3_key, str) or not s3_key:
+            return AttemptCheckResult.failed(
+                "completed status requires a non-empty string s3_key"
+            )
+        return AttemptCheckResult.succeeded(metrics=dict(progress))
+
     async def check_status(
         self,
         attempt: JobAttempt,
@@ -522,8 +531,7 @@ class ModelEvalStatusChecker(BackendStatusChecker):
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")
         if state == "completed":
-            metrics = dict(progress)
-            return AttemptCheckResult.succeeded(metrics=metrics)
+            return self._completed_result(progress)
         if state == "cancelled":
             metrics = dict(progress)
             reason = progress.get("cancel_reason", "")
