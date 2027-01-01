@@ -319,6 +319,41 @@ def test_the_lane_writes_the_credential_beside_the_job_and_nowhere_else(tmp_path
     assert cluster.helper_verbs()[3:6] == ["put", "put", "put"]  # input.pkl, endpoint.json, job
 
 
+def test_a_job_of_the_platforms_account_gets_the_sites_key(tmp_path, monkeypatch):
+    """Live 2027-01-02: a step reached a site model and was refused with 401."""
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-site-0123456789abcdef")
+    monkeypatch.delenv("GATEWAY_LITELLM_SERVICE_KEY", raising=False)
+    handover = _handover(api_key="", headers={}, uses_site_key=True)
+    _cluster, wd = _lane_run(tmp_path, monkeypatch, {EXECUTOR_ENDPOINT_METADATA_KEY: handover})
+    blob = json.loads((wd / "endpoint.json").read_text())
+    assert blob == {"headers": {"Authorization": "Bearer sk-site-0123456789abcdef"}}
+    assert b"sk-site" not in (wd / "input.pkl").read_bytes()
+    assert "sk-site" not in (wd / "job.sbatch").read_text()
+
+
+@pytest.mark.parametrize("gated, flag", [(object(), True), (None, False)])
+def test_no_other_job_gets_the_sites_key(tmp_path, monkeypatch, gated, flag):
+    """A person's own account can read its job's files; and only a site
+    endpoint takes the site's key."""
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-site-0123456789abcdef")
+    ex = make_cluster(tmp_path, monkeypatch).executor()
+    ex.bind_run(RUN, gated=gated)
+    handover = _handover(api_key="", headers={}, uses_site_key=flag)
+    ctx = _step_ctx(tmp_path, {EXECUTOR_ENDPOINT_METADATA_KEY: handover})
+    _forward, blob = ex._endpoint(ctx)
+    assert json.loads(blob) == {"headers": {}}
+
+
+def test_the_runner_names_a_site_endpoint_and_never_its_key(monkeypatch):
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-site-0123456789abcdef")
+    metadata: dict = {}
+    wr._bind_step_endpoint(
+        _SocketLane(), metadata, _decision(api_key=None, headers={}, uses_site_key=True)
+    )
+    handed = metadata[EXECUTOR_ENDPOINT_METADATA_KEY]
+    assert handed["uses_site_key"] is True and handed["api_key"] == ""
+
+
 def test_a_step_without_a_routed_endpoint_gets_no_credential_file(tmp_path, monkeypatch):
     _cluster, wd = _lane_run(tmp_path, monkeypatch, {})
     assert not (wd / "endpoint.json").exists()

@@ -70,6 +70,7 @@ from umrs.jobs.cancel_record import (
     opened,
 )
 from umrs.jobs.hpc_script_cancel import FOLLOW_UP_MAX_AGE
+from umrs.knowledge.llm_chat import resolve_service_key
 from umrs.orchestrator import partition_choice as pc
 from umrs.orchestrator.ssh_control import SSHControlConfig, SSHControlManager
 from umrs.pipeline_sdk.step import StepContext, StepResult
@@ -1015,11 +1016,22 @@ class RemoteSlurmStepExecutor(SlurmStepExecutor):
             self.endpoint_max_total_bytes,
         )
         try:
-            return _endpoint_spec(raw, caps)
+            return _endpoint_spec(self._with_site_key(ctx, raw), caps)
         except (TypeError, ValueError) as exc:
             raise StepExecutionError(
                 "setup", f"the step's routed endpoint cannot be forwarded: {exc}"
             ) from exc
+
+    def _with_site_key(self, ctx: StepContext, raw: Any) -> Any:
+        """*raw* with the site's key when its endpoint takes that key and the
+        job runs as the platform's own account. A person's own account can
+        read its job's files, so such a job never gets the site's key (the
+        gated lane refuses the platform's keys for the same reason)."""
+        if not isinstance(raw, dict) or not raw.get("uses_site_key"):
+            return raw
+        if raw.get("api_key") or self._gated(ctx) is not None:
+            return raw
+        return {**raw, "api_key": resolve_service_key() or ""}
 
     def _job_seconds(self, ctx: StepContext) -> int:
         """``--time``: the least of the site's ``time_limit``, the step's
