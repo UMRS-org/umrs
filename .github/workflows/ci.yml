@@ -335,6 +335,12 @@ jobs:
           pip install pytest==9.1.1 pytest-asyncio==1.4.0 pytest-xdist==3.8.0 \
             kubernetes shellcheck-py==0.11.0.1 ruff==0.16.6
           pip check
+      - name: Take ffmpeg from the image the servers ship
+        run: |
+          image="$(sed -n 's/^COPY --from=\(.*static-ffmpeg[^ ]*\) \/ffmpeg .*/\1/p' docker/Dockerfile.server)"
+          id="$(docker create "$image")"
+          for tool in ffmpeg ffprobe; do sudo docker cp "$id:/$tool" /usr/local/bin/; done
+          docker rm "$id" && ffmpeg -hide_banner -version | head -1
       - name: Assert every R4 distribution and import root is absent
         run: |
           python - <<'PY' | tee "$RUNNER_TEMP/core-no-r4.txt"

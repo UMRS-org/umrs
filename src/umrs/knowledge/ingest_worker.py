@@ -19,6 +19,9 @@ bundled in the image its path there (``/opt/umrs/models/...``, no mount).
      "labels": ["..."], "threshold": 0.5}
     -> {"candidates": [[{"text", "label", "score"}, ...], ...]}
 
+    {"op": "clips", "modality": "audio" | "video", "data_b64": "<base64>"}
+    -> ``media_clips.answer``
+
 Any failure: ``{"error": "<message>"}`` with exit status 1.
 """
 
@@ -58,9 +61,16 @@ def _tag(request: dict[str, Any]) -> dict[str, Any]:
     return {"candidates": candidates}
 
 
+def _clips(request: dict[str, Any]) -> dict[str, Any]:
+    from .media_clips import answer
+
+    return answer(request)
+
+
 _OPS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "parse": _parse,
     "tag": _tag,
+    "clips": _clips,
 }
 
 

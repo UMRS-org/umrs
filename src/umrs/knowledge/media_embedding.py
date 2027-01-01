@@ -32,7 +32,7 @@ from typing import Any
 STAGE = "knowledge_media_embedding"
 ROLE = "embedding"
 #: The modalities the ingest lane encodes.
-SERVED_MODALITIES = frozenset({"image"})
+SERVED_MODALITIES = frozenset({"image", "audio", "video"})
 #: The largest object sent: base64 grows it by a third, and the serving
 #: node's nginx takes a body of 64 MiB.
 MAX_MEDIA_BYTES = 32 * 1024 * 1024
@@ -75,15 +75,9 @@ def image_mime(content: bytes) -> str | None:
     )
 
 
-def _image_message(content: bytes) -> list[dict[str, Any]]:
-    mime = image_mime(content)
-    if mime is None:
-        raise MediaEncoderError(
-            "image format not supported (PNG, JPEG, WebP, GIF, BMP or TIFF)",
-            permanent=True,
-        )
+def _message(modality: str, content: bytes, mime: str) -> list[dict[str, Any]]:
     uri = f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
-    part = {"type": "image_url", "image_url": {"url": uri}}
+    part = {"type": f"{modality}_url", f"{modality}_url": {"url": uri}}
     return [{"role": "user", "content": [part]}]
 
 
@@ -103,7 +97,17 @@ class MediaEncoder:
     api_key: str | None = None
 
     def encode_image(self, content: bytes) -> list[float]:
-        return self._embed(_image_message(content), 1, MEDIA_TIMEOUT_S)[0]
+        mime = image_mime(content)
+        if mime is None:
+            raise MediaEncoderError(
+                "image format not supported (PNG, JPEG, WebP, GIF, BMP or TIFF)",
+                permanent=True,
+            )
+        return self._embed(_message("image", content, mime), 1, MEDIA_TIMEOUT_S)[0]
+
+    def encode_clip(self, modality: str, content: bytes, mime: str) -> list[float]:
+        """One ``audio`` or ``video`` clip (``media_clips``)."""
+        return self._embed(_message(modality, content, mime), 1, MEDIA_TIMEOUT_S)[0]
 
     def encode_queries(
         self, texts: Sequence[str], prefix: str = ""
