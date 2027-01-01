@@ -113,6 +113,58 @@ def test_mp4_and_audio_magic_bytes_without_suffix(content, expected):
     assert detect_modality("payload", content) == expected
 
 
+def test_ogg_theora_is_video_without_filename_hint():
+    content = (
+        b"OggS\x00\x02"
+        + b"\x00" * 20
+        + b"\x01\x2a"
+        + b"\x80theora"
+        + b"\x00" * 35
+    )
+    assert detect_modality("payload", content) == "video"
+
+
+def test_ogg_vorbis_remains_audio():
+    content = (
+        b"OggS\x00\x02"
+        + b"\x00" * 20
+        + b"\x01\x1e"
+        + b"\x01vorbis"
+        + b"\x00" * 23
+    )
+    assert detect_modality("payload", content) == "audio"
+
+
+def test_ogg_vorbis_comment_cannot_impersonate_theora():
+    identification_page = (
+        b"OggS\x00\x02"
+        + b"\x00" * 20
+        + b"\x01\x1e"
+        + b"\x01vorbis"
+        + b"\x00" * 23
+    )
+    vendor = b"vendor"
+    comment = "TITLE=\u0080theora".encode()
+    comment_packet = (
+        b"\x03vorbis"
+        + len(vendor).to_bytes(4, "little")
+        + vendor
+        + (1).to_bytes(4, "little")
+        + len(comment).to_bytes(4, "little")
+        + comment
+        + b"\x01"
+    )
+    comment_page = (
+        b"OggS\x00\x00"
+        + b"\x00" * 20
+        + b"\x01"
+        + bytes([len(comment_packet)])
+        + comment_packet
+    )
+
+    assert detect_modality("payload", identification_page + comment_page) == "audio"
+
+
 @pytest.mark.parametrize(
     "content",
     [
