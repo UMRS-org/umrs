@@ -270,7 +270,11 @@ def test_audit_auth_weighting_does_not_change_gateway_row_counting() -> None:
     assert audit_rule is not None and edge_rule is not None
     audit_sql, audit_params = build_query(audit_rule, now=10_000.0)
     assert "ts < %s" in audit_sql
-    weighted = "SUM(COALESCE((details->>'count')::int, 1))"
+    weighted = (
+        "SUM(CASE WHEN details->>'count' ~ '^[0-9]{1,10}$' "
+        "THEN CASE WHEN (details->>'count')::bigint BETWEEN 1 AND 2147483647 "
+        "THEN (details->>'count')::int ELSE 1 END ELSE 1 END)"
+    )
     assert (
         f"{weighted} AS n" in audit_sql,
         f"HAVING {weighted} >= %s" in audit_sql,
@@ -285,6 +289,21 @@ def test_audit_auth_weighting_does_not_change_gateway_row_counting() -> None:
         "SUM(" not in edge_sql,
         edge_params[-1],
     ) == (True, True, True, 30)
+
+
+def test_weighted_burst_handles_malformed_count_without_sql_failure() -> None:
+    """Malformed, non-positive and oversized counts use the unit fallback."""
+    rule = load_rule_pack().get("auth-failure-burst-surface")
+    assert rule is not None
+    sql, _params = build_query(rule, now=10_000.0)
+
+    # The first CASE prevents a cast of non-digits or an overlong value. The
+    # nested range check happens before the int cast, so zero, negatives and
+    # values above signed-int range all take an ELSE 1 branch (NULL included).
+    assert "SUM(CASE WHEN details->>'count' ~ '^[0-9]{1,10}$'" in sql
+    assert "THEN CASE WHEN (details->>'count')::bigint BETWEEN 1 AND 2147483647" in sql
+    assert "THEN (details->>'count')::int ELSE 1 END ELSE 1 END)" in sql
+    assert "SUM(COALESCE((details->>'count')::int, 1))" not in sql
 
 
 def test_autocommit_connection_is_refused() -> None:

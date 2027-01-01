@@ -122,10 +122,17 @@ def _count_expr(rule: Rule) -> str:
 
     This fixed expression is selected solely by the validated source/event,
     never by rule text. HTTP auth rows and other event families have no
-    ``details.count`` and retain the legacy unit weight through ``COALESCE``.
+    ``details.count`` and retain the legacy unit weight through ``ELSE 1``.
+    The nested CASE keeps the cast behind a digit and length guard: a bounded
+    bigint conversion then rejects zero, negative and signed-int-overflowing
+    values without allowing malformed telemetry to abort the query.
     """
     if rule.source == "audit_events" and "auth.failed" in rule.events:
-        return "SUM(COALESCE((details->>'count')::int, 1))"
+        return (
+            "SUM(CASE WHEN details->>'count' ~ '^[0-9]{1,10}$' "
+            "THEN CASE WHEN (details->>'count')::bigint BETWEEN 1 AND 2147483647 "
+            "THEN (details->>'count')::int ELSE 1 END ELSE 1 END)"
+        )
     return "COUNT(*)"
 
 
