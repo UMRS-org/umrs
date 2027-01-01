@@ -2474,6 +2474,13 @@ class CertificationRecordRequest(BaseModel):
     smoke_test_duration_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     smoke_test_output_hash: str = ""
 
+    @field_validator("launcher_fingerprint")
+    @classmethod
+    def _launcher_fingerprint_is_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("launcher_fingerprint must not be blank")
+        return value
+
     @field_validator("smoke_test_duration_ms", mode="before")
     @classmethod
     def _smoke_test_duration_is_finite(cls, value: Any) -> Any:
