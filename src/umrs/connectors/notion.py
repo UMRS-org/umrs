@@ -168,6 +168,18 @@ def _resume_pagination(
     return last_sync, {pending_cursor} if pending_cursor else set()
 
 
+def _search_resume(
+    checkpoint: SyncCheckpoint | None, body: dict[str, Any]
+) -> tuple[datetime | None, set[str]]:
+    last_sync, seen_cursors = _resume_pagination(checkpoint, _SEARCH_CURSOR_KEY, body)
+    metadata = checkpoint.metadata if checkpoint else {}
+    if metadata.get(_BLOCK_PAGE_ID_KEY) and metadata.get(_BLOCK_CURSOR_KEY):
+        # Refetch the capped result with its original admission window; the
+        # runner has advanced last_sync since the previous attempt.
+        last_sync = None
+    return last_sync, seen_cursors
+
+
 class NotionConnector(Connector):
     """Fetches pages from a Notion workspace.
 
@@ -221,9 +233,7 @@ class NotionConnector(Connector):
     ) -> Iterator[Document]:
         """Search all pages accessible to the integration."""
         body: dict[str, Any] = {"filter": {"value": "page", "property": "object"}}
-        last_sync, seen_cursors = _resume_pagination(
-            checkpoint, _SEARCH_CURSOR_KEY, body
-        )
+        last_sync, seen_cursors = _search_resume(checkpoint, body)
         if last_sync:
             body["sort"] = {
                 "direction": "descending",
@@ -241,9 +251,16 @@ class NotionConnector(Connector):
                 if _is_stale(last_edited, last_sync):
                     checkpoint_reached = True
                     continue
-                doc = self._page_to_doc(page, token, max_pages)
+                doc = self._page_to_doc(page, token, max_pages, checkpoint)
                 if doc:
                     yield doc
+                elif self._search_page_capped(checkpoint, page.get("id")):
+                    # Leave before saving the next listing cursor: the next
+                    # run must repeat this exact search request.
+                    _set_pending_cursor(
+                        checkpoint, _SEARCH_CURSOR_KEY, body.get("start_cursor")
+                    )
+                    return
 
             # Descending edit times make every later result stale too. The
             # whole boundary page has still been processed before stopping.
@@ -254,6 +271,17 @@ class NotionConnector(Connector):
             if next_cursor is None:
                 break
             body["start_cursor"] = next_cursor
+
+    @staticmethod
+    def _search_page_capped(
+        checkpoint: SyncCheckpoint | None, page_id: Any
+    ) -> bool:
+        metadata = checkpoint.metadata if checkpoint else {}
+        return bool(
+            page_id
+            and metadata.get(_BLOCK_PAGE_ID_KEY) == page_id
+            and metadata.get(_BLOCK_CURSOR_KEY)
+        )
 
     def _fetch_database(
         self,
