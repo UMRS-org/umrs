@@ -47,6 +47,21 @@ def _page(page_id: str, last_edited_time: str) -> dict[str, Any]:
     }
 
 
+def _block_response(
+    text: str, next_cursor: str | None = None, has_more: bool = False
+) -> dict[str, Any]:
+    return {
+        "results": [
+            {
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"plain_text": text}]},
+            }
+        ],
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }
+
+
 def _responses(
     cursor: str,
 ) -> list[dict[str, Any]]:
@@ -714,6 +729,143 @@ def test_notion_block_children_respect_max_pages(
     assert documents[0].content == "First block"
     assert len(block_calls) == 1
     assert "start_cursor" not in block_calls[0][1]
+
+
+def test_block_content_checkpoint_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    checkpoint = SyncCheckpoint(connector_name="notion-test")
+    page = _page("page-id", _NEW_EDIT)
+    block_calls = _install_fake_block_api(
+        monkeypatch,
+        connector,
+        [
+            _block_response("one", "block-cursor", True),
+            _block_response("two"),
+        ],
+    )
+
+    assert connector._page_to_doc(page, "token", 1, checkpoint) is None
+    assert checkpoint.metadata == {
+        "block_page_id": "page-id",
+        "block_next_cursor": "block-cursor",
+        "block_text": "one",
+    }
+
+    document = connector._page_to_doc(page, "token", 1, checkpoint)
+
+    assert document is not None
+    assert document.content == "one\ntwo"
+    assert [params for _, params in block_calls] == [
+        {},
+        {"start_cursor": "block-cursor"},
+    ]
+    assert all(
+        checkpoint.metadata[key] is None
+        for key in ("block_page_id", "block_next_cursor", "block_text")
+    )
+
+
+def test_block_content_checkpoint_preserves_opaque_text_and_other_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    page = _page("page-id", _NEW_EDIT)
+    checkpoint = SyncCheckpoint(
+        connector_name="notion-test",
+        metadata={
+            "block_page_id": "page-id",
+            "block_next_cursor": "saved-cursor",
+            "block_text": "one\n\nthree",
+        },
+    )
+    block_calls = _install_fake_block_api(
+        monkeypatch, connector, [_block_response("four")]
+    )
+
+    document = connector._page_to_doc(page, "token", 1, checkpoint)
+
+    assert document is not None
+    assert document.content == "one\n\nthree\nfour"
+    assert block_calls[0][1] == {"start_cursor": "saved-cursor"}
+
+    checkpoint.metadata.update(
+        {
+            "block_page_id": "other-page",
+            "block_next_cursor": "other-cursor",
+            "block_text": "other text",
+        }
+    )
+    other_calls = _install_fake_block_api(
+        monkeypatch, connector, [_block_response("new text")]
+    )
+
+    other_document = connector._page_to_doc(page, "token", 1, checkpoint)
+
+    assert other_document is not None
+    assert other_document.content == "new text"
+    assert other_calls[0][1] == {}
+    assert checkpoint.metadata["block_next_cursor"] == "other-cursor"
+    assert checkpoint.metadata["block_text"] == "other text"
+
+
+def test_block_content_checkpoint_repeated_cursor_clears_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    checkpoint = SyncCheckpoint(
+        connector_name="notion-test",
+        metadata={
+            "block_page_id": "page-id",
+            "block_next_cursor": "used-cursor",
+            "block_text": "one",
+        },
+    )
+    block_calls = _install_fake_block_api(
+        monkeypatch,
+        connector,
+        [_block_response("two", "used-cursor", True)],
+    )
+
+    document = connector._page_to_doc(
+        _page("page-id", _NEW_EDIT), "token", 1, checkpoint
+    )
+
+    assert document is not None
+    assert document.content == "one\ntwo"
+    assert len(block_calls) == 1
+    assert all(
+        checkpoint.metadata[key] is None
+        for key in ("block_page_id", "block_next_cursor", "block_text")
+    )
+
+
+def test_block_content_checkpoint_ignores_malformed_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connector = NotionConnector()
+    checkpoint = SyncCheckpoint(connector_name="notion-test")
+    checkpoint.metadata = {
+        "block_page_id": "page-id",
+        "block_next_cursor": {"not": "a cursor"},
+        "block_text": ["not", "text"],
+    }
+    block_calls = _install_fake_block_api(
+        monkeypatch, connector, [_block_response("fresh")]
+    )
+
+    document = connector._page_to_doc(
+        _page("page-id", _NEW_EDIT), "token", 1, checkpoint
+    )
+
+    assert document is not None
+    assert document.content == "fresh"
+    assert block_calls[0][1] == {}
+    assert all(
+        checkpoint.metadata[key] is None
+        for key in ("block_page_id", "block_next_cursor", "block_text")
+    )
 
 
 @pytest.mark.parametrize("database_id", [None, "database-id"])
