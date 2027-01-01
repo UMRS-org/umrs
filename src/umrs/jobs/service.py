@@ -129,6 +129,7 @@ class JobService:
         scheduler_interval: float = 1.0,
         monitor_interval: float = 5.0,
         job_store: JobStore | None = None,
+        site_name: str | None = None,
     ):
         """
         Initialize JobService.
@@ -138,10 +139,12 @@ class JobService:
             scheduler_interval: Scheduler poll interval in seconds
             monitor_interval: Monitor poll interval in seconds
             job_store: Existing process-bound store shared with API/extensions
+            site_name: Venue for the store; defaults to the configured site name
         """
         self.db_pool = db_pool
         self.scheduler_interval = scheduler_interval
         self.monitor_interval = monitor_interval
+        self.site_name = site_name
 
         # An injected store already owns the process's crash-detection identity.
         self.instance_id = (
@@ -208,7 +211,9 @@ class JobService:
         # happen on the site itself).
         # (JobStore takes the site name itself: configured_site_name.)
         if self._job_store is None:
-            self._job_store = JobStore(self.db_pool, self.instance_id)
+            self._job_store = JobStore(
+                self.db_pool, self.instance_id, site_name=self.site_name
+            )
         self._job_store.unclaimable_job_types = self._unclaimable_job_types
 
         # WP-06 r2 leg-c + WP-10 r2 venue-pin enrichment prerequisite: attach a

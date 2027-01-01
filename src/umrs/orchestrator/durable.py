@@ -116,6 +116,7 @@ class DurableOrchestrationService:
         scheduler_interval: float = 1.0,
         monitor_interval: float = 5.0,
         job_store=None,
+        venue_names: list[str] | None = None,
     ):
         """
         Initialize DurableOrchestrationService.
@@ -126,11 +127,14 @@ class DurableOrchestrationService:
             scheduler_interval: Scheduler poll interval
             monitor_interval: Monitor poll interval
             job_store: Existing pool-bound store shared with API and extensions
+            venue_names: Venues to run, with the first retaining the primary facade
         """
         self.db_pool = db_pool
         self._orchestration_service = orchestration_service
         self._boot_job_store = job_store
+        self._venue_names = list(venue_names or [])
         self._job_service: JobService | None = None
+        self._job_services: list[JobService] = []
         self._model_store_conn = None
         self._scheduler_interval = scheduler_interval
         self._monitor_interval = monitor_interval
@@ -173,13 +177,9 @@ class DurableOrchestrationService:
         finally:
             self.db_pool.putconn(conn)
 
-        # Initialize JobService
-        self._job_service = JobService(
-            db_pool=self.db_pool,
-            scheduler_interval=self._scheduler_interval,
-            monitor_interval=self._monitor_interval,
-            job_store=self._boot_job_store,
-        )
+        # Keep the first lane as the existing API facade and process singleton.
+        self._job_services = self._make_job_services()
+        self._job_service = self._job_services[0]
         from umrs.jobs.service import set_job_service
 
         set_job_service(self._job_service)
@@ -240,26 +240,54 @@ class DurableOrchestrationService:
             extension_context=extension_context,
             db_pool=self.db_pool,
         )
-        self._job_service.set_backend_factory(backend_factory)
-        self._job_service.set_unclaimable_job_types(frozenset())
+        for job_service in self._job_services:
+            job_service.set_backend_factory(backend_factory)
+            job_service.set_unclaimable_job_types(frozenset())
+            # A checker reads in-process research-loop drivers through its instance
+            # id, so each independently claiming lane needs its own checker.
+            self._set_status_checker(
+                job_service, orch, session_store, session_gc_backend, lanes
+            )
 
-        # Create status checker that uses readiness poller
+        # Start every lane (reconciliation, scheduler, monitor).
+        for job_service in self._job_services:
+            await job_service.startup()
+
+        self._started = True
+        logger.info("DurableOrchestrationService started")
+
+    @staticmethod
+    def _set_status_checker(
+        job_service: JobService,
+        orch: OrchestrationService,
+        session_store,
+        session_gc_backend,
+        lanes: dict[str, tuple[Any, Any]],
+    ) -> None:
         status_checker = create_status_checker(
             readiness_poller=orch.readiness_poller,
             registry=orch.registry,
             orchestrator=orch.backend,
-            instance_id=self._job_service.instance_id,
+            instance_id=job_service.instance_id,
             session_store=session_store,
             session_gc_backend=session_gc_backend,
             extension_checkers={v: lane[1] for v, lane in lanes.items()},
         )
-        self._job_service.set_status_checker(status_checker)
+        job_service.set_status_checker(status_checker)
 
-        # Start JobService (runs reconciliation, scheduler, monitor)
-        await self._job_service.startup()
-
-        self._started = True
-        logger.info("DurableOrchestrationService started")
+    def _make_job_services(self) -> list[JobService]:
+        """Build the primary facade first, then its venue-scoped peers."""
+        services = []
+        for index, venue in enumerate(self._venue_names or [None]):
+            service = JobService(
+                db_pool=self.db_pool,
+                scheduler_interval=self._scheduler_interval,
+                monitor_interval=self._monitor_interval,
+                job_store=self._boot_job_store if index == 0 else None,
+                site_name=venue,
+            )
+            services.append(service)
+        return services
 
     async def shutdown(self, timeout: float = 10.0) -> None:
         """
@@ -270,8 +298,9 @@ class DurableOrchestrationService:
 
         logger.info("Shutting down DurableOrchestrationService")
 
-        if self._job_service:
-            await self._job_service.shutdown(timeout)
+        for job_service in self._job_services:
+            await job_service.shutdown(timeout)
+        if self._job_services:
             from umrs.jobs.service import set_job_service
 
             set_job_service(None)
