@@ -399,6 +399,202 @@ def test_slack_capped_sync_resumes_history_cursor(monkeypatch):
     assert calls[3]["oldest"] == "1700000003.000003"
 
 
+def test_slack_capped_sync_resumes_partial_history_page(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=False, max_messages=2)
+    store = InMemorySyncStateStore()
+    runner = ConnectorSyncRunner(store)
+    original_oldest = "100.000000"
+    store.put(
+        SyncStateRecord(
+            name=config.name,
+            connector_type=config.connector_type.value,
+            cursor=original_oldest,
+        )
+    )
+    calls = []
+    ingested = []
+    first_page = {
+        "messages": [
+            {"ts": "105.000000", "user": "u5", "text": "newest"},
+            {"ts": "104.000000", "user": "u4", "text": "second"},
+            {"ts": "103.000000", "user": "u3", "text": "third"},
+            {"ts": "102.000000", "user": "u2", "text": "fourth"},
+        ],
+        "has_more": True,
+        "response_metadata": {"next_cursor": "history-page-2"},
+    }
+    pages = {
+        original_oldest: first_page,
+        "": first_page,
+        "history-page-2": {
+            "messages": [
+                {"ts": "102.000000", "user": "u2", "text": "fourth"},
+                {"ts": "101.000000", "user": "u1", "text": "oldest"},
+            ],
+            "has_more": False,
+        },
+    }
+    monkeypatch.setattr(connector, "_api_get", _fake_capped_history_api(pages, calls))
+
+    for _ in range(3):
+        runner.run(connector, config, ingest=ingested.append)
+
+    assert [doc.content for doc in ingested] == [
+        "newest",
+        "second",
+        "third",
+        "fourth",
+        "oldest",
+    ]
+    assert calls == [
+        {"channel": "C1", "limit": "100", "oldest": original_oldest},
+        {"channel": "C1", "limit": "100", "oldest": original_oldest},
+        {
+            "channel": "C1",
+            "limit": "100",
+            "oldest": original_oldest,
+            "cursor": "history-page-2",
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected_offset"),
+    [
+        ({"history_offset": {"C1": "bad"}}, 0),
+        ({"history_offset": {"C1": True}}, 0),
+        ({"history_offset": {"C1": -1}}, 0),
+        ({"history_offset": {"C1": 99}}, 0),
+        (
+            {
+                "history_cursor": {"C1": "other-page"},
+                "history_oldest": {"C1": "100.000000"},
+                "history_offset": {"C1": 1},
+            },
+            1,
+        ),
+        (
+            {
+                "history_cursor": {"C1": "other-page"},
+                "history_oldest": {"C1": "different-oldest"},
+                "history_offset": {"C1": 1},
+            },
+            1,
+        ),
+        (
+            {
+                "history_cursor": {"C1": ""},
+                "history_oldest": {"C1": "100.000000"},
+                "history_offset": {"C1": 1},
+            },
+            1,
+        ),
+        (
+            {
+                "history_oldest": {"C1": "different-oldest"},
+                "history_offset": {"C1": 1},
+            },
+            0,
+        ),
+        ({"history_oldest": {"C1": "100.000000"}, "history_offset": {"C1": 1}}, 0),
+        (
+            {
+                "history_cursor": {"C1": 123},
+                "history_oldest": {"C1": "100.000000"},
+                "history_offset": {"C1": 1},
+            },
+            0,
+        ),
+        (
+            {
+                "history_cursor": {"C1": ""},
+                "history_oldest": {"C1": None},
+                "history_offset": {"C1": 1},
+            },
+            0,
+        ),
+    ],
+)
+def test_slack_history_offset_requires_matching_page_position(
+    monkeypatch, metadata, expected_offset
+):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=False, max_messages=1)
+    checkpoint = SyncCheckpoint(
+        connector_name=config.name,
+        cursor="100.000000",
+        metadata=metadata,
+    )
+    calls = []
+    page = {
+        "messages": [
+            {"ts": "102.000000", "user": "u2", "text": "newest"},
+            {"ts": "101.000000", "user": "u1", "text": "oldest"},
+        ],
+        "has_more": False,
+    }
+    pages = {
+        "": page,
+        "100.000000": page,
+        "different-oldest": page,
+        "other-page": page,
+    }
+    monkeypatch.setattr(connector, "_api_get", _fake_capped_history_api(pages, calls))
+
+    documents = list(connector.fetch(config, checkpoint))
+
+    assert documents[0].content == ("oldest" if expected_offset else "newest")
+    assert checkpoint.metadata["history_offset"] == (
+        {} if expected_offset else {"C1": 1}
+    )
+
+
+def test_slack_threaded_fetch_ignores_non_threaded_history_offset(monkeypatch):
+    connector = SlackConnector()
+    config = _config()
+    config.settings.update(channels=["C1"], include_threads=True, max_messages=2)
+    checkpoint = SyncCheckpoint(
+        connector_name=config.name,
+        cursor="100.000000",
+        metadata={
+            "history_cursor": {"C1": ""},
+            "history_oldest": {"C1": "100.000000"},
+            "history_offset": {"C1": 1},
+        },
+    )
+    parent = {
+        "ts": "102.000000",
+        "thread_ts": "102.000000",
+        "reply_count": 1,
+        "user": "u1",
+        "text": "root",
+    }
+    reply = {"ts": "103.000000", "user": "u2", "text": "reply"}
+    calls = []
+
+    def _api_get(url, _token, params):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, dict(params)))
+        if endpoint == "conversations.replies":
+            return {"messages": [parent, reply], "has_more": False}
+        return {
+            "messages": [parent, {"ts": "101.000000", "user": "u3", "text": "older"}],
+            "has_more": False,
+        }
+
+    monkeypatch.setattr(connector, "_api_get", _api_get)
+
+    documents = list(connector.fetch(config, checkpoint))
+
+    assert [doc.content for doc in documents] == ["root", "reply"]
+    assert calls[0][0] == "conversations.history"
+    assert calls[1][0] == "conversations.replies"
+    assert checkpoint.metadata["history_offset"] == {}
+
+
 def test_slack_repeated_history_cursor_preserves_resume_position(monkeypatch):
     connector = SlackConnector()
     config = _config()
