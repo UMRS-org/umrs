@@ -557,6 +557,35 @@ class TestStatusChecker:
         assert result.metrics["rows_ok"] == 3
 
 
+def test_completed_status_requires_result_identity():
+    registry = BatchTaskRegistry()
+    checker = BatchInferStatusChecker(batch_registry=registry)
+
+    async def check(progress):
+        ctx = _ctx()
+        ctx.progress = progress
+        await registry.register(ctx)
+        try:
+            return await checker.check_status(_attempt(), _job({}))
+        finally:
+            await registry.remove(ctx.attempt_id)
+
+    for result_key in ({}, {"s3_key": ""}, {"s3_key": 42}):
+        progress = {"status": "completed", "rows_ok": 3, **result_key}
+        result = asyncio.run(check(progress))
+        assert result.status == "failed"
+        assert "non-empty string s3_key" in result.exit_reason
+
+    progress = {
+        "status": "completed",
+        "rows_ok": 3,
+        "s3_key": "jobs/job-b1/attempt_1/results.jsonl",
+    }
+    result = asyncio.run(check(progress))
+    assert result.status == "succeeded"
+    assert result.metrics == progress
+
+
 def test_failed_status_preserves_progress_metrics():
     registry = BatchTaskRegistry()
     ctx = _ctx()
