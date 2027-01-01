@@ -989,11 +989,15 @@ async def stop_instance(request: Request, instance_id: str) -> dict[str, str]:
         job = await asyncio.to_thread(
             mcp_instances.project_instance, store, project, instance_id
         )
+        await asyncio.to_thread(_cancel_instance, store, job)
     except mcp_instances.InstanceNotFound:
         raise_typed(
             PlatformError.mcp("not_found", f"Instance not found: {instance_id}")
         )
-    await asyncio.to_thread(_cancel_instance, store, job)
+    except Exception as exc:  # noqa: BLE001 - lifecycle store failures fail closed
+        raise_typed(
+            PlatformError.mcp("unavailable", "Job store not available"), cause=exc
+        )
 
     from .audit_events import emit_audit
 
@@ -1034,6 +1038,10 @@ async def restart_instance(request: Request, instance_id: str) -> dict[str, str]
                 "restart to finish before retrying.",
             ),
             cause=exc,
+        )
+    except Exception as exc:  # noqa: BLE001 - lifecycle store failures fail closed
+        raise_typed(
+            PlatformError.mcp("unavailable", "Job store not available"), cause=exc
         )
 
     from .audit_events import emit_audit
