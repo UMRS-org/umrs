@@ -11,6 +11,7 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -147,6 +148,12 @@ async def catalog_regions(
     time_start_s: float | None = Query(None),
     time_end_s: float | None = Query(None),
     bbox: str | None = Query(None, description="Bounding box as x1,y1,x2,y2"),
+    wall_start: datetime | None = Query(
+        None, description="Inclusive wall-clock interval start (ISO 8601 with timezone)"
+    ),
+    wall_end: datetime | None = Query(
+        None, description="Inclusive wall-clock interval end (ISO 8601 with timezone)"
+    ),
     project_id: str = Depends(get_project_id),
     caller: CallerScope = Depends(get_caller_scope),
 ) -> CatalogRegionsResponse:
@@ -163,6 +170,8 @@ async def catalog_regions(
             time_start_s=time_start_s,
             time_end_s=time_end_s,
             bbox=parsed_bbox,
+            wall_start=wall_start,
+            wall_end=wall_end,
         )
     except PermissionError as exc:
         raise_typed(PlatformError.catalog("forbidden", str(exc)), cause=exc)

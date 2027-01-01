@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from math import isfinite
 from typing import Any, Literal
 
@@ -9,6 +10,7 @@ from .pg_store import CatalogMetaStore
 from .schema import CatalogRegion
 from .scoring import CatalogHit, allowed, score_meta, tokenize
 from .store import get_object_range
+from .wall_clock import normalize_wall_clock_bounds
 
 ReadSource = Literal["auto", "raw", "extracted"]
 
@@ -96,11 +98,14 @@ def list_catalog_regions(
     time_start_s: float | None = None,
     time_end_s: float | None = None,
     bbox: list[float] | None = None,
+    wall_start: datetime | None = None,
+    wall_end: datetime | None = None,
 ) -> list[CatalogRegion]:
     """List one object's region anchors after the catalog object ACL check."""
     if not s3_key.startswith(f"{project_id}/"):
         raise PermissionError("access denied: object key is outside the project")
     _validate_region_filters(time_start_s, time_end_s, bbox)
+    wall_range = normalize_wall_clock_bounds(wall_start, wall_end)
     meta = meta_store.get(project_id, s3_key)
     if meta is None or not allowed(meta, project_id):
         raise PermissionError("access denied for object")
@@ -111,6 +116,8 @@ def list_catalog_regions(
         time_start_s=time_start_s,
         time_end_s=time_end_s,
         bbox=bbox,
+        wall_start=wall_range[0] if wall_range is not None else None,
+        wall_end=wall_range[1] if wall_range is not None else None,
     )
 
 
