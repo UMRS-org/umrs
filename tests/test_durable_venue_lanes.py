@@ -226,3 +226,51 @@ def test_one_venue_startup_preserves_original_exception():
 
         assert caught.value is error
         assert service.startup_errors == {"site-a": error}
+
+
+def test_shutdown_waits_for_every_venue_after_sibling_failure():
+    venues = ["site-a", "site-b", "site-c"]
+    error = RuntimeError("site-b shutdown failed")
+    service, lanes, _, _ = _start_durable_service(venues)
+    release_blocked_lane = asyncio.Event()
+    settled = []
+    primary_clear_states = []
+
+    async def block_first_lane(timeout):
+        assert timeout == 3.0
+        await release_blocked_lane.wait()
+        settled.append("site-a")
+
+    async def fail_second_lane(timeout):
+        assert timeout == 3.0
+        settled.append("site-b")
+        raise error
+
+    async def finish_last_lane(timeout):
+        assert timeout == 3.0
+        settled.append("site-c")
+        release_blocked_lane.set()
+
+    def clear_primary(job_service):
+        assert job_service is None
+        primary_clear_states.append(set(settled))
+
+    lanes[0].shutdown.side_effect = block_first_lane
+    lanes[1].shutdown.side_effect = fail_second_lane
+    lanes[2].shutdown.side_effect = finish_last_lane
+
+    async def shutdown_twice():
+        with patch("umrs.jobs.service.set_job_service", side_effect=clear_primary) as clear:
+            with pytest.raises(RuntimeError) as caught:
+                await service.shutdown(timeout=3.0)
+
+            assert caught.value is error
+            assert not service._started
+            await service.shutdown(timeout=3.0)
+            clear.assert_called_once_with(None)
+
+    asyncio.run(asyncio.wait_for(shutdown_twice(), timeout=1.0))
+
+    for lane in lanes:
+        lane.shutdown.assert_awaited_once_with(3.0)
+    assert primary_clear_states == [set(venues)]
