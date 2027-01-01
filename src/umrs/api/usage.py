@@ -302,7 +302,7 @@ def _query_billing(
         FROM llm_usage_log
         {where_clause}
         GROUP BY {group_col}
-        ORDER BY total_tokens DESC
+        ORDER BY total_tokens DESC, {group_col}
     """
 
     conn = pool.getconn()

@@ -320,6 +320,139 @@ def test_query_records_orders_ties_by_id():
     assert returned == [connection, connection]
 
 
+class _BillingCursor:
+    aggregate_columns = [
+        "request_count",
+        "total_prompt_tokens",
+        "total_completion_tokens",
+        "total_tokens",
+        "total_cached_read_tokens",
+        "total_cached_write_tokens",
+        "total_reasoning_tokens",
+        "total_audio_tokens",
+        "total_accepted_prediction_tokens",
+        "total_rejected_prediction_tokens",
+        "avg_duration_ms",
+    ]
+    aggregate_values = (1, 40, 60, 100, 0, 0, 0, 0, 0, 0, 12.5)
+
+    def __init__(self, group_columns, source_keys, expected_order):
+        self.group_columns = group_columns
+        self.description = [(column,) for column in self.group_columns + self.aggregate_columns]
+        self.source_rows = [tuple(keys) + self.aggregate_values for keys in source_keys]
+        self.expected_order = expected_order
+        self.calls = []
+        self.rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def execute(self, sql, params):
+        self.calls.append((sql, list(params)))
+        normalized_sql = " ".join(sql.split())
+        total_tokens_index = len(self.group_columns) + self.aggregate_columns.index("total_tokens")
+        if self.expected_order in normalized_sql:
+            self.rows = sorted(
+                self.source_rows,
+                key=lambda row: (
+                    -row[total_tokens_index],
+                    row[: len(self.group_columns)],
+                ),
+            )
+        else:
+            self.rows = sorted(self.source_rows, key=lambda row: -row[total_tokens_index])
+
+    def fetchall(self):
+        return self.rows
+
+
+@pytest.mark.parametrize(
+    ("group_by", "group_sql", "group_columns", "source_keys"),
+    [
+        (
+            "user_model",
+            "user_id, model",
+            ["user_id", "model"],
+            [
+                ("user-b", "model-b"),
+                ("user-b", "model-a"),
+                ("user-a", "model-b"),
+                ("user-a", "model-a"),
+            ],
+        ),
+        (
+            "model",
+            "model",
+            ["model"],
+            [("model-d",), ("model-c",), ("model-b",), ("model-a",)],
+        ),
+        (
+            "day",
+            "event_time::date",
+            ["date"],
+            [
+                (date(2027, 1, 4),),
+                (date(2027, 1, 3),),
+                (date(2027, 1, 2),),
+                (date(2027, 1, 1),),
+            ],
+        ),
+        (
+            "user",
+            "user_id",
+            ["user_id"],
+            [("user-d",), ("user-c",), ("user-b",), ("user-a",)],
+        ),
+        (
+            "project",
+            "project_id",
+            ["project_id"],
+            [("project-d",), ("project-c",), ("project-b",), ("project-a",)],
+        ),
+        (
+            "model_day",
+            "model, event_time::date",
+            ["model", "date"],
+            [
+                ("model-b", date(2027, 1, 2)),
+                ("model-b", date(2027, 1, 1)),
+                ("model-a", date(2027, 1, 2)),
+                ("model-a", date(2027, 1, 1)),
+            ],
+        ),
+    ],
+)
+def test_billing_rows_have_deterministic_tie_order(group_by, group_sql, group_columns, source_keys):
+    expected_order = f"ORDER BY total_tokens DESC, {group_sql}"
+    cursor = _BillingCursor(group_columns, source_keys, expected_order)
+    connection = SimpleNamespace(cursor=lambda: cursor)
+    returned = []
+    pool = SimpleNamespace(getconn=lambda: connection, putconn=returned.append)
+
+    rows = usage._query_billing(pool, group_by=group_by)
+
+    expected_rows = [
+        dict(
+            zip(
+                [column[0] for column in cursor.description],
+                tuple(keys) + cursor.aggregate_values,
+                strict=True,
+            )
+        )
+        for keys in sorted(source_keys)
+    ]
+    first_page = rows[:2]
+    second_page = rows[2:4]
+    assert first_page == expected_rows[:2]
+    assert second_page == expected_rows[2:4]
+    normalized_sql = " ".join(cursor.calls[0][0].split())
+    assert expected_order in normalized_sql
+    assert returned == [connection]
+
+
 def test_billing_rows_include_rate_based_cost_estimates(monkeypatch):
     defaults, override = _pricing()
     monkeypatch.setattr(
