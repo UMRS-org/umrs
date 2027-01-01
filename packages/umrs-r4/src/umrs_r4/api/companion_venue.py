@@ -961,7 +961,6 @@ async def _dispatch(
             revoke_attestation(request.app.state, handle)
 
 
-@router.api_route("/{session_id}/rail/gw/{path:path}", methods=list(RAIL_GW_METHODS))
 async def rail_gateway(
     session_id: str,
     path: str,
@@ -994,6 +993,12 @@ async def rail_gateway(
         if k.lower() in {"content-type", "x-platform-error-code", "x-correlation-id"}
     }
     return Response(content=upstream.content, status_code=upstream.status_code, headers=passthrough)
+
+
+# One route for each method: FastAPI names an operation after the first method
+# of its route, so one route of three methods gave three operations one id.
+for _method in RAIL_GW_METHODS:
+    router.add_api_route("/{session_id}/rail/gw/{path:path}", rail_gateway, methods=[_method])
 
 
 def _approvals_store(request: Request, conn: Any):

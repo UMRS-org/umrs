@@ -91,6 +91,10 @@ class CatalogNotFound(Exception):
     """Raised when a catalog id does not exist (never silent)."""
 
 
+class CatalogVersionExists(Exception):
+    """Raised when a restore names a version that holds other content."""
+
+
 class CatalogAccessChanged(Exception):
     """Raised when the access list is no longer the one the caller judged."""
 
@@ -252,6 +256,8 @@ class ScientificCatalogStore:
 
         Pins refer to the source version and are deliberately not copied;
         the source's import-origin fields and other metadata are retained.
+        A repeated restore returns the row the first one made; a version that
+        exists for any other reason raises ``CatalogVersionExists``.
         """
         source = self.get(catalog_id)
         provenance = dict(source["provenance"])
@@ -276,7 +282,10 @@ class ScientificCatalogStore:
             origin_catalog_id=source["origin_catalog_id"],
             origin_fingerprint=source["origin_fingerprint"],
         )
-        return self.create(spec=spec, owner_id=owner_id)
+        row = self.create(spec=spec, owner_id=owner_id)
+        if row["provenance"].get("restored_from") != catalog_id:
+            raise CatalogVersionExists(version)
+        return row
 
     def get(self, catalog_id: str) -> dict[str, Any]:
         row = self._row(catalog_id)

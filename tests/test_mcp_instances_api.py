@@ -257,6 +257,51 @@ def test_instance_listing_store_failure_is_unavailable(
 # ── stop ───────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("failure", ["lookup", "cancel"])
+def test_stop_store_failure_is_typed_unavailable(client, store, monkeypatch, failure) -> None:
+    job = store.add("proj-a")
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("private stop store failure")
+
+    if failure == "lookup":
+        monkeypatch.setattr(mcp_api.mcp_instances, "project_instance", fail)
+    else:
+        monkeypatch.setattr(store, "cancel_job", fail)
+
+    answer = client.delete(f"/umrs/mcp/instances/{job.job_id}", headers=ALICE)
+
+    assert code(answer) == (503, "mcp.unavailable")
+    assert answer.json() == {"detail": "Job store not available"}
+    assert job.job_id not in answer.text
+    assert "private stop store failure" not in answer.text
+    assert (store.cancelled, store.restarted, store.retried) == ([], [], [])
+
+
+def test_stop_returns_typed_unavailable_when_instance_lookup_fails(
+    client, store, monkeypatch
+) -> None:
+    job = store.add("proj-a")
+    cancel_calls = []
+
+    def fail_get_job(_job_id):
+        raise RuntimeError("private instance lookup failure")
+
+    def record_cancel(*args, **kwargs):
+        cancel_calls.append((args, kwargs))
+        raise AssertionError("cancel_job must not be called")
+
+    monkeypatch.setattr(store, "get_job", fail_get_job)
+    monkeypatch.setattr(store, "cancel_job", record_cancel)
+
+    answer = client.delete(f"/umrs/mcp/instances/{job.job_id}", headers=ALICE)
+
+    assert code(answer) == (503, "mcp.unavailable")
+    assert answer.json() == {"detail": "Job store not available"}
+    assert cancel_calls == []
+    assert "private instance lookup failure" not in answer.text
+
+
 def test_a_stop_cancels_the_job_through_the_store(client, store) -> None:
     job = store.add("proj-a", user="carol")  # any member of the project may stop it
     answer = client.delete(f"/umrs/mcp/instances/{job.job_id}", headers=ALICE)
@@ -433,6 +478,51 @@ def test_restart_without_a_job_store_is_typed_unavailable(client, monkeypatch) -
     monkeypatch.setattr(jobs_api, "_job_store", None)
     answer = client.post("/umrs/mcp/instances/job-unknown/restart", headers=ALICE)
     assert code(answer) == (503, "mcp.unavailable")
+
+
+@pytest.mark.parametrize("failure", ["lookup", "restart"])
+def test_restart_store_failure_is_typed_unavailable(client, store, monkeypatch, failure) -> None:
+    job = store.add("proj-a")
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("private restart store failure")
+
+    if failure == "lookup":
+        monkeypatch.setattr(mcp_api.mcp_instances, "project_instance", fail)
+    else:
+        monkeypatch.setattr(store, "restart_mcp_job", fail)
+
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=ALICE)
+
+    assert code(answer) == (503, "mcp.unavailable")
+    assert answer.json() == {"detail": "Job store not available"}
+    assert job.job_id not in answer.text
+    assert "private restart store failure" not in answer.text
+    assert (store.restarted, store.retried, store.cancelled) == ([], [], [])
+
+
+def test_restart_returns_typed_unavailable_when_instance_lookup_fails(
+    client, store, monkeypatch
+) -> None:
+    job = store.add("proj-a")
+    restart_calls = []
+
+    def fail_get_job(_job_id):
+        raise RuntimeError("private instance lookup failure")
+
+    def record_restart(*args, **kwargs):
+        restart_calls.append((args, kwargs))
+        raise AssertionError("restart_mcp_job must not be called")
+
+    monkeypatch.setattr(store, "get_job", fail_get_job)
+    monkeypatch.setattr(store, "restart_mcp_job", record_restart)
+
+    answer = client.post(f"/umrs/mcp/instances/{job.job_id}/restart", headers=ALICE)
+
+    assert code(answer) == (503, "mcp.unavailable")
+    assert answer.json() == {"detail": "Job store not available"}
+    assert restart_calls == []
+    assert "private instance lookup failure" not in answer.text
 
 
 def test_an_admin_restarts_an_instance_of_any_project_at_this_site(client, store) -> None:

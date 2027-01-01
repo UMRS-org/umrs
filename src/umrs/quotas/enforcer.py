@@ -120,11 +120,15 @@ class _Caller:
 
 
 def _limit(value: Any) -> int | None:
-    """A set limit (a positive int), else None (``null`` or absent = no
-    limit): the session policy's one reading (``limit_value``)."""
+    """A positive integer limit; only ``null`` or absent means no limit."""
     from umrs.session_policy import limit_value
 
-    return limit_value(value)
+    if value is None:
+        return None
+    limit = limit_value(value)
+    if limit is None:
+        raise ValueError("token and RPM quotas must be positive integers")
+    return limit
 
 
 def _usd_limit(value: Any) -> float | None:
@@ -197,7 +201,12 @@ def sum_tokens(
         conn.commit()
     finally:
         pool.putconn(conn)
-    return int(row[0]) if row and row[0] is not None else 0
+    value = row[0] if row else None
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("token usage aggregate must be a non-negative integer or NULL")
+    return value
 
 
 def _valid_rates(rates: Any) -> bool:
@@ -322,7 +331,12 @@ class QuotaEnforcer:
             logger.warning("quota limits unreadable for %s: %s", caller.user, exc)
             return self._unavailable(caller, "session policy unreadable")
         budget = (limits or {}).get("budget") or {}
-        denial = self._token_denial(caller, budget)
+        try:
+            rpm_limit = _limit(budget.get("rpm_user"))
+            denial = self._token_denial(caller, budget)
+        except (TypeError, ValueError) as exc:
+            logger.warning("quota limit malformed for %s: %s", caller.user, exc)
+            return self._unavailable(caller, "session policy malformed")
         if denial is None:
             denial = self._cost_denial(caller, budget.get("usd_per_day_user"))
         if denial is None:
@@ -330,7 +344,7 @@ class QuotaEnforcer:
                 caller, budget.get("usd_per_day_project"), scope="project"
             )
         if denial is None:
-            denial = self._rpm_denial(caller, _limit(budget.get("rpm_user")))
+            denial = self._rpm_denial(caller, rpm_limit)
         return denial
 
     def _token_denial(

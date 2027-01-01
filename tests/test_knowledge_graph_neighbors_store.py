@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.store import KnowledgeStore
+from umrs.knowledge.typed_write import TYPED_COLUMNS_PROBE_SQL
 
 _PROJECT = "p-neighbors"
 _GRAPH = default_graph_id(_PROJECT)
@@ -22,8 +23,9 @@ _Page = Callable[..., Awaitable[list[tuple[Any, Any]]]]
 class _FakeAsyncConn:
     """Execute the store's PostgreSQL-shaped read against an in-memory database."""
 
-    def __init__(self, db: sqlite3.Connection) -> None:
+    def __init__(self, db: sqlite3.Connection, *, typed: bool = False) -> None:
         self._db = db
+        self._typed = typed
         self.queries: list[tuple[str, tuple[Any, ...]]] = []
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
@@ -37,21 +39,24 @@ class _FakeAsyncConn:
         ordered_params = [params[int(number) - 1] for number in placeholders]
         rows = [dict(row) for row in self._db.execute(sqlite_sql, ordered_params)]
         for row in rows:
-            for key in ("content", "edge_content"):
+            for key in ("content", "edge_content", "neighbor_attrs"):
                 if isinstance(row.get(key), str):
                     row[key] = json.loads(row[key])
         return rows
 
     async def fetchval(self, sql: str, *params: Any) -> Any:
+        if sql == TYPED_COLUMNS_PROBE_SQL:
+            self.queries.append((sql, params))
+            return self._typed
         rows = await self.fetch(sql, *params)
         return next(iter(rows[0].values())) if rows else None
 
 
 class _Acquire:
-    def __init__(self, conn: _FakeAsyncConn) -> None:
+    def __init__(self, conn: Any) -> None:
         self._conn = conn
 
-    async def __aenter__(self) -> _FakeAsyncConn:
+    async def __aenter__(self) -> Any:
         return self._conn
 
     async def __aexit__(self, *_exc: Any) -> bool:
@@ -61,7 +66,13 @@ class _Acquire:
 class _FakeAsyncPool:
     """Small asyncpg-pool double; its connection really applies the SQL."""
 
-    def __init__(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        nodes: list[dict[str, Any]],
+        edges: list[dict[str, Any]],
+        *,
+        typed: bool = False,
+    ) -> None:
         self._db = sqlite3.connect(":memory:")
         self._db.row_factory = sqlite3.Row
         self._db.executescript(
@@ -98,17 +109,31 @@ class _FakeAsyncPool:
             );
             """
         )
+        if typed:
+            self._db.executescript(
+                """
+                ALTER TABLE knowledge_nodes ADD COLUMN node_class TEXT;
+                ALTER TABLE knowledge_nodes ADD COLUMN attrs TEXT;
+                ALTER TABLE knowledge_nodes ADD COLUMN natural_key TEXT;
+                ALTER TABLE knowledge_edges ADD COLUMN relation_class TEXT;
+                """
+            )
         self._insert_rows("knowledge_nodes", nodes)
         self._insert_rows("knowledge_edges", edges)
-        self.conn = _FakeAsyncConn(self._db)
+        self.conn = _FakeAsyncConn(self._db, typed=typed)
 
     def _insert_rows(self, table: str, rows: list[dict[str, Any]]) -> None:
         if not rows:
             return
-        columns = list(rows[0])
+        columns = list(dict.fromkeys(key for row in rows for key in row))
         sql = f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
         values = [
-            tuple(json.dumps(row[column]) if column == "content" else row[column] for column in columns)
+            tuple(
+                json.dumps(row.get(column))
+                if column in {"content", "attrs"}
+                else row.get(column)
+                for column in columns
+            )
             for row in rows
         ]
         self._db.executemany(sql, values)
@@ -193,6 +218,39 @@ def _fixture_pool(
     ]
     edges.extend(extra_edges or [])
     return _FakeAsyncPool(nodes, edges)
+
+
+class _WalkAsyncConn:
+    """Return only the columns selected by the closure's outer projection."""
+
+    def __init__(self, rows: list[dict[str, Any]], *, typed: bool) -> None:
+        self._rows = rows
+        self._typed = typed
+
+    async def fetch(self, sql: str, *_params: Any) -> list[dict[str, Any]]:
+        projection = sql.rsplit("SELECT", 1)[1].split("FROM", 1)[0]
+        selected = {
+            match.group(2) or match.group(1)
+            for match in re.finditer(
+                r"\be2\.(\w+)(?:\s+AS\s+(\w+))?", projection, re.IGNORECASE
+            )
+        }
+        if "d.depth" in projection:
+            selected.add("depth")
+        return [{key: row[key] for key in selected} for row in self._rows]
+
+    async def fetchval(self, sql: str, *_params: Any) -> bool:
+        if sql != TYPED_COLUMNS_PROBE_SQL:
+            raise AssertionError(f"Unexpected scalar query: {sql}")
+        return self._typed
+
+
+class _WalkAsyncPool:
+    def __init__(self, rows: list[dict[str, Any]], *, typed: bool = True) -> None:
+        self.conn = _WalkAsyncConn(rows, typed=typed)
+
+    def acquire(self) -> _Acquire:
+        return _Acquire(self.conn)
 
 
 def _edge_ids(rows: list[tuple[Any, Any]]) -> list[str]:
@@ -430,3 +488,49 @@ async def _exercise_graph_neighbors_collapses_before_pagination() -> None:
 
 def test_graph_neighbors_collapses_before_pagination() -> None:
     asyncio.run(_exercise_graph_neighbors_collapses_before_pagination())
+
+
+def test_typed_neighbor_fields_survive_store_reads() -> None:
+    node = _node("n-typed")
+    node.update(
+        node_class="r4:Finding",
+        attrs=None,
+        natural_key="finding:typed",
+    )
+    edge = _edge("e-typed", "n-center", "n-typed")
+    edge["relation_class"] = "r4:Supports"
+    pool = _FakeAsyncPool([_node("n-center"), node], [edge], typed=True)
+
+    rows = asyncio.run(
+        KnowledgeStore(pool).list_graph_neighbors(
+            project_id=_PROJECT,
+            graph_id=_GRAPH,
+            node_id="n-center",
+        )
+    )
+
+    assert len(rows) == 1
+    returned_edge, returned_node = rows[0]
+    assert returned_edge.relation_class == "r4:Supports"
+    assert returned_node.node_class == "r4:Finding"
+    assert returned_node.attrs == {}
+    assert returned_node.natural_key == "finding:typed"
+
+
+def test_typed_closure_fields_survive_store_reads() -> None:
+    first = _edge("e-first", "n-center", "n-a")
+    first.update(relation_class="r4:Supports", depth=1)
+    second = _edge("e-second", "n-a", "n-b")
+    second.update(relation_class="r4:DependsOn", depth=2)
+    pool = _WalkAsyncPool([first, second])
+
+    rows = asyncio.run(
+        KnowledgeStore(pool).walk_closure(
+            project_id=_PROJECT,
+            graph_id=_GRAPH,
+            start_node_id="n-center",
+            relation_type="supports",
+        )
+    )
+
+    assert [edge.relation_class for edge in rows] == ["r4:Supports", "r4:DependsOn"]

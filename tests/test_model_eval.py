@@ -13,6 +13,7 @@ from umrs.jobs.model_eval import (
     ModelEvalStatusChecker,
     ModelEvalTaskRegistry,
     _build_context,
+    _build_summary,
     _load_bench_file,
     _score,
     get_eval_registry,
@@ -79,6 +80,44 @@ def test_exact_trim_ignores_case():
     assert _score("exact_trim", " Straße ", "STRASSE") == 1.0
     assert _score("exact_trim", " tell ", "TELL") == 1.0
     assert _score("exact_trim", " tell ", "tell me more") == 0.0
+
+
+@pytest.mark.parametrize(
+    ("expected", "output", "expected_score"),
+    [
+        # Repeated tokens are matched as a multiset, not as a set.
+        ("red red blue", "red blue blue", 2 / 3),
+        ("red red red", "red", 0.5),
+        # Case folding and all whitespace runs are normalized deterministically.
+        ("  RED\tblue\n", "red  BLUE", 1.0),
+        ("Straße", "STRASSE", 1.0),
+        ("", "", 1.0),
+        (" \t\n", "", 1.0),
+        ("", "output", 0.0),
+        ("expected", " \t\n", 0.0),
+        ("one two", "three four", 0.0),
+        ("one two three", "two four", 0.4),
+    ],
+)
+def test_token_f1_scores_multiset_token_overlap(expected, output, expected_score):
+    assert _score("token_f1", expected, output) == pytest.approx(expected_score)
+
+    # The same 0.5 threshold is used for fractional and existing scores.
+    summary = _build_summary(
+        [
+            {"ok": True, "metric": "token_f1", "score": 0.5},
+            {"ok": True, "metric": "token_f1", "score": 0.49},
+            {"ok": True, "metric": "exact_trim", "score": 1.0},
+            {"ok": False, "metric": "token_f1", "score": None},
+        ],
+        total=4,
+    )
+    assert summary["pass_count"] == 2
+    assert summary["fail_count"] == 1
+    assert summary["mean_scores"] == {
+        "token_f1": pytest.approx((0.5 + 0.49) / 2),
+        "exact_trim": 1.0,
+    }
 
 
 class TestBuildContext:
@@ -184,6 +223,7 @@ def test_supported_inline_metrics_build_context_with_default_fallback():
         {"prompt": "exact", "expected": "answer", "metric": "exact_trim"},
         {"prompt": "contains", "expected": "answer", "metric": "contains"},
         {"prompt": "regex", "expected": "a.*r", "metric": "regex"},
+        {"prompt": "tokens", "expected": "answer", "metric": "token_f1"},
         {"prompt": "fallback", "expected": "answer"},
     ]
 
@@ -194,7 +234,13 @@ def test_supported_inline_metrics_build_context_with_default_fallback():
         )
 
     assert ctx.metric_default == "contains"
-    assert [row["metric"] for row in ctx.bench] == ["exact_trim", "contains", "regex", ""]
+    assert [row["metric"] for row in ctx.bench] == [
+        "exact_trim",
+        "contains",
+        "regex",
+        "token_f1",
+        "",
+    ]
 
 
 @pytest.mark.parametrize("lane", ["default", "inline", "file"])
@@ -291,6 +337,39 @@ class TestExecuteLoop:
         assert ctx.progress["fail_count"] == 1
         assert ctx.progress["s3_key"].endswith("eval_results.jsonl")
 
+    def test_token_f1_rows_keep_fractional_scores_and_summary_means(self):
+        backend = ModelEvalBackend(eval_registry=ModelEvalTaskRegistry())
+        ctx = _ctx()
+        ctx.bench = [
+            {"prompt": "p1", "expected": "red blue", "metric": "token_f1"},
+            {"prompt": "p2", "expected": "green", "metric": "exact_trim"},
+        ]
+        upload = AsyncMock(return_value="jobs/job-e1/attempt_1/eval_results.jsonl")
+
+        with (
+            patch(
+                "umrs.jobs.model_eval._run_one_row",
+                new=AsyncMock(
+                    side_effect=[
+                        {"ok": True, "output": "red", "usage": {}},
+                        {"ok": True, "output": "GREEN", "usage": {}},
+                    ]
+                ),
+            ),
+            patch("umrs.jobs.model_eval._upload_eval_results", new=upload),
+        ):
+            asyncio.run(backend._execute(ctx))
+
+        rows = upload.await_args.args[1]
+        assert rows[0]["metric"] == "token_f1"
+        assert rows[0]["score"] == pytest.approx(2 / 3)
+        assert ctx.progress["pass_count"] == 2
+        assert ctx.progress["fail_count"] == 0
+        assert ctx.progress["mean_scores"] == {
+            "token_f1": pytest.approx(2 / 3),
+            "exact_trim": 1.0,
+        }
+
     def test_failed_rows_increment_counters_not_performance(self):
         backend = ModelEvalBackend(eval_registry=get_eval_registry())
         ctx = _ctx()
@@ -386,6 +465,7 @@ def test_cancel_marker_during_final_upload_is_not_overwritten():
         "rows_failed": 0,
         "pass_count": 1,
         "fail_count": 0,
+        "mean_scores": {"exact_trim": 1.0},
         "s3_key": result_key,
         "size_bytes": len(payload_bytes),
         "content_hash": hashlib.sha256(payload_bytes).hexdigest(),
@@ -447,6 +527,7 @@ def test_cancel_during_failed_final_upload_keeps_eval_cancelled():
         "rows_failed": 0,
         "pass_count": 1,
         "fail_count": 0,
+        "mean_scores": {"exact_trim": 1.0},
         "status": "cancelled",
         "cancel_reason": f"attempt {ctx.attempt_id} cancelled",
     }
@@ -900,6 +981,17 @@ def test_file_backed_bench_rows_obey_inline_cap():
         load("\n".join(json.dumps(row) for row in rows))
 
 
+def test_file_backed_bench_rows_accept_token_f1():
+    body = MagicMock()
+    body.read.return_value = b'{"prompt":"p","expected":"a b","metric":"token_f1"}\n'
+    client = MagicMock()
+    client.get_object.return_value = {"Body": body}
+
+    rows = _load_bench_file("s3://eval-bench/suite.jsonl", client)
+
+    assert rows == [{"prompt": "p", "expected": "a b", "metric": "token_f1"}]
+
+
 def test_bench_file_read_is_bounded():
     max_bytes = 1024 * 1024
 
@@ -1005,6 +1097,36 @@ def test_bench_row_rejects_non_string_prompt_and_expected(lane, field, value):
             client.put_object.assert_not_called()
 
     run_one_row.assert_not_awaited()
+
+
+def test_completed_status_requires_result_identity():
+    registry = ModelEvalTaskRegistry()
+    checker = ModelEvalStatusChecker(eval_registry=registry)
+
+    async def check(progress):
+        ctx = _ctx()
+        ctx.progress = progress
+        await registry.register(ctx)
+        try:
+            return await checker.check_status(_attempt(), _job({}))
+        finally:
+            await registry.remove(ctx.attempt_id)
+
+    for result_key in ({}, {"s3_key": ""}, {"s3_key": 42}):
+        progress = {"status": "completed", "pass_count": 8, **result_key}
+        result = asyncio.run(check(progress))
+        assert result.status == "failed"
+        assert "non-empty string s3_key" in result.exit_reason
+
+    progress = {
+        "status": "completed",
+        "pass_count": 8,
+        "fail_count": 2,
+        "s3_key": "jobs/job-e1/attempt_1/eval_results.jsonl",
+    }
+    result = asyncio.run(check(progress))
+    assert result.status == "succeeded"
+    assert result.metrics == progress
 
 
 class TestStatusChecker:

@@ -753,6 +753,73 @@ def test_source_import_forwards_recursive_flag(source_import_cli):
     assert json.loads(gateway.sent[0].data) == expected
 
 
+def _assert_source_tree_final_page(command, arguments, reply):
+    code, out, err = command(*arguments)
+
+    assert code == 0, err
+    assert "Next offset" not in out
+    assert "continue with --offset" not in out
+
+    code, out, err = command(*arguments, "--json")
+
+    assert code == 0, err
+    assert json.loads(out) == reply
+
+
+def _assert_source_tree_rejects_pagination(command, gateway, option, value):
+    gateway.sent.clear()
+    code, _out, err = command("source", "tree", "src-1", option, value)
+
+    assert code == 2
+    assert option in err
+    assert gateway.sent == []
+
+
+def test_source_tree_forwards_pagination_and_reports_next_offset(source_import_cli):
+    command, gateway = source_import_cli
+    reply = {
+        "status": "ok",
+        "source_id": "src/a ?",
+        "path": "images/a b?",
+        "entries": [{"name": "c.txt", "path": "images/a b?/c.txt", "is_dir": False}],
+        "next_offset": 7,
+    }
+    gateway.answer = HTTPResult(200, reply)
+    arguments = (
+        "source", "tree", "src/a ?", "--path", "images/a b?",
+        "--limit", "3", "--offset", "4",
+    )
+
+    code, out, err = command(*arguments)
+
+    assert code == 0, err
+    assert gateway.sent[-1].full_url == (
+        "https://gateway.example/site/gw/sources/src%2Fa%20%3F/tree"
+        "?path=images%2Fa+b%3F&limit=3&offset=4"
+    )
+    assert "Next offset: 7" in out
+    assert "--offset 7" in out
+
+    final_reply = {**reply, "next_offset": None}
+    gateway.answer = HTTPResult(200, final_reply)
+    _assert_source_tree_final_page(command, arguments, final_reply)
+
+    gateway.answer = HTTPResult(200, reply)
+    gateway.sent.clear()
+    code, _out, err = command(
+        "source", "tree", "src/a ?", "--path", "images/a b?"
+    )
+
+    assert code == 0, err
+    assert gateway.sent[-1].full_url == (
+        "https://gateway.example/site/gw/sources/src%2Fa%20%3F/tree"
+        "?path=images%2Fa+b%3F"
+    )
+
+    for option, value in (("--limit", "0"), ("--limit", "1001"), ("--offset", "-1")):
+        _assert_source_tree_rejects_pagination(command, gateway, option, value)
+
+
 # -- the public surface ------------------------------------------------------
 
 

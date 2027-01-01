@@ -39,7 +39,7 @@ import pytest
 from space_registry_fake import ANN_MARKER, REGISTRY_MARKER, filter_names, registry_row
 from tests.s3_ranged import ranged
 from umrs.jobs import knowledge_adapters as ka
-from umrs.knowledge import bundle_export, chunking, embedding_metadata
+from umrs.knowledge import bundle_export, chunking, embedding_metadata, term_registry
 from umrs.knowledge import store as store_mod
 from umrs.knowledge.bundle_export import KnowledgeExportEngine
 from umrs.knowledge.bundle_import import KnowledgeImportEngine
@@ -343,8 +343,13 @@ class _AsyncConn:
         if sql == ka._FILE_NODE_SQL:  # the writer's own file node, by id
             row = self.db.nodes.get(args[0])
             return 1 if row is not None and row["project_id"] == args[1] else None
-        assert sql == store_mod._SEARCH_TEXT_PROBE_SQL, sql[:120]
-        return True
+        assert sql in (
+            store_mod.TYPED_COLUMNS_PROBE_SQL,
+            term_registry._SEEDED_SQL,
+            store_mod._SEARCH_TEXT_PROBE_SQL,
+        ), sql[:120]
+        # No seeded registry: the store writes its untyped fallback.
+        return sql != term_registry._SEEDED_SQL
 
     async def fetch(self, sql: str, *args: Any) -> list[tuple]:
         if sql == ka._ARTIFACT_LABELS_SQL:

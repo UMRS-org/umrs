@@ -401,6 +401,37 @@ def test_typed_edge_accepts_legacy_endpoints_in_the_default_graph():
     assert conn.executed[0][0].lstrip().startswith("INSERT INTO knowledge_edges")
 
 
+@pytest.mark.parametrize("blank", ["", " \t"])
+@pytest.mark.parametrize("endpoint", ["source_id", "target_id"])
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+def test_typed_edges_reject_blank_endpoint_ids(blank, endpoint, batched):
+    graph_id = tw.default_graph_id("p")
+    conn = _Conn(
+        typed=True,
+        seeded=True,
+        nodes=(
+            (blank, "p", "", None),
+            ("n-source", "p", "", "r4:Document"),
+            ("n-target", "p", "", "r4:Document"),
+        ),
+    )
+    endpoint_ids = {"source_id": "n-source", "target_id": "n-target"}
+    endpoint_ids[endpoint] = blank
+    edge = _edge(graph_id="", relation_class="r4:relatedTo", **endpoint_ids)
+    store = _store_with_registry(conn, graph_id=graph_id)
+
+    with pytest.raises(OntologyViolationError) as caught:
+        if batched:
+            asyncio.run(store.upsert_typed(_batch(graph_id=graph_id, edges=(edge,))))
+        else:
+            asyncio.run(store.upsert_edge(edge))
+
+    assert [v.code for v in caught.value.violations] == ["class_missing"]
+    assert caught.value.violations[0].subject_id == "e-1"
+    assert conn.fetched == []
+    _assert_no_insert_or_update(conn)
+
+
 # ── composed (bundled vocabulary + typing rules) ──────────────────────────────────────
 
 

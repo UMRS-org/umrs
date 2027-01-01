@@ -137,29 +137,35 @@ def _artifact_diffs(prov_a: dict[str, Any], prov_b: dict[str, Any]) -> list[Fiel
     arts_b = _artifact_map(prov_b)
     diffs: list[FieldDiff] = []
     for uri in sorted(set(arts_a) | set(arts_b)):
-        diffs.extend(_artifact_diff_for_uri(uri, arts_a, arts_b))
+        occurrences_a = arts_a.get(uri, [])
+        occurrences_b = arts_b.get(uri, [])
+        for occurrence in range(max(len(occurrences_a), len(occurrences_b))):
+            diffs.extend(
+                _artifact_diff_for_uri(uri, occurrences_a, occurrences_b, occurrence)
+            )
     return diffs
 
 
-def _artifact_map(provenance: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {
-        artifact.get("uri", ""): artifact
-        for artifact in provenance.get("artifacts", [])
-    }
+def _artifact_map(provenance: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    artifacts: dict[str, list[dict[str, Any]]] = {}
+    for artifact in provenance.get("artifacts", []):
+        artifacts.setdefault(artifact.get("uri", ""), []).append(artifact)
+    return artifacts
 
 
 def _artifact_diff_for_uri(
     uri: str,
-    arts_a: dict[str, dict[str, Any]],
-    arts_b: dict[str, dict[str, Any]],
+    occurrences_a: list[dict[str, Any]],
+    occurrences_b: list[dict[str, Any]],
+    occurrence: int,
 ) -> list[FieldDiff]:
-    if uri in arts_a and uri not in arts_b:
-        return [FieldDiff(field=uri, old="present", new="absent")]
-    if uri not in arts_a and uri in arts_b:
+    if occurrence >= len(occurrences_a):
         return [FieldDiff(field=uri, old="absent", new="present")]
+    if occurrence >= len(occurrences_b):
+        return [FieldDiff(field=uri, old="present", new="absent")]
     return _changed_fields(
-        arts_a[uri],
-        arts_b[uri],
+        occurrences_a[occurrence],
+        occurrences_b[occurrence],
         ["sha256", "media_type", "size_bytes"],
         prefix=f"{uri}:",
     )

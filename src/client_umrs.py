@@ -5792,6 +5792,28 @@ def _source_pull_import_body(args) -> dict:
     return body
 
 
+def _source_tree_limit(value: str) -> int:
+    """Parse a page size within the source API's bounds."""
+    try:
+        limit = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("limit must be an integer") from None
+    if not 1 <= limit <= 1000:
+        raise argparse.ArgumentTypeError("limit must be between 1 and 1000")
+    return limit
+
+
+def _source_tree_offset(value: str) -> int:
+    """Parse a non-negative source directory offset."""
+    try:
+        offset = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("offset must be an integer") from None
+    if offset < 0:
+        raise argparse.ArgumentTypeError("offset must be non-negative")
+    return offset
+
+
 def _source_https_request(transport, args) -> dict:
     """Create, read, disconnect, or import a source through the shared transport."""
     from umrs.client.http_reply import data_reply
@@ -5820,8 +5842,13 @@ def _source_https_request(transport, args) -> dict:
             "POST", f"/umrs/sources/{source_id}/import", json_body=body
         )
         return data_reply(result, "job_id")
+    params = {"path": args.path}
+    if args.limit is not None:
+        params["limit"] = args.limit
+    if args.offset is not None:
+        params["offset"] = args.offset
     result = transport.request(
-        "GET", f"/umrs/sources/{source_id}/tree", params={"path": args.path}
+        "GET", f"/umrs/sources/{source_id}/tree", params=params
     )
     return data_reply(result, "entries")
 
@@ -5866,10 +5893,12 @@ def _print_source_tree(parsed: dict) -> None:
     entries = parsed.get("entries") or []
     if not entries:
         print("(no entries)")
-        return
     for entry in entries:
         kind = "directory" if entry.get("is_dir") else "file"
         print(f"{kind:<9}  {entry.get('path') or entry.get('name', '?')}")
+    next_offset = parsed.get("next_offset")
+    if next_offset is not None:
+        print(f"Next offset: {next_offset} (continue with --offset {next_offset})")
 
 
 def _print_source_pull(parsed: dict) -> None:
@@ -10107,6 +10136,20 @@ def main():
     source_tree_p.add_argument("source_id", help="Source identifier")
     source_tree_p.add_argument(
         "--path", default="", help="Directory prefix relative to the source root"
+    )
+    source_tree_p.add_argument(
+        "--limit",
+        type=_source_tree_limit,
+        default=None,
+        metavar="N",
+        help="Maximum entries to return (1-1000; server default: 100)",
+    )
+    source_tree_p.add_argument(
+        "--offset",
+        type=_source_tree_offset,
+        default=None,
+        metavar="N",
+        help="Zero-based entry offset (default: server default)",
     )
     source_tree_p.add_argument(
         "--json",

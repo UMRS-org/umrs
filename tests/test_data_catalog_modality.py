@@ -229,6 +229,15 @@ def test_magic_bytes_detect_video_containers(content):
     assert detect_modality("payload.bin", content) == "video"
 
 
+def test_detects_flv_and_mpeg_program_stream_magic():
+    assert detect_modality("payload", b"FLV\x01\x05\x00\x00\x00\x09") == "video"
+    assert detect_modality("payload", b"\x00\x00\x01\xba" + b"\x00" * 8) == "video"
+    assert detect_modality("movie.flv", b"") == "video"
+    assert detect_modality("movie.mpg", b"") == "video"
+    assert detect_modality("movie.mpeg", b"") == "video"
+    assert detect_modality("payload.bin", b"\x00\x01\x02\x03\xff") == "binary"
+
+
 @pytest.mark.parametrize(
     "content",
     [

@@ -30,6 +30,7 @@ from umrs.scientific_catalogs.store import (
     CatalogPatch,
     CatalogRestore,
     CatalogSpec,
+    CatalogVersionExists,
     ScientificCatalogStore,
 )
 
@@ -184,12 +185,21 @@ def restore_catalog(
         )
     _require_project_scope(source["project_id"], identity)
     owner = (identity.user_id or "").strip() or "unknown"
-    return store.restore(
-        catalog_id,
-        version=body.version,
-        change_note=body.change_note,
-        owner_id=owner,
-    )
+    try:
+        return store.restore(
+            catalog_id,
+            version=body.version,
+            change_note=body.change_note,
+            owner_id=owner,
+        )
+    except CatalogVersionExists:
+        raise_typed(
+            PlatformError.scientificcatalogs(
+                "conflict",
+                f"version {body.version!r} of {source['name']!r} already exists; "
+                "restore under a new version",
+            )
+        )
 
 
 @router.get("")

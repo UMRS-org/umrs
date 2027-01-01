@@ -14,16 +14,15 @@ Spec contract (strictly validated):
         bench_file: "s3://bucket/key" → .jsonl rows (dicts with a `prompt`
                     and `expected` string; optional per-row `metric` key)
     metric_default?: string — fallback metric when a row has none:
-        `exact_trim` (default), `contains`, or `regex` — each named family
-        computes what it says: equality after strip/case, substring match,
-        full-match; score is always 1.0 on hit and 0.0 on miss (never
-        partiality masqueraded as a percentage).
+        `exact_trim` (default), `contains`, `regex`, or `token_f1` — equality
+        after strip/case, substring match, full-match, or case-folded
+        whitespace-token multiset F1 (never fabricated from transport errors).
 
 Output: ``jobs/<job_id>/attempt_<n>/eval_results.jsonl`` — one row per bench
 item with prompt echo, expected echo, model output, metric used, and a
 per-row ``score`` field; attempt metrics carry the counters
-(rows_total/rows_ok/rows_failed + pass_count/fail_count + no judgment
-sentiment text.
+(rows_total/rows_ok/rows_failed + pass_count/fail_count at the 0.5 threshold)
+and per-metric ``mean_scores`` (no judgment sentiment text).
 """
 
 from __future__ import annotations
@@ -33,6 +32,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,7 +51,7 @@ _MAX_INLINE_ROWS = 500
 # S3 bench files have a finite default limit of 1 MiB. Read one extra byte so
 # oversized objects are rejected before UTF-8 decoding or JSONL parsing.
 _MAX_BENCH_FILE_BYTES = 1024 * 1024
-_VALID_METRICS = ("exact_trim", "contains", "regex")
+_VALID_METRICS = ("exact_trim", "contains", "regex", "token_f1")
 
 
 @dataclass
@@ -89,7 +89,7 @@ def _normalize_metric(name: Any, default: str, expected: str | None = None) -> s
 
 
 def _score(metric: str, expected: str, output: str) -> float:
-    """Deterministic row-score. Never a fuzzy score beyond [0,1] boundary mark."""
+    """Deterministic row-score in [0, 1]."""
     if metric == "exact_trim":
         return 1.0 if expected.strip().casefold() == output.strip().casefold() else 0.0
     if metric == "contains":
@@ -99,7 +99,54 @@ def _score(metric: str, expected: str, output: str) -> float:
             return 1.0 if re.fullmatch(expected.strip(), output.strip()) else 0.0
         except re.error:
             return 0.0
+    if metric == "token_f1":
+        return _token_f1(expected, output)
     return 0.0
+
+
+def _token_f1(expected: str, output: str) -> float:
+    """Score case-folded, whitespace-delimited tokens as a multiset."""
+    expected_tokens = expected.casefold().split()
+    output_tokens = output.casefold().split()
+    if not expected_tokens or not output_tokens:
+        return 1.0 if not expected_tokens and not output_tokens else 0.0
+    matched = sum((Counter(expected_tokens) & Counter(output_tokens)).values())
+    if not matched:
+        return 0.0
+    precision = matched / len(output_tokens)
+    recall = matched / len(expected_tokens)
+    return 2.0 * precision * recall / (precision + recall)
+
+
+def _build_summary(rows: list[dict[str, Any]], total: int) -> dict[str, Any]:
+    """Build counters and mean scores without counting unscored rows."""
+    scores_by_metric: dict[str, list[float]] = {}
+    rows_ok = 0
+    pass_count = 0
+    fail_count = 0
+    for row in rows:
+        if row["ok"]:
+            rows_ok += 1
+        score = row.get("score")
+        if score is None:
+            continue
+        scores_by_metric.setdefault(row["metric"], []).append(row["score"])
+        if score >= 0.5:
+            pass_count += 1
+        elif score < 0.5:
+            fail_count += 1
+    return {
+        "rows_total": total,
+        "rows_done": len(rows),
+        "rows_ok": rows_ok,
+        "rows_failed": len(rows) - rows_ok,
+        "pass_count": pass_count,
+        "fail_count": fail_count,
+        "mean_scores": {
+            metric: sum(scores) / len(scores)
+            for metric, scores in scores_by_metric.items()
+        },
+    }
 
 
 def _validate_bench_row(row: Any) -> dict[str, str]:
@@ -489,15 +536,8 @@ class ModelEvalBackend:
     def _refresh_progress(
         ctx: EvalTaskContext, rows: list[dict[str, Any]], total: int
     ) -> None:
-        """Per-row progress payload (counters only — never judgment text)."""
-        ctx.progress = {
-            "rows_total": total,
-            "rows_done": len(rows),
-            "rows_ok": sum(1 for r in rows if r["ok"]),
-            "rows_failed": sum(1 for r in rows if not r["ok"]),
-            "pass_count": sum(1 for r in rows if r.get("score") == 1.0),
-            "fail_count": sum(1 for r in rows if r.get("score") == 0.0),
-        }
+        """Per-row progress payload with counters and per-metric means."""
+        ctx.progress = _build_summary(rows, total)
 
 
 class ModelEvalStatusChecker(BackendStatusChecker):
@@ -509,6 +549,15 @@ class ModelEvalStatusChecker(BackendStatusChecker):
     @property
     def job_type(self) -> JobType:
         return JobType.MODEL_EVAL
+
+    @staticmethod
+    def _completed_result(progress: dict[str, Any]) -> AttemptCheckResult:
+        s3_key = progress.get("s3_key")
+        if not isinstance(s3_key, str) or not s3_key:
+            return AttemptCheckResult.failed(
+                "completed status requires a non-empty string s3_key"
+            )
+        return AttemptCheckResult.succeeded(metrics=dict(progress))
 
     async def check_status(
         self,
@@ -522,8 +571,7 @@ class ModelEvalStatusChecker(BackendStatusChecker):
         progress = (ctx.progress or {}) if ctx else {}
         state = progress.get("status")
         if state == "completed":
-            metrics = dict(progress)
-            return AttemptCheckResult.succeeded(metrics=metrics)
+            return self._completed_result(progress)
         if state == "cancelled":
             metrics = dict(progress)
             reason = progress.get("cancel_reason", "")

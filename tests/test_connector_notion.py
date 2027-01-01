@@ -1239,3 +1239,62 @@ def test_notion_capped_sync_resumes_pending_pages(
         "last_edited_time",
         None,
     )
+
+
+class _EditedWorkspace:
+    """Four pages, one per result page, newest edit first, like the API."""
+
+    def __init__(self, start: datetime) -> None:
+        self.edited = {f"p{i}": start - timedelta(days=i) for i in range(1, 5)}
+
+    def post(self, _url: str, _token: str, body: dict[str, Any]) -> dict[str, Any]:
+        order = sorted(self.edited, key=lambda page: self.edited[page], reverse=True)
+        at = order.index(body["start_cursor"]) if body.get("start_cursor") else 0
+        following = order[at + 1] if at + 1 < len(order) else None
+        return {
+            "results": [_page(order[at], self.edited[order[at]].isoformat())],
+            "has_more": following is not None,
+            "next_cursor": following,
+        }
+
+    def get(self, url: str, _token: str, _params: dict[str, Any]) -> dict[str, Any]:
+        page = url.split("/")[-2]
+        return _block_response(f"{page} {self.edited[page].isoformat()}")
+
+
+@pytest.mark.parametrize("database_id", [None, "database-1"], ids=["search", "database"])
+def test_edit_between_a_capped_run_and_its_resume_is_synced(
+    monkeypatch: pytest.MonkeyPatch, database_id: str | None
+) -> None:
+    now = {"at": _CUTOFF}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return now["at"].astimezone(tz)
+
+    monkeypatch.setattr("umrs.connectors.sync_runner.datetime", _Clock)
+    monkeypatch.setattr("umrs.connectors.notion.datetime", _Clock, raising=False)
+    workspace = _EditedWorkspace(_CUTOFF)
+    connector = NotionConnector()
+    monkeypatch.setattr(connector, "_api_post", workspace.post)
+    monkeypatch.setattr(connector, "_api_get", workspace.get)
+    runner = ConnectorSyncRunner(InMemorySyncStateStore())
+
+    def sync(hour: int) -> list[str]:
+        now["at"] = _CUTOFF + timedelta(hours=hour)
+        found: list[str] = []
+        report = runner.run(
+            connector,
+            _config(database_id=database_id, max_pages=2),
+            ingest=lambda doc: found.append(doc.source_id),
+        )
+        assert report.status == "ok", report.error
+        return found
+
+    assert sync(1) == ["notion:p1", "notion:p2"]
+    workspace.edited["p1"] = _CUTOFF + timedelta(hours=1, minutes=30)
+    resumed = sync(2)
+    assert "notion:p4" in resumed
+    assert sync(3) == ["notion:p1"]
+    assert sync(4) == []

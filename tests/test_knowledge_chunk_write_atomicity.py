@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from umrs.jobs import knowledge_adapters as ka
 from umrs.jobs.knowledge_adapters import KnowledgeEmbedResult
+from umrs.knowledge import term_registry as reg
 from umrs.knowledge.store import KnowledgeStore
 
 PROJECT = "p"
@@ -93,7 +94,12 @@ class _Conn:
             if self.db.unreadable_files:
                 raise ConnectionError("connection reset")
             return 1 if args[0] in self.db.nodes else None
-        return True  # the search_text column probe
+        # An unseeded registry uses the untyped fallback; the other probe is search_text.
+        return sql != reg._SEEDED_SQL
+
+    async def fetchrow(self, sql: str, *_args: Any) -> Any:
+        assert sql == reg._GRAPH_SQL, sql[:80]
+        return None
 
     async def fetch(self, sql: str, *_args: Any) -> list:
         if self.db.unreadable_files and "FROM knowledge_nodes" in sql:

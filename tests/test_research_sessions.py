@@ -121,7 +121,7 @@ def _client_with_session_store(store):
     return TestClient(app)
 
 
-class TestSessionRouter:
+class TestSessionRoutes:
     def test_create_derives_title_and_creates(self):
         c = _client()
         r = c.post(
@@ -133,13 +133,46 @@ class TestSessionRouter:
         assert sess["title"].startswith("MERMAID digital filter")
         assert sess["status"] == "active"
 
+    def test_create_returns_persisted_timestamps(self):
+        store = _store()
+        c = _client_with_session_store(store)
+
+        response = c.post(
+            "/umrs/research/sessions",
+            json={"project_id": "p9", "research_goal": "persist timestamps"},
+        )
+
+        assert response.status_code == 201, response.text
+        created = response.json()["session"]
+        read = c.get(f"/umrs/research/sessions/{created['session_id']}")
+        assert read.status_code == 200, read.text
+        stored = store.get(created["session_id"])
+        assert stored is not None
+        assert created["created_at"]
+        assert created["updated_at"]
+        assert created["created_at"] == read.json()["session"]["created_at"] == stored.created_at
+        assert created["updated_at"] == read.json()["session"]["updated_at"] == stored.updated_at
+
+    def test_create_missing_persisted_row_is_server_error(self, monkeypatch):
+        store = _store()
+        monkeypatch.setattr(store, "get", lambda _session_id: None)
+        c = _client_with_session_store(store)
+
+        response = c.post(
+            "/umrs/research/sessions",
+            json={"project_id": "p9", "research_goal": "missing row"},
+        )
+
+        assert response.status_code == 500
+        assert "was not persisted" in response.json()["detail"]
+
     def test_idempotent_recreate_and_fetch(self):
         c = _client()
-        sid = c.post(
-            "/umrs/research/sessions", json={"project_id": "p9", "research_goal": "x"}
-        ).json()["session"]["session_id"]
+        first = c.post("/umrs/research/sessions", json={"project_id": "p9", "research_goal": "x"})
+        sid = first.json()["session"]["session_id"]
         r2 = c.post("/umrs/research/sessions", json={"project_id": "pX", "session_id": sid})
         assert r2.status_code == 201 and r2.json()["session"]["project_id"] == "p9"
+        assert r2.json()["session"] == first.json()["session"]
         assert c.get(f"/umrs/research/sessions/{sid}").status_code == 200
         assert c.get("/umrs/research/sessions/sess-nope").status_code == 404
 

@@ -76,6 +76,18 @@ _KEEP_SEARCH_TEXT = " AND ".join(
     f"knowledge_nodes.content->'{key}' IS NOT DISTINCT FROM EXCLUDED.content->'{key}'"
     for key in ("chunk_md5", "header", "header_chars")
 )
+# A chunk's content is a complete snapshot, just as it is for the legacy
+# chunk upsert. In particular, a person's reindex must not retain an agent's
+# origin_actor/job_id from the previous snapshot. Keep review metadata, but
+# do not merge the rest of the old chunk into the new one.
+_CHUNK_CONTENT_SQL = (
+    "CASE WHEN EXCLUDED.content->>'kind' = 'chunk'"
+    " THEN EXCLUDED.content || (SELECT coalesce(jsonb_object_agg(k.key,"
+    " knowledge_nodes.content -> k.key), '{}'::jsonb)"
+    " FROM unnest(ARRAY['review', 'aliases_reviewed']) AS k(key)"
+    " WHERE knowledge_nodes.content ? k.key AND NOT EXCLUDED.content ? k.key)"
+    " ELSE knowledge_nodes.content || EXCLUDED.content END"
+)
 UPSERT_TYPED_NODE_SQL = f"""INSERT INTO knowledge_nodes
    (node_id, project_id, label, node_type, content, content_hash,
     source_ir, created_at, updated_at, graph_id, status, confidence,
@@ -84,7 +96,7 @@ UPSERT_TYPED_NODE_SQL = f"""INSERT INTO knowledge_nodes
    ON CONFLICT (node_id) DO UPDATE
    SET content = CASE WHEN jsonb_typeof(EXCLUDED.content) = 'object'
                        AND jsonb_typeof(knowledge_nodes.content) = 'object'
-                      THEN knowledge_nodes.content || EXCLUDED.content
+                     THEN {_CHUNK_CONTENT_SQL}
                       ELSE EXCLUDED.content END,
        content_hash = $6, source_ir = $7, updated_at = $9,
        node_class = CASE WHEN {_KEEP_CLASS}
@@ -208,6 +220,18 @@ def _prepare_typed_edge(
     return prepared
 
 
+def _refuse_blank_endpoints(edges: Iterable[KnowledgeEdge]) -> None:
+    """Refuse blank ids before endpoint lookup can resolve a legacy row."""
+    violations = tuple(
+        Violation("class_missing", edge.edge_id, node_id)
+        for edge in edges
+        for node_id in (edge.source_id, edge.target_id)
+        if not node_id.strip()
+    )
+    if violations:
+        raise OntologyViolationError(violations)
+
+
 def _refuse_missing_endpoints(
     edges: Iterable[PreparedEdge], violations: Iterable[Violation]
 ) -> None:
@@ -325,6 +349,7 @@ async def write_typed_edge(
     db: Any, cache: SnapshotCache, edge: KnowledgeEdge, *, writer: str
 ) -> bool | None:
     """One typed edge (``upsert_edge`` path); None as :func:`write_typed_node`."""
+    _refuse_blank_endpoints((edge,))
     graph_id = edge.graph_id or default_graph_id(edge.project_id)
     ctx = await context_for(cache, db, project_id=edge.project_id, graph_id=graph_id)
     if ctx is None:
@@ -391,6 +416,7 @@ class _Prepared:
 
 
 async def _prepare_batch(db: Any, ctx: TypingContext, batch: WriteBatch) -> _Prepared:
+    _refuse_blank_endpoints(batch.edges)
     out = _Prepared()
     for node in batch.nodes:
         row = _in_graph(node, batch.graph_id)
@@ -412,6 +438,7 @@ async def write_batch(
     """The typed batch (module docstring) in the caller's transaction. None
     = registry not seeded; the caller writes the rows untyped."""
     check_batch(batch)
+    _refuse_blank_endpoints(batch.edges)
     ctx = await context_for(
         cache, db, project_id=batch.project_id, graph_id=batch.graph_id
     )
