@@ -225,6 +225,42 @@ class TestEvidenceTenantBinding:
         )
         assert r.status_code == 404
 
+    def test_update_status_binds_verified_reviewer(self):
+        c, store = _evidence_client()
+        from umrs.evidence import Evidence, EvidenceStatus
+
+        eid = store.add_evidence(
+            Evidence(
+                project_id="proj-a",
+                claim_id="c",
+                created_by="creator",
+                metadata={"source": "original"},
+            )
+        )
+        r = c.put(
+            f"/umrs/evidence/{eid}/status",
+            headers=_signed("reviewer", "proj-a"),
+            json={"status": "superseded"},
+        )
+        assert r.status_code == 200, r.text
+        stored = store.get_evidence(eid)
+        assert stored.status == EvidenceStatus.SUPERSEDED
+        assert stored.created_by == "creator"
+        assert stored.metadata == {
+            "source": "original",
+            "reviewed_by": "reviewer",
+        }
+        assert r.json()["metadata"]["reviewed_by"] == "reviewer"
+
+        foreign_id = store.add_evidence(Evidence(project_id="proj-b", claim_id="c"))
+        foreign = c.put(
+            f"/umrs/evidence/{foreign_id}/status",
+            headers=_signed("reviewer", "proj-a"),
+            json={"status": "retracted"},
+        )
+        assert foreign.status_code == 404
+        assert store.get_evidence(foreign_id).metadata == {}
+
     def test_anonymous_strict_401(self):
         c, _ = _evidence_client()
         r = c.get("/umrs/evidence")
