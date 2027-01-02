@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -37,12 +39,17 @@ def _sensitive_project_refusal() -> str:
 
 def _finished_loop(loop_id: str, reason: str) -> ResearchLoop:
     """The terminal record written by umrs_r4.knowledge.plan_iteration._finish."""
+    now = datetime.now(timezone.utc).isoformat()
     return ResearchLoop(
         loop_id=loop_id,
         project_id="sensitive-project",
         research_goal="run a team plan",
         status=LoopStatus.STOPPED,
         phase=LoopPhase.COMPLETED,
+        created_at=now,
+        started_at=now,
+        completed_at=now,
+        updated_at=now,
         metadata={"state_reason": reason},
     )
 
