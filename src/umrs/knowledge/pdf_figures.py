@@ -522,7 +522,7 @@ def _validate_raw_stream_length(pdf_bytes: bytes, stream_keyword: int, length: i
     else:
         raise ValueError("invalid PDF stream data start")
     trailer = pdf_bytes[data_start + length : data_start + length + 32]
-    if not re.match(rb"(?:\r\n|\r|\n|[ \t])*endstream\b", trailer):
+    if not re.match(rb"[\r\n \t]*endstream\b", trailer):
         raise ValueError("declared /Length does not match stream data")
 
 
