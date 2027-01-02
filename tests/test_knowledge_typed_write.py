@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import uuid
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -26,8 +29,9 @@ from umrs.knowledge import rag_upload_mint as mint
 from umrs.knowledge import store as store_mod
 from umrs.knowledge import term_registry as reg
 from umrs.knowledge import typed_write as tw
-from umrs.knowledge.claim_store import Claim, ClaimStore
+from umrs.knowledge.claim_store import Claim, ClaimError, ClaimStore
 from umrs.knowledge.edge_typing import prepare_edge
+from umrs.knowledge.graph_registry import default_graph_id
 from umrs.knowledge.node_typing import prepare_row
 from umrs.knowledge.ontologies import bundled_by_ref
 from umrs.knowledge.ontologies.seed_sql import render_seed_sql
@@ -48,6 +52,427 @@ def _fresh_probe_memos() -> Any:
     yield
     store_mod._typed_probes.clear()
     store_mod._search_text_probes.clear()
+
+
+class _ClaimWriteConnection(_FakeConnection):
+    """A claim fake that also records typed node upserts and linkage reads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.graphs[default_graph_id("project-a")] = "project-a"
+        self.graphs["other-default"] = "project-a"
+        self.typed = True
+        self.node_rows: dict[str, dict[str, Any]] = {}
+        self.node_writes = 0
+        self.no_op = False
+        self._saved_nodes: dict[str, dict[str, Any]] = {}
+
+    def transaction(self) -> _ClaimWriteTransaction:
+        return _ClaimWriteTransaction(self)
+
+    async def fetchval(self, sql: str, *params: Any) -> Any:
+        if sql == tw.TYPED_COLUMNS_PROBE_SQL:
+            return self.typed
+        return await super().fetchval(sql, *params)
+
+    async def fetchrow(self, sql: str, *params: Any) -> dict[str, Any] | None:
+        if "FROM knowledge_nodes AS n" in sql:
+            return self._typed_linkage(sql, params)
+        return await super().fetchrow(sql, *params)
+
+    def _typed_linkage(
+        self, sql: str, params: tuple[Any, ...]
+    ) -> dict[str, Any] | None:
+        project_id, graph_id, node_id = params[:3]
+        node = self.node_rows.get(node_id)
+        if node is None or self.graphs.get(graph_id) != project_id:
+            return None
+        if node["project_id"] != project_id:
+            return None
+        if "n.graph_id = ''" in sql:
+            if graph_id != default_graph_id(project_id):
+                raise AssertionError("legacy linkage used for a non-default graph")
+            if node["graph_id"] not in {graph_id, ""}:
+                return None
+        elif node["graph_id"] != graph_id:
+            return None
+        return {"node_id": node_id}
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        if sql.lstrip().startswith("INSERT INTO knowledge_nodes"):
+            return self._upsert_typed_node(params)
+        if "INSERT INTO knowledge_vocab_gaps" in sql:
+            return "INSERT 0 1"
+        return await super().execute(sql, *params)
+
+    def _upsert_typed_node(self, params: tuple[Any, ...]) -> str:
+        if self.no_op:
+            return "INSERT 0 0"
+        keys = (
+            "node_id", "project_id", "label", "node_type", "content",
+            "content_hash", "source_ir", "created_at", "updated_at", "graph_id",
+            "status", "confidence", "node_class", "attrs", "natural_key", "search_text",
+        )
+        self.node_rows[params[0]] = dict(zip(keys, params, strict=True))
+        self.node_writes += 1
+        return "INSERT 0 1"
+
+
+class _ClaimWriteTransaction:
+    def __init__(self, connection: _ClaimWriteConnection) -> None:
+        self.connection = connection
+
+    async def __aenter__(self) -> _ClaimWriteConnection:
+        self.saved = (
+            deepcopy(self.connection.rows),
+            deepcopy(self.connection.node_rows),
+            self.connection.node_writes,
+        )
+        return self.connection
+
+    async def __aexit__(self, exc_type: Any, *_args: Any) -> bool:
+        if exc_type is not None:
+            rows, nodes, writes = self.saved
+            self.connection.rows = rows
+            self.connection.node_rows = nodes
+            self.connection.node_writes = writes
+            self.connection.rollbacks += 1
+        else:
+            self.connection.commits += 1
+        return False
+
+
+def _typed_claim_node(node_id: str, **attrs: Any) -> KnowledgeNode:
+    values: dict[str, Any] = {
+        "kind": "measurement",
+        "subject": "sample-1",
+        "property": "r4:temperature",
+        "qualifier": "q-1",
+        "value": 10,
+        "unit": "K",
+        "polarity": "positive",
+        "statement": "sample-1 has temperature 10 K",
+        "stated_at": "2026-01-01T00:00:00Z",
+        "source_section": "results",
+        "source_span": [4, 18],
+        "method": "measurement",
+        "lifecycle": "current",
+        "evidence_refs": ["artifact-1"],
+        "created_by": "alice",
+    }
+    values.update(attrs)
+    return KnowledgeNode(
+        node_id=node_id,
+        project_id="project-a",
+        graph_id="graph-a",
+        label=node_id,
+        node_type="concept",
+        node_class="r4:Claim",
+        attrs=values,
+    )
+
+
+def _typed_claim_cache() -> reg.SnapshotCache:
+    cache = reg.SnapshotCache()
+    cache.put(("project-a", "graph-a"), reg.bundled_snapshot(mode="warn"))
+    cache.put(
+        ("project-a", default_graph_id("project-a")),
+        reg.bundled_snapshot(mode="warn"),
+    )
+    return cache
+
+
+def _assert_linked_claim_fields(row: dict[str, Any]) -> None:
+    assert row["claim_id"] == row["node_id"] == "claim-1"
+    assert (row["project_id"], row["graph_id"]) == ("project-a", "graph-a")
+    assert {key: row[key] for key in (
+        "kind", "subject", "property", "qualifier", "value", "unit",
+        "polarity", "statement", "source_section", "source_span", "method",
+        "lifecycle", "evidence_refs", "created_by",
+    )} == {
+        "kind": "measurement", "subject": "sample-1", "property": "r4:temperature",
+        "qualifier": "q-1", "value": 10, "unit": "K", "polarity": "positive",
+        "statement": "sample-1 has temperature 10 K", "source_section": "results",
+        "source_span": [4, 18], "method": "measurement", "lifecycle": "current",
+        "evidence_refs": ["artifact-1"], "created_by": "alice",
+    }
+    assert row["stated_at"] == datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def _assert_linked_subclass(db: _ClaimWriteConnection) -> None:
+    row = db.rows["finding-1"]
+    assert row["kind"] == "r4:Finding"
+    assert row["node_id"] == "finding-1"
+    assert row["project_id"] == "project-a"
+    assert row["graph_id"] == "graph-a"
+
+
+def test_typed_claim_node_creates_linked_claim() -> None:
+    async def run() -> None:
+        db = _ClaimWriteConnection()
+        cache = _typed_claim_cache()
+        first = _typed_claim_node("claim-1")
+        assert await tw.write_typed_node(db, cache, first, writer="test") is True
+        _assert_linked_claim_fields(db.rows["claim-1"])
+
+        subclass = _typed_claim_node("finding-1", subject="sample-2", kind="")
+        subclass = KnowledgeNode(**{**subclass.__dict__, "node_class": "r4:Finding"})
+        assert await tw.write_typed_node(db, cache, subclass, writer="test") is True
+        _assert_linked_subclass(db)
+        assert db.node_writes == 2
+
+        ordinary = _node(
+            node_id="ordinary-1", project_id="project-a", graph_id="graph-a",
+            node_class="r4:Concept",
+        )
+        assert await tw.write_typed_node(db, cache, ordinary, writer="test") is True
+        assert "ordinary-1" not in db.rows
+        assert db.node_writes == 3
+
+    asyncio.run(run())
+
+
+def _research_finding_node() -> tuple[KnowledgeNode, str, datetime]:
+    from umrs.knowledge.finding_ingest import InMemoryFindingSink, mint_iteration
+    from umrs.knowledge.loop import LoopIteration, ResearchLoop
+
+    from umrs_protocol.research import EvidenceRef, EvidenceSource, Finding
+
+    statement = "Batch-3 yield was 85% at 4.21."
+    completed_at = datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc)
+    loop = ResearchLoop(loop_id="loop-1", project_id="project-a")
+    iteration = LoopIteration(
+        iteration_id="iteration-1",
+        loop_id=loop.loop_id,
+        iteration_number=1,
+        status="completed",
+        started_at="2026-01-02T03:00:00+00:00",
+        completed_at=completed_at.isoformat(),
+        findings=[
+            Finding(
+                finding_id="finding-1",
+                hypothesis_id="hypothesis-1",
+                statement=statement,
+                evidence_refs=[
+                    EvidenceRef(
+                        source=EvidenceSource.WORKFLOW_OUTPUT,
+                        artifact_id="artifact-1",
+                    )
+                ],
+            )
+        ],
+    )
+    sink = InMemoryFindingSink()
+    outcome = mint_iteration(loop, iteration, sink=sink)
+    assert outcome.errors == []
+    return KnowledgeNode(**sink.nodes["finding-1"]), statement, completed_at
+
+
+def test_research_finding_lineage_creates_linked_claim() -> None:
+    async def run() -> None:
+        node, statement, completed_at = _research_finding_node()
+        db = _ClaimWriteConnection()
+        cache = _typed_claim_cache()
+        assert await tw.write_typed_node(db, cache, node, writer="test") is True
+        row = db.rows["finding-1"]
+        assert row["subject"] == "hypothesis-1"
+        assert row["property"] == "r4:states"
+        assert row["qualifier"] == hashlib.sha1(
+            statement.encode(), usedforsecurity=False
+        ).hexdigest()[:12]
+        assert row["statement"] == statement
+        assert row["stated_at"] == completed_at
+        assert row["lifecycle"] == "candidate"
+        assert row["evidence_refs"] == ["artifact-1"]
+
+    asyncio.run(run())
+
+
+def test_typed_claim_aliases_dates_and_legacy_default_graph() -> None:
+    async def run() -> None:
+        db = _ClaimWriteConnection()
+        cache = _typed_claim_cache()
+        canonical = _typed_claim_node("canonical", subject="canonical-subject")
+        attrs = dict(canonical.attrs)
+        attrs["r4:statedAt"] = attrs.pop("stated_at")
+        canonical = KnowledgeNode(**{**canonical.__dict__, "attrs": attrs})
+        await tw.write_typed_node(db, cache, canonical, writer="test")
+        assert db.rows["canonical"]["stated_at"] == datetime(
+            2026, 1, 1, tzinfo=timezone.utc
+        )
+
+        alias = _typed_claim_node("alias", subject="alias-subject", stated_at="2026-01-02")
+        await tw.write_typed_node(db, cache, alias, writer="test")
+        assert db.rows["alias"]["stated_at"] == datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+        aware = datetime(2026, 1, 3, 12, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        aware_node = _typed_claim_node("aware", subject="aware-subject", stated_at=aware)
+        await tw.write_typed_node(db, cache, aware_node, writer="test")
+        assert db.rows["aware"]["stated_at"] == aware
+        json.dumps(db.node_rows["aware"]["content"])
+        json.dumps(db.node_rows["aware"]["attrs"])
+        assert db.node_rows["aware"]["content"]["undeclared"]["stated_at"] == aware.isoformat()
+
+        legacy = _typed_claim_node("legacy", subject="legacy-subject")
+        legacy = KnowledgeNode(**{**legacy.__dict__, "graph_id": ""})
+        await tw.write_typed_node(db, cache, legacy, writer="test")
+        assert db.node_rows["legacy"]["graph_id"] == ""
+        assert db.rows["legacy"]["graph_id"] == default_graph_id("project-a")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "stated_at",
+    [
+        "2026-01-04T12:00:00+02:00",
+        datetime(2026, 1, 4, 12, tzinfo=timezone(timedelta(hours=2))),
+    ],
+)
+@pytest.mark.parametrize("attribute", ["r4:statedAt", "stated_at"])
+def test_typed_claim_enforce_mode_accepts_datetime_stated_at(
+    stated_at: Any, attribute: str
+) -> None:
+    async def run() -> None:
+        aware = datetime(2026, 1, 4, 12, tzinfo=timezone(timedelta(hours=2)))
+        db = _ClaimWriteConnection()
+        cache = reg.SnapshotCache()
+        cache.put(("project-a", "graph-a"), reg.bundled_snapshot(mode="enforce"))
+        node = KnowledgeNode(
+            node_id="enforced-aware",
+            project_id="project-a",
+            graph_id="graph-a",
+            label="enforced-aware",
+            node_type="concept",
+            node_class="r4:Claim",
+            attrs={attribute: stated_at},
+            content={
+                "undeclared": {
+                    "subject": "sample-enforced",
+                    "property": "r4:temperature",
+                }
+            },
+        )
+        assert await tw.write_typed_node(db, cache, node, writer="test") is True
+        assert db.rows["enforced-aware"]["stated_at"] == aware
+        json.dumps(db.node_rows["enforced-aware"]["attrs"])
+        json.dumps(db.node_rows["enforced-aware"]["content"])
+
+    asyncio.run(run())
+
+
+def test_research_finding_lineage_preserves_enforce_mode() -> None:
+    async def run() -> None:
+        node, _statement, completed_at = _research_finding_node()
+        db = _ClaimWriteConnection()
+        cache = reg.SnapshotCache()
+        cache.put(
+            ("project-a", default_graph_id("project-a")),
+            reg.bundled_snapshot(mode="enforce"),
+        )
+        assert await tw.write_typed_node(db, cache, node, writer="test") is True
+        assert db.rows["finding-1"]["stated_at"] == completed_at
+        assert db.node_rows["finding-1"]["attrs"] == {}
+
+    asyncio.run(run())
+
+
+def test_typed_claim_no_op_node_write_does_not_create_claim() -> None:
+    async def run() -> None:
+        db = _ClaimWriteConnection()
+        db.no_op = True
+        cache = _typed_claim_cache()
+        assert await tw.write_typed_node(
+            db, cache, _typed_claim_node("no-op"), writer="test"
+        ) is False
+        assert not db.rows
+        assert not db.node_rows
+
+    asyncio.run(run())
+
+
+def test_typed_claim_repeated_upsert_is_idempotent() -> None:
+    async def run() -> None:
+        db = _ClaimWriteConnection()
+        cache = _typed_claim_cache()
+        node = _typed_claim_node("repeat")
+        assert await tw.write_typed_node(db, cache, node, writer="test") is True
+        first = deepcopy(db.rows["repeat"])
+        assert await tw.write_typed_node(db, cache, node, writer="test") is True
+        assert db.rows["repeat"] == first
+        assert db.node_writes == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("attrs", "match"),
+    [
+        ({"subject": ""}, "subject"),
+        ({"property": ""}, "property"),
+        ({"stated_at": None}, "stated_at"),
+        ({"evidence_refs": "artifact-1"}, "evidence_refs"),
+        ({"evidence_refs": ["ok", ""]}, "evidence_refs"),
+        ({"lifecycle": "superseded"}, "transition"),
+        ({"lifecycle": "retracted"}, "transition"),
+        ({"superseded_by": "old"}, "history"),
+        ({"revision_of": "old"}, "history"),
+    ],
+)
+def test_typed_claim_rejects_invalid_fields_before_commit(attrs, match) -> None:
+    async def run() -> None:
+        db = _ClaimWriteConnection()
+        with pytest.raises((ValueError, TypeError), match=match):
+            async with db.transaction():
+                await tw.write_typed_node(
+                    db, _typed_claim_cache(), _typed_claim_node("bad", **attrs), writer="test"
+                )
+        assert not db.rows and not db.node_rows and db.node_writes == 0
+
+    asyncio.run(run())
+
+
+def test_typed_claim_rejects_cross_project_and_non_default_legacy_graph() -> None:
+    async def run() -> None:
+        db = _ClaimWriteConnection()
+        db.node_rows["foreign"] = {"project_id": "project-b", "graph_id": "graph-b"}
+        with pytest.raises(ClaimError):
+            await ClaimStore(conn=db).create_claim(
+                _claim("foreign-claim", node_id="foreign")
+            )
+        assert "foreign-claim" not in db.rows
+
+        # A non-default claim graph cannot use the empty-node compatibility path.
+        db.node_rows["non-default"] = {"project_id": "project-a", "graph_id": ""}
+        with pytest.raises(ClaimError):
+            await ClaimStore(conn=db).create_claim(
+                _claim("non-default-claim", graph_id="other-default", node_id="non-default")
+            )
+        assert "non-default-claim" not in db.rows
+
+    asyncio.run(run())
+
+
+def test_public_typed_claim_write_commits_and_rolls_back_together() -> None:
+    async def run() -> None:
+        db = _ClaimWriteConnection()
+        store = KnowledgeStore(_ClaimPool(db))
+        store._snapshots = _typed_claim_cache()
+        assert await store.upsert_node(
+            _typed_claim_node("public-claim"), writer="test"
+        ) is True
+        assert db.commits == 1
+        assert {"public-claim"} == set(db.rows)
+        assert {"public-claim"} == set(db.node_rows)
+
+        db.graphs.pop("graph-a")
+        with pytest.raises(ClaimError):
+            await store.upsert_node(_typed_claim_node("rolled-back"), writer="test")
+        assert db.rollbacks == 1
+        assert "rolled-back" not in db.rows
+        assert "rolled-back" not in db.node_rows
+
+    asyncio.run(run())
 
 
 def _endpoint_in_scope(
