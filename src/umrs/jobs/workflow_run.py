@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import logging
@@ -354,7 +355,7 @@ def _persist_run_artifacts(
     ctx = _RunContext(job=job, attempt=attempt, record=record)
     try:
         prefix = attempt.output_prefix
-        return [
+        artifacts = [
             info
             for full_key, body in blobs.items()
             if (
@@ -371,6 +372,84 @@ def _persist_run_artifacts(
         ]
     finally:
         _close_quietly(owned_conn)
+    _persist_workflow_vision_outputs(record=record, job=job, artifacts=artifacts)
+    return artifacts
+
+
+async def _write_workflow_vision_projections(
+    projections: list[tuple[Any, tuple[Any, ...]]],
+    knowledge_store: Any,
+    catalog_store: Any,
+) -> None:
+    """Write each extracted projection without failing the terminal result."""
+
+    for projection, regions in projections:
+        try:
+            asset = projection.asset
+            for node in (asset, *projection.segmentations):
+                await knowledge_store.upsert_node(node, writer="workflow_run.vision")
+            await asyncio.to_thread(
+                catalog_store.anchor_node,
+                asset.project_id,
+                asset.content["object_key"],
+                asset.node_id,
+            )
+            for region in regions:
+                await asyncio.to_thread(
+                    catalog_store.upsert_region, region, asset.project_id
+                )
+        except Exception:  # vision persistence is best-effort
+            logger.warning("Workflow vision persistence failed; skipped", exc_info=True)
+
+
+async def _persist_workflow_vision_with_pool(
+    projections: list[tuple[Any, tuple[Any, ...]]], catalog_store: Any
+) -> None:
+    from umrs.knowledge.store import KnowledgeStore
+
+    from .knowledge_adapters import _open_pool
+
+    async with _open_pool() as pool:
+        if pool is None:
+            logger.warning(
+                "Workflow vision persistence skipped: knowledge store unavailable"
+            )
+            return
+        await _write_workflow_vision_projections(
+            projections, KnowledgeStore(pool), catalog_store
+        )
+
+
+def _persist_workflow_vision_outputs(
+    *, record: Any, job: Job, artifacts: list[dict[str, Any]]
+) -> None:
+    """Project durable vision outputs after the legacy blob artifacts finish."""
+
+    try:
+        from umrs.shared.catalog_store_access import get_optional_catalog_meta_store
+
+        from .knowledge_adapters import _run_coroutine_sync, job_project
+        from .workflow_vision import extract_workflow_vision_projections
+
+        projections = extract_workflow_vision_projections(
+            record=record, project_id=job_project(job), artifacts=artifacts
+        )
+        if not projections:
+            return
+        catalog_store = get_optional_catalog_meta_store()
+        if catalog_store is None:
+            logger.warning(
+                "Workflow vision persistence skipped: catalog store unavailable"
+            )
+            return
+        _run_coroutine_sync(
+            _persist_workflow_vision_with_pool(projections, catalog_store),
+            "workflow-vision-outputs",
+        )
+    except Exception:  # never change a successful workflow result
+        logger.warning(
+            "Workflow vision output persistence failed; skipped", exc_info=True
+        )
 
 
 class _RunContext:
