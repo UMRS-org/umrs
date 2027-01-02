@@ -375,7 +375,11 @@ def get_catalog_access(
                 "not_found", f"scientific catalog {catalog_id!r} not found"
             )
         )
-    return {"catalog_id": row["catalog_id"], "access": row.get("access", [])}
+    return {
+        "catalog_id": row["catalog_id"],
+        "project_id": row["project_id"],
+        "access": row.get("access", []),
+    }
 
 
 @router.put("/{catalog_id}/access")
