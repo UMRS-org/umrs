@@ -88,6 +88,24 @@ def _vector(raw: Any) -> list[float]:
     return vector
 
 
+def _reason(exc: urllib.error.HTTPError) -> str:
+    """What the endpoint said, for the job's record: one short line. Long runs
+    without a space (an echoed data URI) and addresses are left out."""
+    try:
+        raw = exc.read(65536).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+    try:
+        error = json.loads(raw)["error"]
+        raw = str(error["message"] if isinstance(error, dict) else error)
+    except (KeyError, TypeError, ValueError):
+        pass
+    from umrs.mcp.instances import scrub
+
+    words = scrub(" ".join(word for word in raw.split() if len(word) <= 80))
+    return f": {words[:300]}" if words else ""
+
+
 @dataclass(frozen=True)
 class MediaEncoder:
     """One admitted endpoint; ``model`` is the name its vectors carry."""
@@ -148,7 +166,7 @@ class MediaEncoder:
                 return json.loads(response.read())
         except urllib.error.HTTPError as exc:
             raise MediaEncoderError(
-                f"media encoder {self.model} answered HTTP {exc.code}",
+                f"media encoder {self.model} answered HTTP {exc.code}{_reason(exc)}",
                 permanent=exc.code in (400, 413, 415, 422),
             ) from exc
         except (OSError, ValueError) as exc:
