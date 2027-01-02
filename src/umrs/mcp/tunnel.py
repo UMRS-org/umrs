@@ -2,9 +2,9 @@
 
 D-49.2 defines only the contract shared by a later broker and its trusted-host
 adapter.  An adapter supplies an already authenticated, frame-oriented
-:class:`OutboundTunnelConnection`; this module never constructs one and performs
-no I/O.  Calls and replies carry the exact project, instance, host, and request
-id so a later broker can correlate them without a direct-URL fallback.
+:class:`OutboundTunnelConnection`; this module never constructs one.  Calls and
+replies carry the exact project, instance, host, and request id so a later
+broker can correlate them without a direct-URL fallback.
 
 The codec accepts one complete JSON frame at a time.  It rejects malformed or
 oversized input, duplicate object keys, non-finite numbers (including numeric
@@ -15,10 +15,12 @@ are never copied into them.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
-from typing import Any, Protocol
+from dataclasses import dataclass
+from typing import Any, NoReturn, Protocol
 
 __all__ = [
     "DEFAULT_MAX_ERROR_CODE_BYTES",
@@ -26,6 +28,7 @@ __all__ = [
     "DEFAULT_MAX_REQUEST_ID_BYTES",
     "DEFAULT_MAX_SCOPE_BYTES",
     "OutboundTunnelConnection",
+    "TunnelBroker",
     "TunnelCallError",
     "TunnelCapacityError",
     "TunnelError",
@@ -318,3 +321,280 @@ class TunnelFrameCodec:
             raise TunnelFrameError("error code has an invalid format")
         if len(code.encode("utf-8")) > self.max_error_code_bytes:
             raise TunnelFrameError("error code exceeds its byte limit")
+
+
+@dataclass(frozen=True)
+class _Scope:
+    project_id: str
+    instance_id: str
+    host: str
+
+
+def _scope(project_id: str, instance_id: str, host: str) -> _Scope:
+    """Use the frame codec's one scope validator for registry keys too."""
+    values = {"project_id": project_id, "instance_id": instance_id, "host": host}
+    TunnelFrameCodec()._validate_scope(values)
+    return _Scope(project_id, instance_id, host)
+
+
+@dataclass(eq=False)
+class _Binding:
+    """One injected connection, owned by exactly one broker collection."""
+
+    connection: OutboundTunnelConnection
+    close_task: asyncio.Task[None] | None = None
+    closed: bool = False
+
+
+def _close_task_succeeded(task: asyncio.Task[None]) -> bool:
+    """Inspect a finished close without retaining or exposing its exception."""
+    return not task.cancelled() and task.exception() is None
+
+
+def _consume_close_result(task: asyncio.Task[None]) -> None:
+    """Observe a close that outlives a cancelled registry operation."""
+    if not task.cancelled():
+        task.exception()
+
+
+class TunnelBroker:
+    """Own a bounded set of exact-scope connections, without transport tasks.
+
+    Live bindings belong to ``_bindings``.  Replaced, refused, or closing
+    connections belong to ``_cleanup`` until their close succeeds.  All moves
+    between those owners and all close awaits hold ``_mutation_lock``.  Setting
+    ``_closed`` before waiting for that lock prevents an in-flight replacement
+    from reviving the broker.
+    """
+
+    def __init__(self, *, max_bindings: int = 32) -> None:
+        self._max_bindings = _positive_bound(max_bindings, "max_bindings")
+        self._bindings: dict[_Scope, _Binding] = {}
+        self._cleanup: set[_Binding] = set()
+        self._mutation_lock = asyncio.Lock()
+        self._closed = False
+
+    def has_binding(self, project_id: str, instance_id: str, host: str) -> bool:
+        """Return whether this exact scope has a usable binding."""
+        return (
+            not self._closed and _scope(project_id, instance_id, host) in self._bindings
+        )
+
+    def lookup(
+        self, project_id: str, instance_id: str, host: str
+    ) -> OutboundTunnelConnection:
+        """Return only the connection owned by this exact scope."""
+        binding = self._bindings.get(_scope(project_id, instance_id, host))
+        if binding is not None and (self._closed or binding.closed):
+            raise TunnelUnavailableError("trusted host tunnel is unavailable")
+        if binding is None:
+            raise UnknownInstanceError(
+                "unknown MCP instance for this project and trusted host"
+            )
+        return binding.connection
+
+    async def bind(
+        self,
+        project_id: str,
+        instance_id: str,
+        host: str,
+        connection: OutboundTunnelConnection,
+    ) -> None:
+        """Install a fresh, unowned injected connection.
+
+        A live connection already owned by this broker is never transferred or
+        closed by an alias bind; an identical live scope bind is idempotent.
+        Refused and replaced connections are closed by their owning operation.
+        """
+        try:
+            await self._mutation_lock.acquire()
+        except asyncio.CancelledError:
+            self._close_unowned(connection)
+            raise
+        try:
+            try:
+                scope = _scope(project_id, instance_id, host)
+            except TunnelFrameError as error:
+                if self._owned_connection(connection) is not None:
+                    raise
+                await self._reject(connection, error)
+            if self._closed:
+                if self._owned_connection(connection) is not None:
+                    raise TunnelUnavailableError("tunnel broker is closed")
+                await self._reject(
+                    connection, TunnelUnavailableError("tunnel broker is closed")
+                )
+            if self._reuse_owned_connection(scope, connection):
+                return
+            previous = self._bindings.get(scope)
+            if previous is None:
+                if len(self._bindings) >= self._max_bindings:
+                    await self._reject(
+                        connection,
+                        TunnelCapacityError("trusted tunnel binding limit reached"),
+                    )
+                self._bindings[scope] = _Binding(connection)
+                return
+            await self._replace(scope, previous, connection)
+        finally:
+            self._mutation_lock.release()
+
+    def _reuse_owned_connection(
+        self, scope: _Scope, connection: OutboundTunnelConnection
+    ) -> bool:
+        """Reuse only the same live scope; never close an aliased owner."""
+        owner = self._owned_connection(connection)
+        if owner is None:
+            return False
+        if self._closed:
+            raise TunnelUnavailableError("tunnel broker is closed")
+        if (
+            self._bindings.get(scope) is owner
+            and not owner.closed
+            and owner.close_task is None
+        ):
+            return True
+        raise TunnelUnavailableError("tunnel connection is already owned")
+
+    def _owned_connection(
+        self, connection: OutboundTunnelConnection
+    ) -> _Binding | None:
+        for binding in self._bindings.values():
+            if binding.connection is connection:
+                return binding
+        for binding in self._cleanup:
+            if binding.connection is connection:
+                return binding
+        return None
+
+    def _close_unowned(self, connection: OutboundTunnelConnection) -> None:
+        """Give a lock-acquisition-cancelled connection one cleanup owner."""
+        if self._owned_connection(connection) is not None:
+            return
+        binding = _Binding(connection)
+        self._cleanup.add(binding)
+        self._get_close_task(binding)
+
+    async def close(self) -> None:
+        """Close every owned connection; retry unfinished cleanup on each call."""
+        self._closed = True
+        async with self._mutation_lock:
+            self._cleanup.update(self._bindings.values())
+            # Keep the bounded scope entries as closed tombstones.  Lookup
+            # rejects them, while their identity prevents a post-close alias
+            # from being closed a second time.
+            failure: TunnelUnavailableError | None = None
+            attempted: set[_Binding] = set()
+            while True:
+                pending = self._cleanup - attempted
+                if not pending:
+                    break
+                binding = pending.pop()
+                attempted.add(binding)
+                try:
+                    await self._close_binding(binding)
+                except TunnelUnavailableError as error:
+                    if failure is None:
+                        failure = error
+            if failure is not None:
+                raise failure
+
+    async def _replace(
+        self,
+        scope: _Scope,
+        previous: _Binding,
+        connection: OutboundTunnelConnection,
+    ) -> None:
+        incoming = _Binding(connection)
+        self._cleanup.add(incoming)
+        try:
+            await self._close_binding(previous)
+        except asyncio.CancelledError:
+            # A cancelled replacement still refuses the incoming connection.
+            # Start its close while the old close remains independently owned.
+            self._get_close_task(incoming)
+            if self._bindings.get(scope) is previous:
+                self._bindings.pop(scope, None)
+            if not previous.closed:
+                self._cleanup.add(previous)
+            raise
+        except TunnelUnavailableError:
+            await self._close_failed_incoming(incoming)
+            raise
+        if self._closed:
+            await self._retire(
+                incoming, TunnelUnavailableError("tunnel broker is closed")
+            )
+        self._bindings.pop(scope, None)
+        self._bindings[scope] = incoming
+        self._cleanup.discard(incoming)
+
+    async def _close_failed_incoming(self, binding: _Binding) -> None:
+        """Close an uninstalled replacement without masking the old close error."""
+        try:
+            await self._close_binding(binding)
+        except TunnelUnavailableError:
+            return
+
+    async def _reject(
+        self, connection: OutboundTunnelConnection, error: TunnelError
+    ) -> NoReturn:
+        await self._retire(_Binding(connection), error)
+
+    async def _retire(self, binding: _Binding, error: TunnelError) -> NoReturn:
+        """Best-effort close a refused binding, preserving its typed refusal."""
+        self._cleanup.add(binding)
+        try:
+            await self._close_binding(binding)
+        except TunnelUnavailableError:
+            pass
+        raise error
+
+    def _get_close_task(self, binding: _Binding) -> asyncio.Task[None]:
+        task = binding.close_task
+        if task is not None and task.done() and task.cancelled():
+            task = None
+        if task is None:
+            task = asyncio.create_task(self._close_connection(binding.connection))
+            task.add_done_callback(_consume_close_result)
+            binding.close_task = task
+        return task
+
+    async def _close_binding(self, binding: _Binding) -> None:
+        if binding.closed:
+            self._cleanup.discard(binding)
+            return
+        task = self._get_close_task(binding)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                if task.cancelled():
+                    binding.close_task = None
+                elif _close_task_succeeded(task):
+                    self._mark_closed(binding)
+                else:
+                    binding.close_task = None
+            raise
+        except TunnelUnavailableError:
+            binding.close_task = None
+            raise
+        else:
+            self._mark_closed(binding)
+
+    def _mark_closed(self, binding: _Binding) -> None:
+        binding.closed = True
+        self._cleanup.discard(binding)
+
+    @staticmethod
+    async def _close_connection(connection: OutboundTunnelConnection) -> None:
+        failed = False
+        try:
+            await connection.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - transport text must not cross this boundary
+            failed = True
+        if failed:
+            # Raise after the except block so no raw cause or context is retained.
+            raise TunnelUnavailableError("trusted host tunnel close failed") from None
