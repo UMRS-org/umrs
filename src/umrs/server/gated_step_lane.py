@@ -699,7 +699,12 @@ def check_entrypoint(intent: dict[str, Any], name: str, entrypoint: str) -> None
 
 def _platform_keys() -> set[str]:
     """Keys a gated step's forwarder may never carry: the platform's own."""
-    names = ("OPENAI_API_KEY", "LITELLM_MASTER_KEY", "UMRS_DEFAULT_API_KEY")
+    names = (
+        "OPENAI_API_KEY",
+        "LITELLM_MASTER_KEY",
+        "GATEWAY_LITELLM_SERVICE_KEY",
+        "UMRS_DEFAULT_API_KEY",
+    )
     return {os.environ[n] for n in names if os.environ.get(n)}
 
 

@@ -1360,6 +1360,9 @@ def _bind_step_endpoint(
         "kind": "bentoml" if decision.serving_backend == "bentoml" else "vllm",
         "api_key": decision.api_key or "",
         "headers": dict(decision.headers or {}),
+        # Whether the endpoint takes the site's key (never the key itself):
+        # the lane reads it for a job of the platform's own account only.
+        **({"uses_site_key": True} if decision.uses_site_key else {}),
     }
 
 
