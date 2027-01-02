@@ -3219,6 +3219,16 @@ def _plan_apply_env(ss, serving_plan, env_vars: dict) -> None:
             env_vars.setdefault(str(_k2), str(_v2))
 
 
+def _plan_gpu_share(request, serving_plan, env_vars: dict) -> None:
+    """The roster's GPU memory share beats the model registry's, which is a
+    generic 0.9 on every entry; a value in the request beats both. Without
+    this a small model asks for the whole unified memory and dies at start."""
+    key = "VLLM_GPU_MEM_UTIL"
+    share = serving_plan.env.get(key)
+    if share and key not in (request.env_vars or {}):
+        env_vars[key] = str(share)
+
+
 def _maybe_apply_serving_plan(request, serving_plan, ss, env_vars, **eff) -> dict:
     """Apply plan overrides only when a curated plan was resolved."""
     if serving_plan is None:
@@ -3231,6 +3241,7 @@ def _apply_serving_plan(request, serving_plan, ss, env_vars, **eff) -> dict:
     _plan_apply_scaling(eff, serving_plan, env_vars)
     if request.ttl_sec == 3600 and serving_plan.ttl_sec is not None:
         eff["ttl_sec"] = int(serving_plan.ttl_sec)
+    _plan_gpu_share(request, serving_plan, env_vars)
     _plan_apply_env(ss, serving_plan, env_vars)
     logger.info(
         "Resolved recipe for '%s' (plan=%s): partition=%s nodes=%d gpus=%d "
