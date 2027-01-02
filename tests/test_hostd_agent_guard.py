@@ -109,7 +109,9 @@ ATTACKS = [
     (_set("worker", "env", [["no_proxy", "*"]]), "env_reserved"),
     (_set("worker", "env", [["A=B --privileged", "x"]]), "env_invalid"),
     (_set("worker", "command", "sh -c id"), "command_invalid"),
-    (_set("", "role", "mcp"), "role_not_served"),
+    (_set("", "role", "database"), "role_not_served"),
+    # a session's document renamed to the MCP role: its fields are not MCP's
+    (_set("", "role", "mcp"), "assignment_field_unknown"),
     (_set("", "session_id", "sess-9"), "session_mismatch"),
 ]
 
