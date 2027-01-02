@@ -18,13 +18,16 @@ text names the rule and never the value.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 from collections.abc import Callable
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any
 
 from umrs.hosts.inline import worker_run_args
+from umrs.hosts.mcp_launch import McpInstanceConfig
 from umrs.hosts.runtime import SandboxConfig, WorkerSpec
+from umrs.session_policy.model import PolicyError, normalize_domains
 
 ASSIGNMENT_ID = re.compile(r"asg-[0-9a-f]{32}")
 #: Written into container, network and secret names and into a directory.
@@ -64,9 +67,21 @@ RESERVED_ENV = _runtime_env()
 _ASSIGNMENT_KEYS = frozenset(
     {"assignment_id", "session_id", "role", "sandbox", "worker", "lease"}
 )
+_MCP_ASSIGNMENT_KEYS = frozenset({"assignment_id", "role", "job_id", "mcp", "lease"})
 _WORKER_KEYS = frozenset({"image", "command", "env", "rail_path"})
 _LEASE_KEYS = frozenset({"lease_id", "token", "expires_at", "max_lifetime_at"})
 _TUPLES = ("source_ids", "web_allow_domains")
+_MCP_INSTANCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
+_MCP_SERVER_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+_MCP_PINNED_IMAGE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._:/-]*@)?sha256:[0-9a-f]{64}")
+_MCP_MOUNT_PATH = re.compile(r"/[A-Za-z0-9._/ -]+")
+_MCP_CREDENTIAL_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,62}")
+_MCP_CONFIG_KEYS = frozenset(f.name for f in fields(McpInstanceConfig))
+_MCP_REQUIRED = frozenset(
+    f.name
+    for f in fields(McpInstanceConfig)
+    if f.default is MISSING and f.default_factory is MISSING
+)
 
 
 class OfferRefused(ValueError):
@@ -88,6 +103,24 @@ class Offer:
     spec: WorkerSpec
     lease_id: str
     token: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class McpOffer:
+    """A checked MCP assignment; its lease token is left out of ``repr``."""
+
+    assignment_id: str
+    cfg: McpInstanceConfig
+    lease_id: str
+    token: str = field(repr=False)
+
+    @property
+    def instance_id(self) -> str:
+        return self.cfg.instance_id
+
+    @property
+    def attempt_id(self) -> str:
+        return self.cfg.attempt_id
 
 
 # ── shapes ────────────────────────────────────────────────────────────────
@@ -283,6 +316,122 @@ def assignment_id_of(document: Any) -> str:
     return value if _matches(ASSIGNMENT_ID)(value) else ""
 
 
+def _mcp_value(value: Any, name: str, pattern: re.Pattern[str]) -> str:
+    if not _matches(pattern)(value):
+        raise OfferRefused(f"{name}_invalid")
+    return value
+
+
+def _mcp_cpus(value: Any) -> str:
+    if not isinstance(value, str) or not _CPUS.fullmatch(value) or float(value) <= 0:
+        raise OfferRefused("cpus_invalid")
+    return value
+
+
+def _mcp_image(value: Any, allowed: frozenset[str], name: str) -> str:
+    if not isinstance(value, str) or not _MCP_PINNED_IMAGE.fullmatch(value):
+        raise OfferRefused(f"{name}_invalid")
+    if value not in allowed:
+        refusal = (
+            "image_not_allowed" if name == "image" else "sidecar_image_not_allowed"
+        )
+        raise OfferRefused(refusal)
+    return value
+
+
+def _mcp_strings(value: Any, name: str, check: Callable[[Any], bool]) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or len(value) > 256
+        or not all(check(v) for v in value)
+    ):
+        raise OfferRefused(f"{name}_invalid")
+    return value
+
+
+def _mcp_egress(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise OfferRefused("egress_invalid")
+    try:
+        return tuple(normalize_domains(value, "mcp.egress"))
+    except PolicyError:
+        raise OfferRefused("egress_invalid") from None
+
+
+def _mcp_mounts(value: Any) -> tuple[str, ...]:
+    paths = _mcp_strings(value, "readonly_mounts", _matches(_MCP_MOUNT_PATH))
+    if len(set(paths)) != len(paths):
+        raise OfferRefused("readonly_mounts_invalid")
+    if any(os.path.normpath(path) != path for path in paths):
+        raise OfferRefused("readonly_mounts_invalid")
+    return tuple(paths)
+
+
+def _mcp_credentials(value: Any) -> tuple[str, ...]:
+    keys = _mcp_strings(value, "credentials", _matches(_MCP_CREDENTIAL_KEY))
+    if len(set(keys)) != len(keys):
+        raise OfferRefused("credentials_invalid")
+    return tuple(keys)
+
+
+def _mcp_proxy_image(
+    value: Any, allowed: frozenset[str], egress: tuple[str, ...]
+) -> str:
+    if value == "":
+        if egress:
+            raise OfferRefused("proxy_image_invalid")
+        return ""
+    return _mcp_image(value, allowed, "proxy_image")
+
+
+def read_mcp_config(document: Any, allowed: frozenset[str]) -> McpInstanceConfig:
+    """Read the bounded MCP launch document, never a URL or auth config."""
+    data = _mapping(document, "mcp", _MCP_CONFIG_KEYS)
+    if not _MCP_REQUIRED <= set(data):
+        raise OfferRefused("mcp_field_missing")
+    instance_id = _mcp_value(data.get("instance_id"), "instance_id", _MCP_INSTANCE_ID)
+    attempt_id = _mcp_value(data.get("attempt_id"), "attempt_id", _MCP_INSTANCE_ID)
+    server_name = _mcp_value(data.get("server_name"), "server_name", _MCP_SERVER_NAME)
+    image = _mcp_image(data.get("image"), allowed, "image")
+    egress = _mcp_egress(data.get("egress", []))
+    mounts = _mcp_mounts(data.get("readonly_mounts", []))
+    proxy_image = _mcp_proxy_image(data.get("proxy_image", ""), allowed, egress)
+    credentials = _mcp_credentials(data.get("credentials", []))
+    memory = _mcp_value(data.get("memory", "2g"), "memory", _MEMORY)
+    cpus = _mcp_cpus(data.get("cpus", "1"))
+    pids = data.get("pids", 512)
+    if not _is_int(pids, 1, 65536):
+        raise OfferRefused("pids_invalid")
+    return McpInstanceConfig(
+        instance_id=instance_id,
+        attempt_id=attempt_id,
+        server_name=server_name,
+        image=image,
+        egress=egress,
+        readonly_mounts=mounts,
+        proxy_image=proxy_image,
+        credentials=credentials,
+        memory=memory,
+        cpus=cpus,
+        pids=pids,
+    )
+
+
+def read_mcp_offer(document: Any, allowed: frozenset[str]) -> McpOffer:
+    """Read a ``role=mcp`` claim without changing the session offer contract."""
+    data = _mapping(document, "assignment", _MCP_ASSIGNMENT_KEYS)
+    assignment_id = assignment_id_of(data)
+    if not assignment_id:
+        raise OfferRefused("assignment_id_invalid")
+    if data.get("role") != "mcp":
+        raise OfferRefused("role_not_served")
+    cfg = read_mcp_config(data.get("mcp"), allowed)
+    if data.get("job_id") != cfg.instance_id:
+        raise OfferRefused("job_mismatch")
+    lease_id, token = _lease(data.get("lease"))
+    return McpOffer(assignment_id, cfg, lease_id, token)
+
+
 def read_offer(document: Any, allowed: frozenset[str]) -> Offer:
     """A claim answer's ``assignment`` as an :class:`Offer`, or
     :class:`OfferRefused` naming the first rule it breaks."""
@@ -304,9 +453,12 @@ __all__ = [
     "ASSIGNMENT_ID",
     "RESERVED_ENV",
     "SESSION_ID",
+    "McpOffer",
     "Offer",
     "OfferRefused",
     "assignment_id_of",
+    "read_mcp_config",
+    "read_mcp_offer",
     "read_offer",
     "read_sandbox",
     "read_worker",

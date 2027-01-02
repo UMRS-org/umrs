@@ -811,8 +811,7 @@ class OrchestrationService:
             service_kind = str(request.metadata.get("service_kind") or "openai")
             serving_backend = str(request.metadata.get("serving_backend") or "vllm")
             if service_kind == "bentoml_vision" or serving_backend == "bentoml":
-                submit_env["BENTOML_VISION_DOCKER_PORT"] = str(port)
-                submit_env["RIVAULT_SERVICE_PORT"] = str(port)
+                submit_env.update(co_serve.vision_service_env(port))
             # ADR-109 D-2: a co-served vision sidecar listens on its own port.
             submit_env.update(co_serve.submit_env(request.metadata, port))
             mount_env, mount_metadata = build_mount_environment(
