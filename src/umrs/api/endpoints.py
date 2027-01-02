@@ -3348,6 +3348,10 @@ def _metadata_profiles_and_plan(
         all_extras = _dedupe_profiles(existing_extra, launch_profiles)
         if all_extras:
             env_vars["RIVAULT_EXTRA_PROFILES"] = " ".join(all_extras)
+        if "vision-bentoml" in launch_profiles and "vllm" not in launch_profiles:
+            # The wrapper only adds to its default set, which holds vLLM: name
+            # the whole set, or vLLM starts too and cannot load this model.
+            env_vars.setdefault("RIVAULT_PROFILES", " ".join(launch_profiles))
     if serving_plan is not None:
         metadata["serving_plan_hash"] = serving_plan.plan_hash()
         metadata["serving_plan"] = serving_plan.to_plan_dict()

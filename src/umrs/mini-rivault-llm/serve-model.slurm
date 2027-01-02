@@ -2507,7 +2507,9 @@ if [[ -n "${SLURM_JOB_ID:-}" && -n "${_JOB_INFO_DIR_EFF}" && -d "${_JOB_INFO_DIR
     {
         echo "RIVAULT_STATUS=running"
         echo "RIVAULT_NODE=$(hostname -f 2>/dev/null || hostname)"
-        echo "RIVAULT_LITELLM_PORT=${NGINX_LITELLM_DOCKER_PORT}"
+        # The port the front calls: a vision job serves on its own port, not
+        # on that of the LiteLLM proxy beside it.
+        echo "RIVAULT_LITELLM_PORT=${RIVAULT_SERVICE_PORT:-${NGINX_LITELLM_DOCKER_PORT}}"
         echo "RIVAULT_VLLM_PORT=8000"
         echo "RIVAULT_MODEL_PATH=${VLLM_HOST_MODEL_PATH:-${VLLM_MODEL_PATH:-}}"
         # WP-12 venue leg: first-ready emission at VENUE time (never by the control
