@@ -1378,7 +1378,7 @@ def _registry_models(
     *ctx* sees the catalog (default: every entry, the admin view). A science
     model is never one: it has no endpoint a step could be routed to."""
     try:
-        from umrs.api.endpoints import _capability_satisfied
+        from umrs.api.endpoints import _capabilities_beyond_type, _capability_satisfied
         from umrs.api.models import get_model_store
         from umrs.model_registry.store import AccessContext
 
@@ -1388,11 +1388,12 @@ def _registry_models(
     except Exception as exc:  # noqa: BLE001
         logger.debug("Model registry lookup failed: %s", exc)
         return []
+    tags = _capabilities_beyond_type(capabilities, model_type)
     return [
         entry
         for entry in entries
         if (not model_type or entry.get("model_type") == model_type)
-        and all(_capability_satisfied(entry, tag) for tag in capabilities)
+        and all(_capability_satisfied(entry, tag) for tag in tags)
     ]
 
 

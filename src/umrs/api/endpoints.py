@@ -2059,6 +2059,22 @@ def _capability_satisfied(entry: dict[str, Any] | None, tag: str) -> bool:
     return actual == expected
 
 
+def _capabilities_beyond_type(
+    capabilities: list[str] | None, model_type: str | None
+) -> list[str]:
+    """The tags left to check once the model's type is *model_type*.
+
+    A model of type ``vision`` is a vision model whatever its
+    ``supports_vision`` flag says: detection reads the flag from a chat
+    model's files and finds nothing in a segmentation model's. Only a caller
+    that names the type gets this, so a chat step that wants image input is
+    never sent to a segmentation model.
+    """
+    return [
+        tag for tag in capabilities or [] if (tag, model_type) != ("vision", "vision")
+    ]
+
+
 def _endpoint_passes_capability_filter(
     ep_dict: dict[str, Any],
     capabilities: list[str] | None,
@@ -2072,11 +2088,10 @@ def _endpoint_passes_capability_filter(
         actual_mt = (entry or {}).get("model_type")
         if actual_mt != model_type:
             return False
-    if capabilities:
-        for tag in capabilities:
-            if not _capability_satisfied(entry, tag):
-                return False
-    return True
+    return all(
+        _capability_satisfied(entry, tag)
+        for tag in _capabilities_beyond_type(capabilities, model_type)
+    )
 
 
 def _parse_capabilities_csv(raw: str | None) -> list[str] | None:
