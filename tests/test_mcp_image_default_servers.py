@@ -13,7 +13,6 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -287,13 +286,17 @@ def test_unknown_server_still_fails() -> None:
     assert "unknown packaged MCP server" in result.stderr
 
 
-def test_tool_schemas_match_the_umrs_agent_contract() -> None:
-    spec = spec_from_file_location("mcp_image_entrypoint", ENTRYPOINT)
-    assert spec is not None and spec.loader is not None
-    module = module_from_spec(spec)
-    spec.loader.exec_module(module)
-    manifest, openapi = load_contract()
-    operations, _skipped = build_operations(manifest, openapi)
-    expected = {operation.name: operation.input_schema for operation in operations}
-    for tool in module._API_TOOLS:
-        assert tool["inputSchema"] == expected[tool["name"]]
+@pytest.mark.parametrize(
+    ("server_name", "names"),
+    [
+        ("default-platform-tools", {"model_list", "job_list"}),
+        ("default-rag-search", {"rag_query"}),
+    ],
+)
+def test_tool_schemas_match_the_umrs_agent_contract(server_name: str, names: set[str]) -> None:
+    """Read from the running server: what a client is offered."""
+    with _running_server(server_name, None) as port:
+        offered = {tool["name"]: tool["inputSchema"] for tool in _tools(port)}
+    operations, _skipped = build_operations(*load_contract())
+    assert set(offered) == names
+    assert offered == {op.name: op.input_schema for op in operations if op.name in names}
