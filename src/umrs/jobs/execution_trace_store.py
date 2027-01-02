@@ -340,13 +340,23 @@ class ExecutionTraceStore:
                 logger.warning("DB get_trace failed: %s", exc)
         return self._traces.get(trace_id)
 
-    def get_traces_for_job(self, job_id: str) -> list[TraceRecord]:
-        """Get all traces for a job, ordered by created_at."""
+    def get_traces_for_job(
+        self, job_id: str, *, strict: bool = False
+    ) -> list[TraceRecord]:
+        """Get all traces for a job, ordered by created_at.
+
+        Strict readers need to distinguish a database failure from an empty
+        journal; the legacy readers retain their in-memory fallback.
+        """
+        if strict and self._db_url and not self.db_enabled:
+            self._require_memory_mode("read")
         if self.db_enabled:
             try:
                 return self._db_get_traces_for_job(job_id)
             except Exception as exc:
                 logger.warning("DB get_traces_for_job failed: %s", exc)
+                if strict:
+                    raise
         return sorted(
             [t for t in self._traces.values() if t.job_id == job_id],
             key=lambda t: t.created_at,

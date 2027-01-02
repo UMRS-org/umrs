@@ -285,14 +285,22 @@ class DurableOrchestrationService:
             if isinstance(result, asyncio.CancelledError):
                 raise result
 
-    @staticmethod
     def _set_status_checker(
+        self,
         job_service: JobService,
         orch: OrchestrationService,
         session_store,
         session_gc_backend,
         lanes: dict[str, tuple[Any, Any]],
     ) -> None:
+        from umrs.hosts.registry import HostRegistry
+        from umrs.hosts.work import HostWork
+
+        host_work = HostWork(
+            self.db_pool,
+            registry=HostRegistry(self.db_pool, venue=job_service.site_name),
+            broker=None,
+        )
         status_checker = create_status_checker(
             readiness_poller=orch.readiness_poller,
             registry=orch.registry,
@@ -301,6 +309,7 @@ class DurableOrchestrationService:
             session_store=session_store,
             session_gc_backend=session_gc_backend,
             extension_checkers={v: lane[1] for v, lane in lanes.items()},
+            assignment_lookup=host_work.mcp_assignment,
         )
         job_service.set_status_checker(status_checker)
 

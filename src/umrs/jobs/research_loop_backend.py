@@ -18,12 +18,16 @@ them LOST and requeues the job; the next attempt resumes the campaign.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+from datetime import datetime, timezone
 from typing import Any
 
 from umrs.jobs.models import Job, JobAttempt, JobType
 
 from .backend_refs import parse_backend_ref
+from .execution_trace_store import ExecutionTraceStore
 from .hosted_elsewhere import (
     HOSTED_ELSEWHERE_REFUSAL,
     is_externally_hosted,
@@ -39,9 +43,16 @@ REF_PREFIX = "research_loop_job|"
 DRIVERS = frozenset({"engine", "agent"})
 CLIENT_HOSTED_DETAIL = "client-hosted plan run: its client reports the outcome"
 VENUE_HOSTED_DETAIL = "venue-hosted plan run: its venue worker reports the outcome"
+CLIENT_LEASE_SECONDS = 24 * 60 * 60
+CLIENT_LEASE_EXPIRED = "client_lease_expired"
+_AWAITING_GATE_STATUSES = frozenset(
+    {"awaiting_decision", "awaiting_user", "awaiting_approval"}
+)
 
 
-CLUSTER_VENUE_PATTERN = CLUSTER_VENUE_PREFIX  # re-export; the parser lives in core (U3 S1)
+CLUSTER_VENUE_PATTERN = (
+    CLUSTER_VENUE_PREFIX  # re-export; the parser lives in core (U3 S1)
+)
 
 # ADR-092 slice 6 / 8b: a server-hosted loop whose iteration is a team plan
 # carries the plan on its LOOP RECORD (``metadata.iteration_plan``) and runs
@@ -146,10 +157,17 @@ class ResearchLoopStatusChecker(BackendStatusChecker):
     """
 
     def __init__(
-        self, instance_id: str | None = None, *, cluster_ssh_factory: Any = None
+        self,
+        instance_id: str | None = None,
+        *,
+        cluster_ssh_factory: Any = None,
+        trace_store: Any = None,
+        clock: Any = None,
     ) -> None:
         self._instance_id = instance_id
         self._cluster_ssh_factory = cluster_ssh_factory
+        self._trace_store = trace_store
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     @property
     def job_type(self) -> JobType:
@@ -160,7 +178,7 @@ class ResearchLoopStatusChecker(BackendStatusChecker):
         # records ref drives this checker. Keeping the interface signature.
         spec = getattr(job, "spec", None)
         if is_externally_hosted(spec):
-            return _plan_run_result(spec)
+            return self._externally_hosted_result(attempt, job, spec)
         backend_ref = attempt.backend_ref or ""
         if not backend_ref.startswith(REF_PREFIX):
             return AttemptCheckResult.failed("Unexpected backend reference")
@@ -185,6 +203,46 @@ class ResearchLoopStatusChecker(BackendStatusChecker):
             )
         return result
 
+    def _externally_hosted_result(
+        self, attempt: JobAttempt, job: Job, spec: dict[str, Any]
+    ) -> AttemptCheckResult:
+        if spec.get("hosting") == "client":
+            return self._client_hosted_result(attempt, job)
+        return _plan_run_result(spec)
+
+    def _client_hosted_result(
+        self, attempt: JobAttempt, job: Job
+    ) -> AttemptCheckResult:
+        """Fail a client only after a day without its current attempt reporting."""
+        running = _plan_run_result(job.spec)
+        job_id = getattr(job, "job_id", None) or getattr(attempt, "job_id", None)
+        if not job_id:
+            return running
+        try:
+            traces = _read_traces(self._get_trace_store(), job_id)
+        except Exception:
+            logger.warning("client-hosted loop activity lookup failed", exc_info=True)
+            return running
+
+        latest = _latest_attempt_trace(traces, attempt.attempt_id)
+        if _is_awaiting_gate(latest):
+            return running
+        last_report = _lease_baseline(latest, attempt)
+        now = _as_utc(self._clock())
+        if last_report is None or now is None:
+            return running
+        if _lease_expired(now, last_report):
+            return AttemptCheckResult.failed(CLIENT_LEASE_EXPIRED)
+        return running
+
+    def _get_trace_store(self) -> ExecutionTraceStore:
+        if self._trace_store is None:
+            from .knowledge_adapters import _resolve_knowledge_dsn
+
+            dsn = os.environ.get("UMRS_DB_URL") or _resolve_knowledge_dsn() or None
+            self._trace_store = ExecutionTraceStore(db_url=dsn)
+        return self._trace_store
+
     def _foreign(self, attempt: JobAttempt) -> bool:
         """Another server claimed this attempt (its in-process driver lives there)."""
         return bool(
@@ -192,6 +250,75 @@ class ResearchLoopStatusChecker(BackendStatusChecker):
             and attempt.umrs_instance_id
             and attempt.umrs_instance_id != self._instance_id
         )
+
+
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _latest_attempt_trace(traces: list[Any], attempt_id: str) -> Any | None:
+    current = [trace for trace in traces if trace.attempt_id == attempt_id]
+    if not current:
+        return None
+    return max(current, key=_trace_order)
+
+
+def _read_traces(store: Any, job_id: str) -> list[Any]:
+    """Do not let the durable store's legacy fallback hide a read failure."""
+    if isinstance(store, ExecutionTraceStore):
+        return store.get_traces_for_job(job_id, strict=True)
+    return store.get_traces_for_job(job_id)
+
+
+def _trace_order(trace: Any) -> tuple[datetime, str]:
+    created_at = _as_utc(getattr(trace, "created_at", None))
+    return created_at or _EPOCH, str(getattr(trace, "trace_id", ""))
+
+
+def _lease_baseline(latest: Any, attempt: JobAttempt) -> datetime | None:
+    if latest is not None:
+        return _as_utc(latest.created_at)
+    started_at = getattr(attempt, "started_at", None)
+    created_at = getattr(attempt, "created_at", None)
+    return _as_utc(started_at) or _as_utc(created_at)
+
+
+def _lease_expired(now: datetime, baseline: datetime) -> bool:
+    return (now - baseline).total_seconds() > CLIENT_LEASE_SECONDS
+
+
+def _as_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _is_awaiting_gate(trace: Any) -> bool:
+    if trace is None or trace.step_type != "plan_gate":
+        return False
+    snapshot = trace.outputs_snapshot or {}
+    raw_record = snapshot.get("record", "")
+    if isinstance(raw_record, dict):
+        record = raw_record
+    else:
+        try:
+            record = json.loads(raw_record)
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(record, dict):
+        return False
+    output = record.get("output")
+    if isinstance(output, dict):
+        return output.get("status") in _AWAITING_GATE_STATUSES
+    if isinstance(output, str):
+        return output in _AWAITING_GATE_STATUSES
+    return record.get("status") in _AWAITING_GATE_STATUSES
 
 
 def _plan_run_result(spec: dict) -> AttemptCheckResult:
