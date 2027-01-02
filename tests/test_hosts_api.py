@@ -266,6 +266,26 @@ def test_heartbeat_registers_then_updates_the_profile(site):
     assert host.isolation == PROFILE["isolation"]
 
 
+def test_mcp_role_survives_heartbeat(site):
+    key = site.enroll()
+    site.registry.register(HOST, launch_mode="agent", roles=("session", "mcp"))
+    cfg = McpInstanceConfig(
+        instance_id="mcp-heartbeat",
+        attempt_id="attempt-heartbeat",
+        server_name="docs",
+        image="registry.example/mcp@sha256:" + "d" * 64,
+    )
+    work = HostWork(registry=site.registry, broker=SecretBroker(venue=VENUE))
+    work.offer_mcp(HOST, cfg)
+
+    response = site.beat(key)
+
+    assert response.status_code == 200
+    assert response.json()["state"] == "active"
+    assert site.registry.get(HOST).roles == ("session", "mcp")
+    assert work.claim(HOST).assignment.role == "mcp"
+
+
 def test_heartbeat_keeps_a_drain_and_reports_it(site):
     key = site.enroll()
     site.beat(key)

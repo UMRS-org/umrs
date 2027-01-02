@@ -333,12 +333,13 @@ def heartbeat(
     try:
         check_token_body(claims, raw)
         profile = _parse(HeartbeatBody, raw).model_dump()
+        current = registry.get(claims.host_id)
         host = _key_store(request).spend_token(
             claims,
             lambda cur: registry.register(
                 claims.host_id,
                 launch_mode="agent",
-                roles=AGENT_ROLES,
+                roles=current.roles if current else AGENT_ROLES,
                 cur=cur,
                 **profile,
             ),
