@@ -1176,6 +1176,8 @@ async def delete_file(
     key = validate_key(file_id, project_id, warn_on_rename=True)
     bucket_name = _namespace_bucket(bucket, config, x_user_id)
     _refuse_prefixed_delete(bucket_name, key)
+    if bucket and bucket_name not in _namespaced_buckets(config):
+        _require_lifecycle_owned_bucket(bucket_name, x_user_id)
 
     try:
         s3_client = config.get_client()
@@ -1226,6 +1228,36 @@ def _require_owned_bucket(bucket: str, user_id: str | None) -> None:
                 f"Bucket {bucket!r} is not one of yours or shared with you "
                 "(create one with `r4 bucket create`; list them with "
                 "`r4 bucket list`)",
+            )
+        )
+
+
+def _bucket_lifecycle_owned_by(bucket: str, user_id: str | None) -> bool:
+    """Whether *user_id* may perform lifecycle writes in *bucket*.
+
+    ADR-080 access-list admission is object read/write, not ownership. A
+    recorded personal owner is authoritative (including its ``-output``
+    pair); otherwise retain the provisioned owner-prefix fallback without
+    allowing the shared-access branch to become lifecycle ownership.
+    """
+    from umrs.server import step_staging
+
+    if not user_id:
+        return False
+    personal_owner = step_staging._personal_owner(bucket)
+    if personal_owner is not None:
+        return personal_owner == user_id
+    if step_staging._personal_shared(bucket, user_id):
+        return False
+    return step_staging.bucket_owned_by(bucket, user_id)
+
+
+def _require_lifecycle_owned_bucket(bucket: str, user_id: str | None) -> None:
+    """403 unless *user_id* owns the bucket for lifecycle writes."""
+    if not _bucket_lifecycle_owned_by(bucket, user_id):
+        raise_typed(
+            PlatformError.files(
+                "bucket_denied", f"Bucket {bucket!r} is not owned by user {user_id!r}"
             )
         )
 
