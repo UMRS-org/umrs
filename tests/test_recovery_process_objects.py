@@ -296,3 +296,14 @@ def test_postgres_a_chunk_that_cannot_be_written_leaves_the_file_pending(text_ta
     )
     assert _rows(data_base, table) == [(0, "pending:v1")]
     assert _status(data_base, table, "v1") == "mismatch"
+
+
+def test_postgres_an_object_of_the_upload_route_is_stored(text_table):
+    """``/umrs/files/upload`` names the file in the object's metadata. Without
+    a column of that name the write failed, and the object was never indexed."""
+    data_base, table = text_table
+    sql.store_embeddings_in_db(
+        data_base, [_chunks(0)], table, "b", ["doc.txt"], [None], "text", ["v1"], None,
+        metadata_list=[{"filename": "doc.txt"}],
+    )
+    assert _rows(data_base, table) == [(0, "v1")]

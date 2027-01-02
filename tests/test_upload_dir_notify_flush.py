@@ -1,77 +1,26 @@
-"""upload_dir notifies the server in batches and on abort (plan U1 A3).
+"""``umrs data dir-upload`` notifies the server in batches and on abort (plan U1 A3).
 
 Port of upstream 73ab20a0 (batched PROCESS_OBJECTS) and d8b0b364 (bug fix:
-flush the pending batch when the data queue fails mid-upload). Drives
-``client_umrs._action_s3_transfer`` with fake control/data queues and a fake
-store helper: no ZMQ, no S3.
+flush the pending batch when the data queue fails mid-upload). The bytes go
+through the real file routes on loopback; the two queues are recorders. The
+upload route starts no indexing itself, so these messages are what does.
 """
 
-import os
-from types import SimpleNamespace
+from __future__ import annotations
 
 import pytest
-
-client_umrs = pytest.importorskip("client_umrs")
-
-
-class FakeDataMQ:
-    def __init__(self, fail_after=None):
-        self.fail_after = fail_after
-        self.sent = []
-        self.closed = False
-
-    def notify_s3(self, s3_object):
-        if self.fail_after is not None and len(self.sent) >= self.fail_after:
-            raise RuntimeError("Timeout while sending message")
-        self.sent.append(s3_object)
-
-    def close(self):
-        self.closed = True
-
-
-class FakeControlMQ:
-    def __init__(self, data_mq):
-        self.data_mq = data_mq
-        self.notified = []
-
-    def get_data_queue(self, _username, **_kwargs):
-        return self.data_mq
-
-    def notify_server(self, _username, _cmd, count, blocking=False):
-        self.notified.append((count, blocking))
-        return True
-
-    def close(self):
-        pass
-
-
-class FakeBuckets:
-    def get(self, _alias, **_kwargs):
-        return ("alice", "xp", "text-mod", "/nonexistent/s3cfg", {}, "bucket-x")
-
-    def keys(self):
-        return ["alice-text"]
-
-
-def _store_text_file(_s3, bucket, subdir, in_path, mq, _metadata_args):
-    key = os.path.basename(in_path)
-    if subdir:
-        key = f"{subdir}/{key}"
-    mq.notify_s3(f"s3://{bucket}/{key}")
-    return key
+from tests.data_commands_support import ALIAS, BUCKET, data_site
+from umrs.client import upload_batching
 
 
 @pytest.fixture
-def upload_env(monkeypatch, tmp_path):
-    monkeypatch.setattr(client_umrs, "connect_to_s3", lambda *_a, **_k: (object(), None))
-    monkeypatch.setattr(
-        client_umrs, "check_bucket_name", lambda *_a, **_k: ("bucket-x", True)
-    )
-    monkeypatch.setattr(
-        client_umrs, "check_and_build_metadata", lambda *_a: {"Metadata": {}}
-    )
-    monkeypatch.setattr(client_umrs, "modality_category", lambda _m: "text_file")
-    monkeypatch.setattr(client_umrs, "s3_store_text_file", _store_text_file)
+def site(monkeypatch, tmp_path):
+    with data_site(monkeypatch, tmp_path) as running:
+        yield running
+
+
+@pytest.fixture
+def folder(tmp_path):
     data_dir = tmp_path / "data"
     (data_dir / "nested").mkdir(parents=True)
     for i in range(3):
@@ -81,57 +30,83 @@ def upload_env(monkeypatch, tmp_path):
     return data_dir
 
 
-def _run(data_dir, data_mq, blocking=False):
-    control = FakeControlMQ(data_mq)
-    args = SimpleNamespace(
-        action="upload_dir",
-        bucket_alias="alice-text",
-        path=str(data_dir),
-        k=None,
-        output="json",
-        verbose=False,
-        blocking=blocking,
-        username=None,
-    )
-    ctx = SimpleNamespace(
-        args=args,
-        buckets_cfg=FakeBuckets(),
-        control_mq=control,
-        admin_token=None,
-        connection=None,
-    )
-    rc = client_umrs._action_s3_transfer(ctx)
-    return rc, control
+KEYS = ["f0.txt", "f1.txt", "f2.txt", "nested/g0.txt", "nested/g1.txt"]
 
 
-@pytest.mark.parametrize("blocking", [False, True])
-def test_abort_on_full_data_queue_still_notifies_queued_objects(upload_env, blocking):
-    data_mq = FakeDataMQ(fail_after=3)
-    rc, control = _run(upload_env, data_mq, blocking=blocking)
-    assert rc == 1
-    assert len(data_mq.sent) == 3
+def test_data_transfer_uses_https_with_valid_s3cfg(site, folder):
+    """The stored bytes, the URIs and the reply; no S3 client exists."""
+    done = site.umrs("data", "dir-upload", folder, ALIAS)
+    stored = site.gateway.store.objects
+    assert stored == {(BUCKET, key): (folder / key).read_bytes() for key in KEYS}
+    assert site.control.data.sent == [f"s3://{BUCKET}/{key}" for key in KEYS]
+    assert (done.code, done.reply) == (
+        0,
+        {
+            "status": "ok",
+            "s3_key_list": KEYS,
+            "file_list": [str(folder / key) for key in KEYS],
+            "bucket": BUCKET,
+            "subdir": None,
+            "modality": "text_file",
+        },
+    )
+    assert (site.control.data.closed, site.control.closed) == (True, True)
+
+
+@pytest.mark.parametrize("blocking", [[], ["--blocking"]])
+def test_abort_on_full_data_queue_still_notifies_queued_objects(site, folder, blocking):
+    site.control.data.room = 3
+    done = site.umrs("data", "dir-upload", *blocking, folder, ALIAS)
+    assert done.code == 1 and "Timeout while sending" in done.reply["message"]
     # The three URIs already in the data queue must be announced, or the
-    # server never reads them and the objects stay unindexed.
-    assert sum(count for count, _ in control.notified) == 3
-    # The abort's flush never blocks, --blocking or not (review U1).
-    assert all(not flag for _, flag in control.notified)
+    # server never reads them and the objects stay unindexed. The abort's
+    # flush never blocks, --blocking or not (review U1).
+    assert site.control.notified == [(3, False)]
 
 
-def test_upload_dir_notifies_in_batches(upload_env, monkeypatch):
-    from umrs.client import upload_batching
+def test_abort_on_a_failed_upload_still_notifies_queued_objects(site, folder):
+    site.gateway.store.upload_fileobj = _failing_after(site.gateway.store, 2)
+    done = site.umrs("data", "dir-upload", folder, ALIAS)
+    assert done.code == 1 and "Failed to upload file" in done.reply["message"]
+    assert site.control.data.sent == [f"s3://{BUCKET}/{key}" for key in KEYS[:2]]
+    assert site.control.notified == [(2, False)]
 
+
+def _failing_after(store, good):
+    from botocore.exceptions import ClientError
+
+    real, calls = store.upload_fileobj, []
+
+    def upload_fileobj(*args, **kwargs):
+        calls.append(args)
+        if len(calls) > good:
+            raise ClientError({"Error": {"Code": "SlowDown"}}, "PutObject")
+        real(*args, **kwargs)
+
+    return upload_fileobj
+
+
+def test_upload_dir_notifies_in_batches(site, folder, monkeypatch):
     monkeypatch.setattr(upload_batching, "NOTIFY_BATCH_SIZE", 2)
-    data_mq = FakeDataMQ()
-    rc, control = _run(upload_env, data_mq, blocking=True)
-    assert rc == 0
-    assert len(data_mq.sent) == 5
+    done = site.umrs("data", "dir-upload", "--blocking", folder, ALIAS)
+    assert done.code == 0
     # --blocking applies to every batch, not just the remainder (review U1).
-    assert control.notified == [(2, True), (2, True), (1, True)]
+    assert site.control.notified == [(2, True), (2, True), (1, True)]
 
 
-def test_upload_dir_single_notify_below_batch_size(upload_env):
-    data_mq = FakeDataMQ()
-    rc, control = _run(upload_env, data_mq)
-    assert rc == 0
-    assert control.notified == [(5, False)]
-    assert "s3://bucket-x/nested/g1.txt" in data_mq.sent
+def test_a_rejected_notification_fails_the_command(site, folder):
+    site.control.accepts = False
+    done = site.umrs("data", "dir-upload", folder, ALIAS)
+    assert done.code == 1
+    assert "rejected PROCESS_OBJECTS notification for 5 object(s)" in done.reply["message"]
+
+
+def test_a_second_upload_sends_only_what_changed_and_announces_all(site, folder):
+    assert site.umrs("data", "dir-upload", folder, ALIAS).code == 0
+    (folder / "f1.txt").write_text("changed\n")
+    site.gateway.requests.clear()
+    site.control.notified.clear()
+    assert site.umrs("data", "dir-upload", folder, ALIAS).code == 0
+    assert site.gateway.count("POST", "/files/upload") == 1
+    assert site.gateway.store.objects[(BUCKET, "f1.txt")] == b"changed\n"
+    assert site.control.notified == [(5, False)]

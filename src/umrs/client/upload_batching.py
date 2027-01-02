@@ -31,8 +31,8 @@ class BatchedNotifier:
     """Data-queue proxy that tells the server about queued URIs in batches.
 
     *notify(count, blocking)* sends ``PROCESS_OBJECTS count`` and returns False
-    when the server rejected it. The proxy exposes ``notify_s3`` so it can be
-    handed to the ``s3_store_*`` helpers in place of the data queue.
+    when the server rejected it. The proxy exposes ``notify_s3``, as the data
+    queue does.
 
     *blocking* (``upload_dir --blocking``) applies to every batch, mid-upload
     ones included (review U1); only the flush after an aborted upload never

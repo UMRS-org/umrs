@@ -208,5 +208,3 @@ class TestDownloadResultsCliFlags:
         assert "--no-wait" in text
         assert 'dest="wait"' in text
         assert "--timeout" in text
-        assert "incomplete_error_payload" in text
-        assert "classify_wait_reply" in text

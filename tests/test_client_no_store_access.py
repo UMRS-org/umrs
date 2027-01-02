@@ -3,7 +3,8 @@
 Before 2026-12-26 a profile without a store address got
 ``http://<server>:9000``, and ``umrs login`` wrote that guess into the profile:
 an upload then failed on a port the site does not publish. Hermetic: a temp
-config dir, no socket, no store.
+config dir, no store. The old data commands run against the real file routes on
+loopback, with a valid s3cfg beside them that must stay unread.
 """
 
 from __future__ import annotations
@@ -11,10 +12,10 @@ from __future__ import annotations
 import argparse
 import io
 import json
-from types import SimpleNamespace
 
 import client_umrs
 import pytest
+from tests.data_commands_support import ALIAS, BUCKET, data_site
 from umrs.shared import connection_profiles as cp
 
 FRONT = "front.example"
@@ -141,68 +142,79 @@ def test_profile_init_writes_an_address_only_when_given(monkeypatch):
     assert given["minio_url"] == "https://store.example"
 
 
-# ── the commands that need the store ──────────────────────────────────────
+# ── the old data commands: a local s3cfg is never used ────────────────────
 
 
-class _Queue:
-    closed = False
-
-    def close(self):
-        self.closed = True
-
-
-def _ctx(action: str, s3cfg="", **profile):
-    _write(**profile)
-    return SimpleNamespace(
-        args=SimpleNamespace(action=action, output="json"),
-        connection=cp.resolve_connection(explicit_profile_name="p"),
-        control_mq=_Queue(),
-        user={"username": "alice", "s3_configuration_file": str(s3cfg)},
-    )
+@pytest.fixture
+def site(monkeypatch, tmp_path):
+    with data_site(monkeypatch, tmp_path) as running:
+        yield running
 
 
-def _s3cfg(tmp_path, host_base: str):
-    path = tmp_path / "s3cfg"
-    path.write_text(f"[default]\nhost_base = {host_base}\n")
-    return path
+def test_legacy_commands_never_open_a_local_s3cfg(site, tmp_path):
+    """A valid s3cfg is there and the store it names would answer: the bytes
+    still go over the gateway, and only there."""
+    folder = tmp_path / "in"
+    folder.mkdir()
+    (folder / "a.txt").write_text("one")
+    (folder / "b.txt").write_text("two")
+    results = tmp_path / "out"
+    results.mkdir()
+    site.gateway.store.objects[(f"{BUCKET}-output", "r/a.csv")] = b"1"
+
+    assert site.umrs("data", "upload", folder / "a.txt", f"{ALIAS}/one").code == 0
+    assert site.umrs("data", "dir-upload", folder, f"{ALIAS}/all").code == 0
+    assert site.umrs("data", "download", ALIAS, results).code == 0
+
+    assert site.gateway.store.keys(BUCKET) == ["all/a.txt", "all/b.txt", "one/a.txt"]
+    assert (results / "a.csv").read_bytes() == b"1"
+    assert site.gateway.count("POST", "/files/upload") == 3
+    assert site.gateway.count("GET", "/files/download/") == 1
 
 
+@pytest.mark.parametrize("server", [[], ["--server-ip", "192.0.2.7"]])
+def test_knn_is_refused_by_name(site, tmp_path, server):
+    """It has no form on the server: no store, no request and no queue."""
+    image = tmp_path / "q.png"
+    image.write_bytes(b"png")
+    done = site.umrs(*server, "knn", "5", image, ALIAS)
+    assert done.code == 1
+    assert done.reply["action"] == "knn" and "knn is not available" in done.reply["message"]
+    assert site.gateway.requests == [] and site.control.calls == []
+
+
+@pytest.mark.parametrize("command", ["upload", "dir-upload", "download"])
 @pytest.mark.parametrize(
-    ("action", "instead"),
+    ("change", "message"),
     [
-        ("upload_file", "r4 files upload PATH --bucket"),
-        ("upload_dir", "--recursive"),
-        ("download_results", "r4 files download KEY --bucket"),
-        ("knn", "no form that goes through the server yet"),
+        ({"gateway_url": None}, "needs an https gateway address"),
+        ({"gateway_url": "http://front.example"}, "needs an https gateway address"),
+        ({"token": None}, "Run `umrs login <token>`"),
+        ({"token": "a b"}, "token contains a space"),
+        ({"server": ["--server-ip", "192.0.2.7"]}, "not a ZeroMQ server"),
     ],
 )
-def test_an_old_command_says_what_works_instead(tmp_path, capsys, action, instead):
-    """The s3cfg a server wrote names the server's own loopback address."""
-    ctx = _ctx(action, _s3cfg(tmp_path, "127.0.0.1:9000"))
-    handler = client_umrs._ACTION_HANDLERS[action]
-    assert handler(ctx) == 1
-    message = json.loads(capsys.readouterr().out)["message"]
-    assert "offers no direct storage access that this client knows of" in message
-    assert instead in message and "services.s3_url" in message
-    assert ctx.control_mq.closed
+def test_without_the_gateway_nothing_is_sent(site, tmp_path, command, change, message):
+    """A usable s3cfg is no reason to go to the store instead."""
+    site.change(**change)
+    words = [ALIAS, tmp_path] if command == "download" else [tmp_path, ALIAS]
+    done = site.umrs("data", command, *words)
+    assert done.code == 1 and message in done.reply["message"]
+    assert site.gateway.requests == [] and site.control.calls == []
+    assert site.control.closed
 
 
-def test_a_missing_s3cfg_is_refused_too(tmp_path):
-    assert client_umrs._store_refusal(_ctx("knn", tmp_path / "absent"))
-
-
-@pytest.mark.parametrize(
-    ("host_base", "profile"),
-    [
-        ("store.example", {}),  # the user's own setting
-        ("localhost:9000", {"tunnel": True}),  # the user's own tunnel
-        ("localhost:9000", {"host": "localhost"}),  # a development server here
-        ("localhost:9000", {"services": {"s3_url": "https://store.example"}}),
-    ],
-)
-def test_a_known_address_is_not_refused(tmp_path, host_base, profile):
-    ctx = _ctx("upload_file", _s3cfg(tmp_path, host_base), **profile)
-    assert client_umrs._store_refusal(ctx) == ""
+@pytest.mark.parametrize("command", ["upload", "dir-upload", "download"])
+def test_a_refusal_of_the_server_ends_the_command(site, tmp_path, command):
+    """Another person's bucket: the server decides, and its answer is shown."""
+    site.gateway.user = "mallory"
+    (tmp_path / "f.txt").write_text("x")
+    source = tmp_path / "f.txt" if command == "upload" else tmp_path
+    words = [ALIAS, source] if command == "download" else [source, ALIAS]
+    done = site.umrs("data", command, *words)
+    assert done.code == 1 and done.reply["status"] == "error"
+    assert "is not one of yours or shared with you" in done.reply["message"]
+    assert site.gateway.store.objects == {} and site.control.notified == []
 
 
 def test_profile_show_names_the_absence():

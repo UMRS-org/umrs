@@ -240,25 +240,3 @@ def test_skip_can_be_disabled(sleeps, local_file, monkeypatch):
 def test_missing_local_file_raises(sleeps, tmp_path):
     with pytest.raises(FileNotFoundError):
         s3_upload.upload_local_file(FakeS3(), "b", "k", str(tmp_path / "nope.txt"))
-
-
-# --- s3_store_* wiring ----------------------------------------------------
-
-
-class _RecordingMQ:
-    def __init__(self):
-        self.notified = []
-
-    def notify_s3(self, obj):
-        self.notified.append(obj)
-
-
-def test_store_text_file_skips_unchanged_but_still_notifies(sleeps, local_file):
-    fake = FakeS3(head=_head_for(local_file))
-    mq = _RecordingMQ()
-    key = s3_mod.s3_store_text_file(
-        fake, "bucket", "sub", str(local_file), mq, {"Metadata": {}}
-    )
-    assert key == "sub/doc.txt"
-    assert fake.uploads == []
-    assert mq.notified == ["s3://bucket/sub/doc.txt"]
