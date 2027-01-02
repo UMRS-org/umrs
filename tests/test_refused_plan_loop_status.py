@@ -17,6 +17,7 @@ from umrs.knowledge.loop import LoopPhase, LoopStatus, ResearchLoop
 
 @pytest.fixture
 def client():
+    loop_api._configure_hosting()  # other suites leave it cleared or replaced
     loop_api.clear_loop_store()
     app = FastAPI()
     app.include_router(loop_api.router)
