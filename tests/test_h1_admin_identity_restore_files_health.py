@@ -229,6 +229,77 @@ def test_namespace_buckets_need_no_ownership(files, bucket):
     assert resp.json()["key"] == "proj-a/data/x.bin"
 
 
+def test_delete_from_a_shared_bucket_is_owner_only(files, monkeypatch):
+    from umrs.server import step_staging
+
+    client, s3 = files
+    bucket = "alice-bucket"
+    monkeypatch.setattr(
+        step_staging,
+        "_personal_owner",
+        lambda name: "alice" if name == bucket else None,
+    )
+    # Read/write admission is deliberately broader than lifecycle ownership.
+    monkeypatch.setattr(
+        step_staging,
+        "bucket_owned_by",
+        lambda name, uid: name == bucket and uid in {"alice", "bob"},
+    )
+
+    for uid in ("bob", "carol"):
+        resp = client.delete(
+            "/umrs/files/x.bin",
+            params={"bucket": bucket},
+            headers=_headers(uid, "proj-a"),
+        )
+        assert resp.status_code == 403, resp.text
+        assert resp.headers["x-platform-error-code"] == "files.bucket_denied"
+    assert s3.calls == []
+
+    resp = client.delete(
+        "/umrs/files/x.bin",
+        params={"bucket": bucket},
+        headers=_headers("alice", "proj-a"),
+    )
+    assert resp.status_code == 204, resp.text
+    assert s3.calls == [("delete", bucket, "proj-a/x.bin")]
+
+
+def test_bucket_lifecycle_owned_by_distinguishes_owner_from_access(monkeypatch):
+    from umrs.api.files import _bucket_lifecycle_owned_by
+    from umrs.server import step_staging
+
+    personal = "alice.personal.data"
+    provisioned = "alice.project.data"
+    owners = {personal: "alice", f"{personal}-output": "alice"}
+    admitted = {
+        (personal, "alice"),
+        (personal, "bob"),
+        (provisioned, "alice"),
+        (f"{provisioned}-output", "alice"),
+        ("shared", "bob"),
+    }
+    monkeypatch.setattr(step_staging, "_personal_owner", lambda bucket: owners.get(bucket))
+    monkeypatch.setattr(
+        step_staging,
+        "_personal_shared",
+        lambda bucket, uid: (bucket, uid) == ("shared", "bob"),
+    )
+    monkeypatch.setattr(
+        step_staging,
+        "bucket_owned_by",
+        lambda bucket, uid: (bucket, uid) in admitted,
+    )
+
+    assert _bucket_lifecycle_owned_by(personal, "alice")
+    assert not _bucket_lifecycle_owned_by(personal, "bob")
+    assert _bucket_lifecycle_owned_by(f"{personal}-output", "alice")
+    assert not _bucket_lifecycle_owned_by("shared", "bob")
+    assert _bucket_lifecycle_owned_by(provisioned, "alice")
+    assert _bucket_lifecycle_owned_by(f"{provisioned}-output", "alice")
+    assert not _bucket_lifecycle_owned_by(personal, None)
+
+
 def test_delete_in_the_project_bucket_still_works(files):
     client, s3 = files
     resp = client.delete("/umrs/files/x.bin", headers=_headers("alice", "proj-a"))

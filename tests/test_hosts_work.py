@@ -297,6 +297,47 @@ def test_mcp_claim_uses_mcp_scoped_lease(site):
     assert site.claim(other_key, "host-b").json()["assignment"] is None
 
 
+def _check_mcp_assignment_lookup(site: WorkSite) -> None:
+    site.up(HOST)
+    site.registry.register(HOST, launch_mode="agent", roles=("session", "mcp"))
+    cfg = McpInstanceConfig(
+        instance_id="job-mcp-lookup",
+        attempt_id="attempt-1",
+        server_name="docs",
+        image="registry.example/mcp@sha256:" + "b" * 64,
+        proxy_image="registry.example/proxy@sha256:" + "c" * 64,
+    )
+    offered = site.work.offer_mcp(
+        HOST, cfg, job_id=cfg.instance_id, project="project-a"
+    )
+    assert offered.project == "project-a"
+    found = site.work.mcp_assignment(cfg.instance_id, "project-a", HOST)
+    assert found == offered
+    assert found.state == "offered"
+
+    for job_id, project, host_id in (
+        ("job-unknown", "project-a", HOST),
+        (cfg.instance_id, "project-b", HOST),
+        (cfg.instance_id, "project-a", OTHER),
+    ):
+        assert site.work.mcp_assignment(job_id, project, host_id) is None
+    with patch.object(site.work, "venue", "site-b"):
+        assert site.work.mcp_assignment(cfg.instance_id, "project-a", HOST) is None
+
+    session = site.work.offer(
+        HOST,
+        sandbox("sess-session", project="project-a"),
+        WORKER,
+        job_id="job-session",
+    )
+    assert site.work.mcp_assignment(session.job_id, session.project, HOST) is None
+    assert site.work.get(offered.assignment_id) == offered
+
+
+def test_mcp_assignment_lookup_is_scoped_to_job_and_project(site):
+    _check_mcp_assignment_lookup(site)
+
+
 def test_the_lease_is_the_workers_and_bound_to_the_claiming_host(site):
     given = site.claimed(site.up())
     lease = site.broker.lease_by_plaintext_token(given["lease"]["token"])
@@ -397,6 +438,10 @@ def test_pg_the_latest_assignment_of_a_session_outlives_its_end(pg_pool):
     _latest_after_two_starts(WorkSite(pg_pool))
     other = WorkSite(pg_pool, venue="site-b")
     assert other.work.latest_for_session("sess-1") is None
+
+
+def test_pg_mcp_assignment_lookup_is_scoped_to_job_and_project(pg_pool):
+    _check_mcp_assignment_lookup(WorkSite(pg_pool))
 
 
 def test_a_session_has_one_live_assignment(site):
