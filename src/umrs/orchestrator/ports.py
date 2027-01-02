@@ -20,6 +20,8 @@ import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
+from .endpoint_registry import ENDED_STATUSES
+
 logger = logging.getLogger(__name__)
 
 
@@ -222,7 +224,11 @@ class RegistryLockAllocator(PortAllocator):
 
             # Get ports in use from registry
             endpoints = registry.list_all()
-            used_ports = {e.port for e in endpoints if e.host == host}
+            used_ports = {
+                e.port
+                for e in endpoints
+                if e.host == host and e.status not in ENDED_STATUSES
+            }
 
             # Find available port
             for port in range(self.config.min_port, self.config.max_port + 1):
@@ -237,8 +243,8 @@ class RegistryLockAllocator(PortAllocator):
             return None
 
     def release(self, port: int, host: str) -> bool:
-        """Release is handled by registry endpoint removal."""
-        # Port is released when endpoint is removed from registry
+        """Release is represented by an ended row or registry removal."""
+        # Ended rows no longer count as allocations; active rows release on removal.
         logger.debug(f"Port {port} release delegated to endpoint registry")
         return True
 
@@ -246,7 +252,10 @@ class RegistryLockAllocator(PortAllocator):
         """Check registry for port allocation."""
         registry = self._get_registry()
         endpoints = registry.list_all()
-        return any(e.port == port and e.host == host for e in endpoints)
+        return any(
+            e.port == port and e.host == host and e.status not in ENDED_STATUSES
+            for e in endpoints
+        )
 
 
 class K8sServiceAllocator(PortAllocator):

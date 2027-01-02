@@ -118,7 +118,10 @@ async def test_resume_that_gives_up_cancels_the_job():
     await asyncio.gather(*service._resume_tasks)
 
     assert backend.cancelled == ["391972"]  # nothing left running unregistered
-    assert registry.get_by_job_id("391972") is None
+    failed = registry.get_by_job_id("391972")
+    assert failed is not None
+    assert failed.status is EndpointStatus.FAILED
+    assert failed.error_message == "Readiness check failed: timeout"
 
 
 @pytest.mark.asyncio
