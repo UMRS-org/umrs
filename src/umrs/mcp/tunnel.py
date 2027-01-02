@@ -19,7 +19,7 @@ import asyncio
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NoReturn, Protocol
 
 __all__ = [
@@ -296,16 +296,16 @@ class TunnelFrameCodec:
             self._validate_error(frame["error"])
 
     def _validate_scope(self, frame: dict[str, Any]) -> None:
-        for field in _SCOPE_FIELDS:
-            value = frame.get(field)
+        for scope_field in _SCOPE_FIELDS:
+            value = frame.get(scope_field)
             if not isinstance(value, str) or not value:
-                raise TunnelFrameError(f"{field} must be a non-empty string")
+                raise TunnelFrameError(f"{scope_field} must be a non-empty string")
             try:
                 size = len(value.encode("utf-8"))
             except UnicodeError:
-                raise TunnelFrameError(f"{field} must be valid UTF-8") from None
+                raise TunnelFrameError(f"{scope_field} must be valid UTF-8") from None
             if size > self.max_scope_bytes:
-                raise TunnelFrameError(f"{field} exceeds its byte limit")
+                raise TunnelFrameError(f"{scope_field} exceeds its byte limit")
 
     def _validate_request_id(self, value: Any) -> None:
         if not isinstance(value, str) or _REQUEST_ID.fullmatch(value) is None:
@@ -344,6 +344,10 @@ class _Binding:
     connection: OutboundTunnelConnection
     close_task: asyncio.Task[None] | None = None
     closed: bool = False
+    reader: asyncio.Task[None] | None = None
+    pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    in_flight: set[str] = field(default_factory=set)
+    next_request_id: int = 0
 
 
 def _close_task_succeeded(task: asyncio.Task[None]) -> bool:
@@ -367,12 +371,27 @@ class TunnelBroker:
     from reviving the broker.
     """
 
-    def __init__(self, *, max_bindings: int = 32) -> None:
+    def __init__(
+        self,
+        *,
+        max_bindings: int = 32,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        max_pending_calls: int = 64,
+        call_timeout: float = 30.0,
+    ) -> None:
         self._max_bindings = _positive_bound(max_bindings, "max_bindings")
+        self._max_pending_calls = _positive_bound(max_pending_calls, "max_pending_calls")
+        self._call_timeout = self._validate_timeout(call_timeout)
+        self._codec = TunnelFrameCodec(max_frame_bytes=max_frame_bytes)
         self._bindings: dict[_Scope, _Binding] = {}
         self._cleanup: set[_Binding] = set()
         self._mutation_lock = asyncio.Lock()
         self._closed = False
+
+    @property
+    def pending_count(self) -> int:
+        """Return the number of calls still sending or awaiting a reply."""
+        return sum(len(binding.in_flight) for binding in self._bindings.values())
 
     def has_binding(self, project_id: str, instance_id: str, host: str) -> bool:
         """Return whether this exact scope has a usable binding."""
@@ -433,11 +452,152 @@ class TunnelBroker:
                         connection,
                         TunnelCapacityError("trusted tunnel binding limit reached"),
                     )
-                self._bindings[scope] = _Binding(connection)
+                self._install(scope, _Binding(connection))
                 return
             await self._replace(scope, previous, connection)
         finally:
             self._mutation_lock.release()
+
+    def _install(self, scope: _Scope, binding: _Binding) -> None:
+        """Install one binding and its sole reply reader while serialized."""
+        self._bindings[scope] = binding
+        binding.reader = asyncio.create_task(self._read_loop(scope, binding))
+
+    async def call(
+        self,
+        project_id: str,
+        instance_id: str,
+        host: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Send one exactly scoped call and await its correlated JSON reply."""
+        deadline = asyncio.get_running_loop().time() + self._validate_timeout(
+            self._call_timeout if timeout is None else timeout
+        )
+        binding, request_id, frame, future = await self._prepare_call(
+            _scope(project_id, instance_id, host), payload
+        )
+        try:
+            await asyncio.wait_for(
+                self._send(binding.connection, frame), self._remaining(deadline)
+            )
+            return await asyncio.wait_for(
+                asyncio.shield(future), self._remaining(deadline)
+            )
+        except asyncio.TimeoutError:
+            raise TunnelTimeoutError(code="call_timeout") from None
+        finally:
+            self._abandon(binding, request_id, future)
+
+    async def _prepare_call(
+        self, scope: _Scope, payload: dict[str, Any]
+    ) -> tuple[_Binding, str, bytes, asyncio.Future[dict[str, Any]]]:
+        """Register a pending call atomically with close and replacement."""
+        async with self._mutation_lock:
+            binding = self._bindings.get(scope)
+            if binding is not None and (self._closed or binding.closed):
+                raise TunnelUnavailableError("trusted host tunnel is unavailable")
+            if binding is None:
+                raise UnknownInstanceError(
+                    "unknown MCP instance for this project and trusted host"
+                )
+            if len(binding.in_flight) >= self._max_pending_calls:
+                raise TunnelCapacityError("trusted tunnel pending-call limit reached")
+            request_id = self._new_request_id(binding)
+            frame = self._codec.encode_call(
+                scope.project_id,
+                scope.instance_id,
+                scope.host,
+                request_id,
+                payload,
+            )
+            future = asyncio.get_running_loop().create_future()
+            binding.pending[request_id] = future
+            binding.in_flight.add(request_id)
+            return binding, request_id, frame, future
+
+    @staticmethod
+    def _validate_timeout(value: float) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("timeout must be a positive finite number")
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("timeout must be a positive finite number")
+        return float(value)
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        return remaining
+
+    @staticmethod
+    def _new_request_id(binding: _Binding) -> str:
+        if binding.next_request_id >= 1 << 128:
+            raise TunnelCapacityError("trusted tunnel request-id space exhausted")
+        request_id = f"{binding.next_request_id:032x}"
+        binding.next_request_id += 1
+        return request_id
+
+    @staticmethod
+    async def _send(connection: OutboundTunnelConnection, frame: bytes) -> None:
+        failed = False
+        try:
+            await connection.send(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - transport text must not cross this boundary
+            failed = True
+        if failed:
+            raise TunnelUnavailableError("trusted host tunnel send failed") from None
+
+    @staticmethod
+    def _abandon(
+        binding: _Binding, request_id: str, future: asyncio.Future[dict[str, Any]]
+    ) -> None:
+        """Remove one call and retrieve an exception racing its abandonment."""
+        if binding.pending.get(request_id) is future:
+            binding.pending.pop(request_id, None)
+        binding.in_flight.discard(request_id)
+        if not future.done():
+            future.cancel()
+        elif not future.cancelled():
+            future.exception()
+
+    async def _read_loop(self, scope: _Scope, binding: _Binding) -> None:
+        """Consume only strict replies for this binding; loss handling is D-49.3."""
+        while True:
+            try:
+                encoded = await binding.connection.recv()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - transport errors are untrusted input
+                return
+            if not encoded:
+                return
+            try:
+                frame = self._codec.decode(encoded)
+            except TunnelFrameError:
+                continue
+            self._receive(scope, binding, frame)
+
+    @staticmethod
+    def _receive(scope: _Scope, binding: _Binding, frame: dict[str, Any]) -> None:
+        if frame.get("type") != "reply" or any(
+            frame.get(field) != getattr(scope, field) for field in _SCOPE_FIELDS
+        ):
+            return
+        request_id = frame["request_id"]
+        future = binding.pending.get(request_id)
+        if future is None or future.done():
+            return
+        binding.pending.pop(request_id, None)
+        if "error" in frame:
+            future.set_exception(TunnelCallError(code=frame["error"]["code"]))
+        else:
+            future.set_result(frame["result"])
 
     def _reuse_owned_connection(
         self, scope: _Scope, connection: OutboundTunnelConnection
@@ -467,6 +627,11 @@ class TunnelBroker:
                 return binding
         return None
 
+    def _has_active_calls(self) -> bool:
+        """Check calls before close requests latch the registry closed."""
+        owned = [*self._bindings.values(), *self._cleanup]
+        return any(binding.in_flight or binding.pending for binding in owned)
+
     def _close_unowned(self, connection: OutboundTunnelConnection) -> None:
         """Give a lock-acquisition-cancelled connection one cleanup owner."""
         if self._owned_connection(connection) is not None:
@@ -477,8 +642,12 @@ class TunnelBroker:
 
     async def close(self) -> None:
         """Close every owned connection; retry unfinished cleanup on each call."""
+        if self._has_active_calls():
+            raise TunnelUnavailableError("trusted tunnel close has pending calls")
         self._closed = True
         async with self._mutation_lock:
+            if self._has_active_calls():
+                raise TunnelUnavailableError("trusted tunnel close has pending calls")
             self._cleanup.update(self._bindings.values())
             # Keep the bounded scope entries as closed tombstones.  Lookup
             # rejects them, while their identity prevents a post-close alias
@@ -505,6 +674,11 @@ class TunnelBroker:
         previous: _Binding,
         connection: OutboundTunnelConnection,
     ) -> None:
+        if previous.in_flight or previous.pending:
+            await self._reject(
+                connection,
+                TunnelUnavailableError("trusted tunnel replacement has pending calls"),
+            )
         incoming = _Binding(connection)
         self._cleanup.add(incoming)
         try:
@@ -526,7 +700,7 @@ class TunnelBroker:
                 incoming, TunnelUnavailableError("tunnel broker is closed")
             )
         self._bindings.pop(scope, None)
-        self._bindings[scope] = incoming
+        self._install(scope, incoming)
         self._cleanup.discard(incoming)
 
     async def _close_failed_incoming(self, binding: _Binding) -> None:
@@ -572,6 +746,7 @@ class TunnelBroker:
                 if task.cancelled():
                     binding.close_task = None
                 elif _close_task_succeeded(task):
+                    await self._finish_reader(binding)
                     self._mark_closed(binding)
                 else:
                     binding.close_task = None
@@ -580,7 +755,19 @@ class TunnelBroker:
             binding.close_task = None
             raise
         else:
+            await self._finish_reader(binding)
             self._mark_closed(binding)
+
+    @staticmethod
+    async def _finish_reader(binding: _Binding) -> None:
+        """Close has already woken recv; cancellation is only a final backstop."""
+        reader = binding.reader
+        if reader is None or reader is asyncio.current_task():
+            return
+        if not reader.done():
+            reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        binding.reader = None
 
     def _mark_closed(self, binding: _Binding) -> None:
         binding.closed = True
