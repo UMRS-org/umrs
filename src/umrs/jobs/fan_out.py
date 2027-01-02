@@ -311,10 +311,12 @@ def _end_attempts(cur: Any, rows: list[Row], reason: str) -> None:
     )
 
 
-def _requeue_rows(cur: Any, job_ids: list[str], status: str) -> list[str]:
-    """Set the failed and cancelled jobs among *job_ids* to *status*, with a
-    new budget of tries; their ids. Those that carry an approval are marked
-    as started again (:data:`RESTARTED_AT_KEY`)."""
+def _requeue_rows(
+    cur: Any, job_ids: list[str], status: str, *, statuses: frozenset[str] = _STOPPED
+) -> list[str]:
+    """Set the jobs in *statuses* among *job_ids* to *status*, with a new
+    budget of tries; their ids. Those that carry an approval are marked as
+    started again (:data:`RESTARTED_AT_KEY`)."""
     now = _now()
     cur.execute(
         f"""
@@ -328,7 +330,7 @@ def _requeue_rows(cur: Any, job_ids: list[str], status: str) -> list[str]:
             WHERE job_id = ANY(%s) AND status = ANY(%s)
             RETURNING job_id
         """,
-        (status, now, now, job_ids, sorted(_STOPPED)),
+        (status, now, now, job_ids, sorted(statuses)),
     )
     requeued = [row["job_id"] for row in cur.fetchall()]
     if requeued:
@@ -417,11 +419,10 @@ def _retry_child(conn: Any, parent: Row, job_id: str) -> str | None:
     return None
 
 
-def retry_family(conn: Any, job_id: str) -> str | None:
-    """Run a failed or cancelled job again: a parent's failed and cancelled
-    children; a child with the children cancelled for want of it. Returns why
-    it cannot be retried, None when it was."""
-    parent, job = lock_family(conn, job_id)
+def _retry_locked_family(
+    conn: Any, parent: Row | None, job: Row | None, job_id: str
+) -> str | None:
+    """Apply the ordinary failed/cancelled retry rules to locked rows."""
     if job and job["fan_out_child_job_ids"]:
         return _retry_parent(conn, job)
     if job is None or job["status"] not in _STOPPED:
@@ -431,6 +432,32 @@ def retry_family(conn: Any, job_id: str) -> str | None:
     with _cursor(conn) as cur:
         _requeue_rows(cur, [job_id], _QUEUED)
     return None
+
+
+def _reproduce_completed(
+    conn: Any, parent: Row | None, job: Row, job_id: str
+) -> str | None:
+    """Requeue one completed standalone job without touching its commit."""
+    if parent or job["fan_out_child_job_ids"]:
+        return "completed fan-out jobs cannot be reproduced"
+    with _cursor(conn) as cur:
+        requeued = _requeue_rows(cur, [job_id], _QUEUED, statuses=_DONE)
+    return None if requeued else "job is no longer completed"
+
+
+def retry_family(
+    conn: Any, job_id: str, *, include_completed: bool = False
+) -> str | None:
+    """Run a failed or cancelled job again, or a completed job when asked.
+
+    Reproduction is an explicit mode: ordinary retries never requeue a
+    completed job. The completed mode is limited to standalone jobs; fan-out
+    parents and children retain their dependency rules.
+    """
+    parent, job = lock_family(conn, job_id)
+    if include_completed and job and job["status"] in _DONE:
+        return _reproduce_completed(conn, parent, job, job_id)
+    return _retry_locked_family(conn, parent, job, job_id)
 
 
 __all__ = [

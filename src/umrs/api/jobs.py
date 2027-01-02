@@ -2082,6 +2082,17 @@ async def presign_for_attempt(
     }
 
 
+def _reproduce_completed(store: JobStore, job_id: str) -> None:
+    """Requeue a completed job under the same lock as an ordinary retry."""
+    from ..jobs import fan_out
+
+    with store._get_conn() as conn, store._advisory_lock(conn, job_id):
+        refusal = fan_out.retry_family(conn, job_id, include_completed=True)
+        if refusal:
+            raise InvalidTransitionError(f"Cannot reproduce job {job_id} ({refusal})")
+        conn.commit()
+
+
 @router.post(
     "/{job_id}/reproduce",
     summary="Reproduce a job (executor-backed replay, P7b)",
@@ -2112,7 +2123,13 @@ async def reproduce_job(
     _refuse_rerun(request, caller, store, job)
     drift = _drift_window(store, job_id)
     try:
-        await asyncio.to_thread(store.retry_job, job_id)
+        if getattr(job, "status", None) in (
+            JobStatus.COMPLETED,
+            JobStatus.ALL_COMPLETE,
+        ):
+            await asyncio.to_thread(_reproduce_completed, store, job_id)
+        else:
+            await asyncio.to_thread(store.retry_job, job_id)
     except InvalidTransitionError as exc:
         raise_typed(PlatformError.jobs("conflict", str(exc)), cause=exc)
     return {
