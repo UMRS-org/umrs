@@ -295,6 +295,7 @@ class HostWork:
         cfg: McpInstanceConfig,
         *,
         job_id: str = "",
+        project: str = "",
     ) -> Assignment:
         """Offer an already validated MCP instance to exactly ``host_id``."""
         document = mcp_document(cfg)
@@ -307,6 +308,7 @@ class HostWork:
             session_id=cfg.instance_id,
             role="mcp",
             job_id=durable_job_id,
+            project=project,
             worker=document,
         )
         with self._backend.tx() as tx:
@@ -354,6 +356,21 @@ class HostWork:
         follows a session reads once the assignment is no longer live."""
         with self._backend.tx() as tx:
             return self._backend.latest_session(tx, self.venue, session_id)
+
+    def mcp_assignment(
+        self, job_id: str, project: str, host_id: str
+    ) -> Assignment | None:
+        """Return the newest matching MCP assignment, including its state.
+
+        The read is scoped to this venue and the supplied job, project and
+        host. Historical rows are ordered by ``offered_at`` (the assignment's
+        creation timestamp), so a restarted instance has one deterministic
+        answer; no claim, lock or other write is performed.
+        """
+        with self._backend.tx() as tx:
+            return self._backend.mcp_assignment(
+                tx, self.venue, job_id, project, host_id
+            )
 
     def live_on_host(self, host_id: str) -> list[Assignment]:
         with self._backend.tx() as tx:
