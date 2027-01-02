@@ -8,7 +8,8 @@ the instance's life, status = the registry truth (health-checked).
 
 A server registered with ``placement: frontend`` is started by UMRS on
 the front (``jobs/mcp_executor.py``, SH-M2); its attempt fails
-``mcp.executor_unavailable`` where the site configured no MCP image. Any
+``mcp.executor_unavailable`` where the site configured no MCP image. A
+``trusted:<host>`` placement is accounted for by its host assignment. Any
 other placement is accounted for only: the instance runs elsewhere and the
 checker probes its registered URL.
 """
@@ -102,6 +103,24 @@ def _installed_registry() -> Any:
     from .adapters import _mcp_registry_factory
 
     return _mcp_registry_factory()
+
+
+def _assignment_lookup_for(registry_factory):
+    """Read trusted assignments through the installed store's site pool."""
+
+    def lookup(job_id, project, host_id):
+        registry = _registry_from(registry_factory)
+        pool = getattr(registry, "_pool", None)
+        if pool is None:
+            return None
+        from umrs.hosts.registry import HostRegistry
+        from umrs.hosts.work import HostWork
+
+        # This is a read-only lookup; HostWork's broker is needed for writes.
+        work = HostWork(pool, registry=HostRegistry(pool), broker=None)
+        return work.mcp_assignment(job_id, project, host_id)
+
+    return lookup
 
 
 @functools.cache
@@ -200,7 +219,7 @@ async def _probe_server(url: str, use_allowlist: bool = False) -> tuple[bool, st
 
 
 class McpServerStatusChecker(BackendStatusChecker):
-    """Health-check the registered server's URL; the registry is truth.
+    """Check the registered server; the registry and host work are truth.
 
     Healthy → running (a long-lived instance: the attempt IS its life);
     probe failure → failed with the named probe detail; degraded or
@@ -208,9 +227,12 @@ class McpServerStatusChecker(BackendStatusChecker):
     does not answer → unknown, asked again next cycle. An instance
     the front started is checked by its executor, never through a URL."""
 
-    def __init__(self, registry_factory=None, executor=front_executor) -> None:
+    def __init__(
+        self, registry_factory=None, executor=front_executor, assignment_lookup=None
+    ) -> None:
         self._registry_factory = registry_factory
         self._executor_factory = executor
+        self._assignment_lookup = assignment_lookup
 
     @property
     def job_type(self) -> JobType:
@@ -258,6 +280,8 @@ class McpServerStatusChecker(BackendStatusChecker):
         server, refusal = self._registered(
             server_id, project_key(getattr(job, "project_id", None))
         )
+        if str(getattr(server, "placement", "")).startswith("trusted:"):
+            return self._check_trusted_assignment(attempt, job, server)
         if "instance" in fields:
             return await self._check_instance(attempt, job, fields["instance"], refusal)
         if refusal is not None:
@@ -268,6 +292,32 @@ class McpServerStatusChecker(BackendStatusChecker):
             result.metrics = {"mcp_server_id": server_id}
             return result
         return AttemptCheckResult.failed(f"instance unhealthy: {detail}")
+
+    def _check_trusted_assignment(self, attempt, job, server) -> AttemptCheckResult:
+        """Read this attempt's assignment; never probe a trusted server's URL."""
+        if self._assignment_lookup is None:
+            return AttemptCheckResult.unknown()
+        host_id = server.placement.removeprefix("trusted:")
+        try:
+            assignment = self._assignment_lookup(
+                job.job_id, project_key(getattr(job, "project_id", None)), host_id
+            )
+        except Exception:  # a store outage is retried next cycle
+            logger.exception("trusted MCP assignment lookup failed")
+            return AttemptCheckResult.unknown()
+        if assignment is None:
+            return AttemptCheckResult.unknown()
+        if not assignment.live:
+            detail = assignment.end_reason or assignment.state
+            return AttemptCheckResult.failed(f"mcp.assignment_ended: {detail}")
+        assigned_attempt = assignment.worker.get("attempt_id")
+        if assigned_attempt != attempt.attempt_id:
+            return AttemptCheckResult.failed(
+                "mcp.assignment_attempt_mismatch: assignment belongs to another attempt"
+            )
+        result = AttemptCheckResult.running(detail=f"trusted assignment {assignment.state}")
+        result.metrics = {"mcp_server_id": server.server_id}
+        return result
 
     async def _check_instance(
         self,
@@ -284,7 +334,7 @@ class McpServerStatusChecker(BackendStatusChecker):
         return await executor.check(job.job_id, attempt, recorded)
 
 
-def build_mcp_server_services(registry_factory=None):
+def build_mcp_server_services(registry_factory=None, assignment_lookup=None):
     """Adapter-registry entry: backend + checker sharing one registry
     (without one, whatever the sidecar has installed at the time of use).
 
@@ -295,7 +345,11 @@ def build_mcp_server_services(registry_factory=None):
     _boot_deadline()
     if registry_factory is None:
         registry_factory = _installed_registry
+    if assignment_lookup is None:
+        assignment_lookup = _assignment_lookup_for(registry_factory)
     return {
         "backend": McpServerBackend(registry=registry_factory),
-        "checker": McpServerStatusChecker(registry_factory=registry_factory),
+        "checker": McpServerStatusChecker(
+            registry_factory=registry_factory, assignment_lookup=assignment_lookup
+        ),
     }

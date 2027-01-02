@@ -6,6 +6,9 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import umrs.jobs.mcp_server as mcp_server
+from umrs.hosts.mcp_launch import McpInstanceConfig
+from umrs.hosts.work import mcp_document
 from umrs.jobs.mcp_server import (
     McpServerBackend,
     McpServerStatusChecker,
@@ -15,10 +18,19 @@ from umrs.jobs.models import DEFAULT_BACKOFFS, JobType
 
 
 class _Server:
-    def __init__(self, server_id="mcp-1", name="srv", url="http://127.0.0.1:9101"):
+    def __init__(
+        self,
+        server_id="mcp-1",
+        name="srv",
+        url="http://127.0.0.1:9101",
+        placement="local",
+        project_id=None,
+    ):
         self.server_id = server_id
         self.name = name
         self.url = url
+        self.placement = placement
+        self.project_id = project_id
 
 
 class _Registry:
@@ -117,6 +129,79 @@ def test_checker_refuses_degraded_and_absent_refs():
     result = _run(checker.check_status(attempt, _job({})))
     assert result.status == "failed"
     assert "left the registry" in result.exit_reason
+
+
+def _trusted_assignment(attempt_id="a-1", state="running"):
+    cfg = McpInstanceConfig(
+        instance_id="j-1", attempt_id=attempt_id, server_name="srv", image="image"
+    )
+    return SimpleNamespace(
+        state=state,
+        live=state != "ended",
+        worker=mcp_document(cfg),
+        end_reason="host: exited" if state == "ended" else "",
+    )
+
+
+def test_trusted_status_uses_host_assignment_not_url(monkeypatch):
+    async def forbidden_probe(url, use_allowlist):
+        raise AssertionError("a trusted server's registered URL must not be probed")
+
+    monkeypatch.setattr("umrs.jobs.mcp_server._probe_server", forbidden_probe)
+    current = _trusted_assignment()
+    calls = []
+
+    def lookup(job_id, project, host_id):
+        calls.append((job_id, project, host_id))
+        return current
+
+    server = _Server(placement="trusted:host-a", project_id="p")
+    checker = McpServerStatusChecker(
+        registry_factory=_Registry([server]), assignment_lookup=lookup
+    )
+    attempt = _attempt()
+    attempt.backend_ref = "mcp_server|id=mcp-1"
+    job = _job({})
+
+    result = _run(checker.check_status(attempt, job))
+    assert result.status == "running"
+    assert result.metrics == {"mcp_server_id": "mcp-1"}
+    assert calls == [("j-1", "p", "host-a")]
+
+    current = None
+    assert _run(checker.check_status(attempt, job)).status == "unknown"
+
+    current = _trusted_assignment(attempt_id="a-old")
+    result = _run(checker.check_status(attempt, job))
+    assert result.status == "failed"
+    assert result.exit_reason.startswith("mcp.assignment_attempt_mismatch:")
+
+    current = _trusted_assignment(state="ended")
+    result = _run(checker.check_status(attempt, job))
+    assert result.status == "failed"
+    assert result.exit_reason == "mcp.assignment_ended: host: exited"
+
+
+def test_services_wire_host_assignment_lookup(monkeypatch):
+    registry = _Registry([_Server(placement="trusted:host-a", project_id="p")])
+    registry._pool = object()
+    calls = []
+    work = SimpleNamespace(
+        mcp_assignment=lambda *args: calls.append(args) or _trusted_assignment()
+    )
+    monkeypatch.setattr("umrs.hosts.work.HostWork", lambda *_args, **_kwargs: work)
+    monkeypatch.setattr(
+        "umrs.hosts.registry.HostRegistry", lambda _pool: SimpleNamespace(venue="site")
+    )
+
+    services = mcp_server.build_mcp_server_services(registry)
+    attempt = _attempt()
+    attempt.backend_ref = "mcp_server|id=mcp-1"
+
+    result = _run(services["checker"].check_status(attempt, _job({})))
+
+    assert result.status == "running"
+    assert calls == [("j-1", "p", "host-a")]
 
 
 def test_kind_registered_everywhere():
