@@ -279,6 +279,9 @@ def _seconds_left(
     deadline = _granted_deadline(endpoint) or (
         endpoint.created_at + timedelta(seconds=walltime_sec)
     )
+    # A missing window is stored as None (or 0 by older registry rows).
+    if endpoint.expires_at:
+        deadline = min(deadline, endpoint.expires_at)
     return (deadline - now).total_seconds()
 
 
