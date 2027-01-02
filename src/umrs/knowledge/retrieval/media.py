@@ -3,8 +3,8 @@ question (ADR-083 amendment 2027-01-02).
 
 Its hits are a list of their own beside the passages. They are never fused
 with them: a cosine in the media space says nothing about one in the text
-space, and a reader model takes text. ``score`` has no calibrated null yet
-(ADR-083 D-5), so a hit is a candidate, not evidence of a match.
+space, and a reader model takes text. Each modality's media-space null turns
+``score`` into a calibrated sufficiency verdict (ADR-083 D-5, D-60.4).
 """
 
 from __future__ import annotations
@@ -16,13 +16,20 @@ from typing import Any
 from umrs.knowledge import media_embedding
 from umrs.knowledge.access_scope import artifact_alive_predicate
 
-from . import ann
+from . import ann, media_nulls, media_verdicts
 from .dense import _exclude_clause, as_content, gate_clause, query_rows
 from .types import RetrieveSpec
 
 logger = logging.getLogger(__name__)
 
 MEDIA_LIMIT = 4
+_NULL_FAILURES = frozenset(
+    {
+        media_nulls.REASON_ENCODER_UNAVAILABLE,
+        media_nulls.REASON_PROBE_ENCODER_FAILURE,
+        media_nulls.REASON_UNTRUSTWORTHY_SPACE,
+    }
+)
 _COLUMNS = (("e.node_id", "node_id"), ("n.content::text", "content"))
 _SOURCES_SQL = (
     "SELECT n.node_id, a.metadata->>'source_name', a.source_ref FROM knowledge_nodes n "
@@ -41,11 +48,18 @@ def _where(spec: RetrieveSpec) -> tuple[str, list[Any]]:
 
 
 def _nearest(
-    pool: Any, spec: RetrieveSpec, limit: int
+    pool: Any,
+    spec: RetrieveSpec,
+    limit: int,
+    *,
+    encoder: Any = None,
+    space: Any = None,
 ) -> list[tuple[float, str, dict]]:
     """``(cosine, node id, content)``, best first, over the space's modalities."""
-    encoder = media_embedding.media_encoder(spec.project_id)
-    space = ann.query_space(pool, encoder.model)
+    if encoder is None:
+        encoder = media_embedding.media_encoder(spec.project_id)
+    if space is None:
+        space = ann.query_space(pool, encoder.model)
     vector = encoder.encode_queries([spec.query], space.query_prefix)[0]
     where, params = _where(spec)
     found = []
@@ -94,15 +108,31 @@ def _named(
     return out
 
 
+def _null_lane_failure(nulls: media_nulls.MediaNulls) -> str:
+    """Return an encoder/space failure, leaving ordinary missing nulls scoped."""
+    reasons = (nulls.reason, *nulls.reasons.values())
+    return next((reason for reason in reasons if reason in _NULL_FAILURES), "")
+
+
 def media_lane(
     pool: Any, spec: RetrieveSpec, *, limit: int = MEDIA_LIMIT
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """``(hits, lane report)``. A lane reports its failure, it never raises:
     an encoder that is down leaves the text answer as it is."""
     started = time.perf_counter()
-    report: dict[str, Any] = {"status": "ok", "calibrated": False}
     try:
-        hits = _named(pool, spec, _nearest(pool, spec, limit))
+        encoder = media_embedding.media_encoder(spec.project_id)
+        space = ann.query_space(pool, encoder.model)
+        hits = _named(
+            pool, spec, _nearest(pool, spec, limit, encoder=encoder, space=space)
+        )
+        nulls = media_nulls.load_media_nulls(pool, spec, encoder, space=space)
+        failure = _null_lane_failure(nulls)
+        if failure:
+            raise RuntimeError(failure)
+        hits, report = media_verdicts.summarize_media_hits(
+            hits, nulls.nulls, nulls.counts
+        )
     except Exception as exc:  # noqa: BLE001 — reported, never raised
         logger.warning("media lane failed: %s", exc)
         hits, report = [], {"status": "unavailable", "reason": str(exc)[:300]}
