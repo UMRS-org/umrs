@@ -924,6 +924,7 @@ class OrchestrationService:
         except Exception as e:
             logger.exception(f"Provision failed: {e}")
             if job_id is not None:
+                self.registry.mark_failed(job_id, str(e))
                 try:
                     await self._cleanup_failed_job(
                         job_id,
@@ -1717,7 +1718,7 @@ class OrchestrationService:
         port: int,
         allocated_host: str | None = None,
     ):
-        """Clean up resources after a failed provision."""
+        """Release resources after a failed provision, retaining its FAILED row."""
         try:
             await self.backend.cleanup(job_id)
         except Exception as e:
@@ -1726,7 +1727,6 @@ class OrchestrationService:
         self.port_manager.release(port, host)
         if allocated_host and allocated_host != host:
             self.port_manager.release(port, allocated_host)
-        self.registry.remove(job_id)
 
     async def reconcile_stale_endpoints(
         self,

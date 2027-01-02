@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from umrs.orchestrator.base import JobStatus
-from umrs.orchestrator.endpoint_registry import EndpointRegistry
+from umrs.orchestrator.endpoint_registry import EndpointRegistry, EndpointStatus
 from umrs.orchestrator.readiness import (
     BACKEND_JOB_ENDED,
     ReadinessConfig,
@@ -111,7 +111,10 @@ async def test_ended_backend_job_fails_provision_and_cleans_up(monkeypatch):
     assert result.success is False
     assert result.error == BACKEND_JOB_ENDED
     assert backend.cleanup_calls == ["4242"]
-    assert service.registry.get_by_job_id("4242") is None
+    failed = service.registry.get_by_job_id("4242")
+    assert failed is not None
+    assert failed.status is EndpointStatus.FAILED
+    assert failed.error_message == BACKEND_JOB_ENDED
 
 
 def _capture_readiness_timeout(monkeypatch) -> dict:

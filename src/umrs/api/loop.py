@@ -847,6 +847,105 @@ def _resolve_loop_workflow(
     return name
 
 
+def _loop_run_params(loop: ResearchLoop, experiment: Any | None) -> dict[str, Any]:
+    """The parameter names one experiment's workflow run receives."""
+    hypothesis_id = getattr(experiment, "hypothesis_id", "")
+    if not hypothesis_id and loop.plan and loop.plan.hypotheses:
+        # The engine stamps the selected plan hypothesis before execution.
+        hypothesis_id = "hyp-0"
+    params = {
+        "project_id": loop.project_id,
+        "iteration": loop.current_iteration,
+        "hypothesis_id": hypothesis_id,
+    }
+    if experiment is not None:
+        params.update(dict(getattr(experiment, "parameters", None) or {}))
+        params.setdefault("experiment_id", experiment.experiment_id)
+    params["project_id"] = loop.project_id
+    params.pop("user_id", None)
+    return params
+
+
+def _required_params_without_defaults(schema: dict[str, Any]) -> set[str]:
+    """Required top-level names whose property declaration has no default."""
+    if schema.get("type") != "object" or not isinstance(schema.get("required"), list):
+        return set()
+    properties = schema.get("properties")
+    properties = properties if isinstance(properties, dict) else {}
+    required = set()
+    for name in schema["required"]:
+        if not isinstance(name, str):
+            continue
+        spec = properties.get(name)
+        if not isinstance(spec, dict) or "default" not in spec:
+            required.add(name)
+    return required
+
+
+def _missing_loop_required_params(
+    loop: ResearchLoop, schema: dict[str, Any], experiment: Any | None = None
+) -> list[str]:
+    """Required names without a default or value on one planned run."""
+    if schema.get("type") != "object" or not isinstance(schema.get("required"), list):
+        return []
+    required = _required_params_without_defaults(schema)
+    supplied = _loop_run_params(loop, experiment)
+    return sorted(required - supplied.keys())
+
+
+def _loop_workflow_runs(loop: ResearchLoop, name: str) -> list[tuple[str, Any | None]]:
+    """Effective workflow and experiment for every run the loop can make."""
+    experiments = list(loop.plan.experiments) if loop.plan else []
+    if not experiments:
+        return [(name, None)]
+    return [(_experiment_workflow(experiment) or name, experiment) for experiment in experiments]
+
+
+def _loop_workflow_schema(loop: ResearchLoop, name: str, owner: str) -> dict[str, Any] | None:
+    """Read one schema; None means the catalog or manifest is unavailable."""
+    from umrs.server.workflow_registry_handler import resolve_workflow_for_caller
+
+    from .workflows import _read_entry_workflow_json, _workflow_parameter_schema
+
+    try:
+        entry = resolve_workflow_for_caller(
+            name, owner, caller_project=verified_loop_project(loop)
+        )
+        if entry is None:
+            return {}
+        return _workflow_parameter_schema(_read_entry_workflow_json(entry))
+    except Exception:  # noqa: BLE001 — keep the request-unverified catalog fallback
+        return None
+
+
+def _validate_loop_workflow_params(loop: ResearchLoop, name: str, owner: str) -> None:
+    """Refuse a workflow whose required inputs a planned run cannot supply."""
+    if not name:
+        return
+    resolution = loop.metadata.get("workflow_resolution") or {}
+    if resolution.get("source") == "request-unverified":
+        return
+    schemas: dict[str, dict[str, Any]] = {}
+    missing_by_workflow: dict[str, set[str]] = {}
+    for workflow_name, experiment in _loop_workflow_runs(loop, name):
+        if workflow_name not in schemas:
+            schema = _loop_workflow_schema(loop, workflow_name, owner)
+            if schema is None:
+                return
+            schemas[workflow_name] = schema
+        missing = _missing_loop_required_params(loop, schemas[workflow_name], experiment)
+        missing_by_workflow.setdefault(workflow_name, set()).update(missing)
+    for workflow_name, missing in missing_by_workflow.items():
+        if missing:
+            raise_typed(
+                PlatformError.loops(
+                    "bad_request",
+                    f"Workflow '{workflow_name}' requires parameters the loop does not provide: "
+                    + ", ".join(sorted(missing)),
+                )
+            )
+
+
 def _runs_no_workflow(
     request: StartLoopRequest, engine: AutonomousResearchLoop
 ) -> bool:
@@ -1186,6 +1285,7 @@ async def start_loop(
         # checked its signature); a project share runs only in that project.
         loop.metadata[OWNER_PROJECT_KEY] = _verified_header_project(http_request)
     workflow_name = _resolve_loop_workflow(request, engine, loop, owner)
+    _validate_loop_workflow_params(loop, workflow_name, owner)
     # Snapshot the just-started state for the response: the memory store
     # shares this object with the driver thread, which may complete the loop
     # before this endpoint returns — the POST must still report "started".

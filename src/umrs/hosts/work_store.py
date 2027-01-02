@@ -150,6 +150,23 @@ class MemoryWork:
         ]
         return replace(rows[-1]) if rows else None
 
+    def mcp_assignment(
+        self,
+        _tx: Any,
+        venue: str,
+        job_id: str,
+        project: str,
+        host_id: str,
+    ) -> Assignment | None:
+        rows = [
+            r
+            for r in self._rows.values()
+            if (r.venue, r.job_id, r.project, r.host_id, r.role)
+            == (venue, job_id, project, host_id, "mcp")
+        ]
+        rows.sort(key=lambda r: (r.offered_at, r.assignment_id), reverse=True)
+        return replace(rows[0]) if rows else None
+
     def on_host(
         self,
         _tx: Any,
@@ -211,6 +228,11 @@ _SESSION_SQL = (
 _LATEST_SQL = (
     f"SELECT {_LIST} FROM host_assignments WHERE venue = %s AND session_id = %s"
     " ORDER BY offered_at DESC, assignment_id DESC LIMIT 1"
+)
+_MCP_ASSIGNMENT_SQL = (
+    f"SELECT {_LIST} FROM host_assignments"
+    " WHERE venue = %s AND job_id = %s AND project = %s AND host_id = %s"
+    " AND role = 'mcp' ORDER BY offered_at DESC, assignment_id DESC LIMIT 1"
 )
 _ON_HOST_SQL = (
     f"SELECT {_LIST} FROM host_assignments WHERE venue = %s AND host_id = %s"
@@ -296,6 +318,18 @@ class PgWork:
         self, tx: Any, venue: str, session_id: str
     ) -> Assignment | None:
         tx.execute(_LATEST_SQL, (venue, session_id))
+        row = tx.fetchone()
+        return _assignment(row) if row else None
+
+    def mcp_assignment(
+        self,
+        tx: Any,
+        venue: str,
+        job_id: str,
+        project: str,
+        host_id: str,
+    ) -> Assignment | None:
+        tx.execute(_MCP_ASSIGNMENT_SQL, (venue, job_id, project, host_id))
         row = tx.fetchone()
         return _assignment(row) if row else None
 
