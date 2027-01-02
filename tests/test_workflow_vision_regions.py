@@ -204,6 +204,7 @@ def test_workflow_vision_retry_is_idempotent(
 def test_workflow_without_perception_keeps_legacy_artifact_descriptor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("UMRS_DATA_S3_BUCKET", "umrs-data")
     knowledge, catalog = _stores(monkeypatch)
     payload = json.dumps({}).encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()
