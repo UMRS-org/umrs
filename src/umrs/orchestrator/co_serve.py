@@ -259,6 +259,20 @@ def submit_env(metadata: dict[str, Any] | None, primary_port: int) -> dict[str, 
     return {"BENTOML_VISION_DOCKER_PORT": str(co_port(primary_port))}
 
 
+def vision_service_env(port: int) -> dict[str, str]:
+    """Ports of a job whose service is the vision model itself.
+
+    The front reaches the vision service on ``port``. The job's LiteLLM proxy
+    runs beside it and is published by the same container, so it needs another
+    port: two publishes of one port end the start ("rootlessport conflict").
+    """
+    return {
+        "BENTOML_VISION_DOCKER_PORT": str(port),
+        "RIVAULT_SERVICE_PORT": str(port),
+        "LITELLM_PORT": str(co_port(port)),
+    }
+
+
 def _profile_list(value: str | None) -> list[str]:
     return [p for p in str(value or "").split() if p]
 

@@ -153,6 +153,8 @@ def test_provision_endpoint_uses_bentoml_defaults_for_vision_model(monkeypatch):
     assert request.metadata["readiness_path"] == "/readyz"
     assert request.metadata["launch_profiles"] == ["harness", "vision-bentoml"]
     assert request.env_vars["RIVAULT_EXTRA_PROFILES"] == "harness vision-bentoml"
+    # The whole set, so the wrapper's default (with vLLM) is not used.
+    assert request.env_vars["RIVAULT_PROFILES"] == "harness vision-bentoml"
     assert request.env_vars["VISION_REQUIRE_PRESIGNED_URLS"] == "true"
     assert request.env_vars["TRANSFORMERS_OFFLINE"] == "1"
 
