@@ -394,7 +394,10 @@ def _typed_claim(
             violations=tuple(
                 item
                 for item in prepared.violations
-                if not (item.code == "attr_datatype" and item.detail == "r4:statedAt")
+                if not (
+                    item.code == "attr_datatype"
+                    and item.detail in {"r4:statedAt", "stated_at"}
+                )
             ),
         )
     refuse_if_enforcing(ctx, prepared.violations)

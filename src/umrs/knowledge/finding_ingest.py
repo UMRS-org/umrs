@@ -328,7 +328,12 @@ def _as_proposed(
 
 
 def _lineage(
-    loop: ResearchLoop, artifact_id: str, finding: dict[str, Any], content_hash: str
+    loop: ResearchLoop,
+    artifact_id: str,
+    finding: dict[str, Any],
+    content_hash: str,
+    *,
+    stated_at: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Nodes + edges anchoring one finding to its loop and its evidence.
 
@@ -351,6 +356,21 @@ def _lineage(
                 "hypothesis_id": finding.get("hypothesis_id", ""),
                 "confidence": finding.get("confidence", 0.0),
                 "source_loop": loop.loop_id,
+                # Migration 0184's statement-claim coordinate; the finding's
+                # hypothesis is its subject and its evidence names durable rows.
+                # These are legacy claim attributes, not ontology declarations.
+                "undeclared": {
+                    "subject": str(finding.get("hypothesis_id") or ""),
+                    "property": "r4:states",
+                    "qualifier": hashlib.sha1(
+                        str(finding.get("statement") or "").encode("utf-8"),
+                        usedforsecurity=False,
+                    ).hexdigest()[:12],
+                    "statement": str(finding.get("statement") or ""),
+                    "stated_at": stated_at,
+                    "lifecycle": "candidate",
+                    "evidence_refs": _evidence_artifact_ids(finding),
+                },
             },
             "content_hash": content_hash,
             "source_ir": None,
@@ -434,7 +454,9 @@ def _mint_one(
         graph_id=loop_graph_id(loop),
         owner_user_id=str(loop.metadata.get("owner_user_id") or ""),
     )
-    nodes, edges = _lineage(loop, artifact_id, finding, content_hash)
+    nodes, edges = _lineage(
+        loop, artifact_id, finding, content_hash, stated_at=iteration.completed_at
+    )
     sink.link(project_id=loop.project_id, nodes=nodes, edges=edges)
     iteration.artifact_ids.append(artifact_id)
     outcome.minted.append(artifact_id)

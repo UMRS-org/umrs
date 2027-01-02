@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import uuid
@@ -231,6 +232,62 @@ def test_typed_claim_node_creates_linked_claim() -> None:
     asyncio.run(run())
 
 
+def _research_finding_node() -> tuple[KnowledgeNode, str, datetime]:
+    from umrs.knowledge.finding_ingest import InMemoryFindingSink, mint_iteration
+    from umrs.knowledge.loop import LoopIteration, ResearchLoop
+
+    from umrs_protocol.research import EvidenceRef, EvidenceSource, Finding
+
+    statement = "Batch-3 yield was 85% at 4.21."
+    completed_at = datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc)
+    loop = ResearchLoop(loop_id="loop-1", project_id="project-a")
+    iteration = LoopIteration(
+        iteration_id="iteration-1",
+        loop_id=loop.loop_id,
+        iteration_number=1,
+        status="completed",
+        started_at="2026-01-02T03:00:00+00:00",
+        completed_at=completed_at.isoformat(),
+        findings=[
+            Finding(
+                finding_id="finding-1",
+                hypothesis_id="hypothesis-1",
+                statement=statement,
+                evidence_refs=[
+                    EvidenceRef(
+                        source=EvidenceSource.WORKFLOW_OUTPUT,
+                        artifact_id="artifact-1",
+                    )
+                ],
+            )
+        ],
+    )
+    sink = InMemoryFindingSink()
+    outcome = mint_iteration(loop, iteration, sink=sink)
+    assert outcome.errors == []
+    return KnowledgeNode(**sink.nodes["finding-1"]), statement, completed_at
+
+
+def test_research_finding_lineage_creates_linked_claim() -> None:
+    async def run() -> None:
+        node, statement, completed_at = _research_finding_node()
+        db = _ClaimWriteConnection()
+        cache = _typed_claim_cache()
+        assert await tw.write_typed_node(db, cache, node, writer="test") is True
+        row = db.rows["finding-1"]
+        assert row["subject"] == "hypothesis-1"
+        assert row["property"] == "r4:states"
+        assert row["qualifier"] == hashlib.sha1(
+            statement.encode(), usedforsecurity=False
+        ).hexdigest()[:12]
+        assert row["statement"] == statement
+        assert row["stated_at"] == completed_at
+        assert row["lifecycle"] == "candidate"
+        assert row["evidence_refs"] == ["artifact-1"]
+
+    asyncio.run(run())
+
+
 def test_typed_claim_aliases_dates_and_legacy_default_graph() -> None:
     async def run() -> None:
         db = _ClaimWriteConnection()
@@ -272,7 +329,10 @@ def test_typed_claim_aliases_dates_and_legacy_default_graph() -> None:
         datetime(2026, 1, 4, 12, tzinfo=timezone(timedelta(hours=2))),
     ],
 )
-def test_typed_claim_enforce_mode_accepts_datetime_stated_at(stated_at: Any) -> None:
+@pytest.mark.parametrize("attribute", ["r4:statedAt", "stated_at"])
+def test_typed_claim_enforce_mode_accepts_datetime_stated_at(
+    stated_at: Any, attribute: str
+) -> None:
     async def run() -> None:
         aware = datetime(2026, 1, 4, 12, tzinfo=timezone(timedelta(hours=2)))
         db = _ClaimWriteConnection()
@@ -285,7 +345,7 @@ def test_typed_claim_enforce_mode_accepts_datetime_stated_at(stated_at: Any) -> 
             label="enforced-aware",
             node_type="concept",
             node_class="r4:Claim",
-            attrs={"r4:statedAt": stated_at},
+            attrs={attribute: stated_at},
             content={
                 "undeclared": {
                     "subject": "sample-enforced",
@@ -297,6 +357,22 @@ def test_typed_claim_enforce_mode_accepts_datetime_stated_at(stated_at: Any) -> 
         assert db.rows["enforced-aware"]["stated_at"] == aware
         json.dumps(db.node_rows["enforced-aware"]["attrs"])
         json.dumps(db.node_rows["enforced-aware"]["content"])
+
+    asyncio.run(run())
+
+
+def test_research_finding_lineage_preserves_enforce_mode() -> None:
+    async def run() -> None:
+        node, _statement, completed_at = _research_finding_node()
+        db = _ClaimWriteConnection()
+        cache = reg.SnapshotCache()
+        cache.put(
+            ("project-a", default_graph_id("project-a")),
+            reg.bundled_snapshot(mode="enforce"),
+        )
+        assert await tw.write_typed_node(db, cache, node, writer="test") is True
+        assert db.rows["finding-1"]["stated_at"] == completed_at
+        assert db.node_rows["finding-1"]["attrs"] == {}
 
     asyncio.run(run())
 
