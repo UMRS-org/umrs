@@ -2168,6 +2168,7 @@ def create_status_checker(
     session_store=None,
     session_gc_backend=None,
     extension_checkers=None,
+    assignment_lookup=None,
 ):
     """
     Create a composite status checker for JobService.
@@ -2271,7 +2272,9 @@ def create_status_checker(
 
     checker.register(
         JobType.MCP_SERVER,
-        build_mcp_server_services(_mcp_registry_factory())["checker"],
+        build_mcp_server_services(
+            _mcp_registry_factory(), assignment_lookup=assignment_lookup
+        )["checker"],
     )
 
     for value, ext_checker in (extension_checkers or {}).items():
