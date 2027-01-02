@@ -1425,6 +1425,23 @@ def _store_text_object(
     return True
 
 
+#: Metadata the server itself writes on the objects it stores: the upload route
+#: (``filename``, ``project_id``) and the upload record of an intake
+#: (``upload_manifest_id``). No user named them as columns.
+_SERVER_OBJECT_METADATA = frozenset({"filename", "project_id", "upload_manifest_id"})
+
+
+def _column_metadata(data_base, table_name, metadata):
+    """The object's metadata without the server's own keys, unless the table
+    has a column of that name. Any other key without a column stays an error:
+    the user set it."""
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in _SERVER_OBJECT_METADATA or data_base.has_column(table_name, key)
+    }
+
+
 def store_embeddings_in_db(
     data_base,
     embeddings,
@@ -1451,6 +1468,9 @@ def store_embeddings_in_db(
     """
     if metadata_list is None:
         metadata_list = [{} for _ in s3_keys]
+    metadata_list = [
+        _column_metadata(data_base, table_name, metadata) for metadata in metadata_list
+    ]
 
     if modality_name in ("image", "tomography", "volume"):
         # One embedding per image file

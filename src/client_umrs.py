@@ -20,7 +20,6 @@ from umrs.cli.completion import (
     print_completion_script,
     uninstall_completion,
 )
-from umrs.client import knn as knn_client
 from umrs.client.control_api import UMRSControlAPI
 from umrs.client.control_commands import (
     MODEL_SCOPE_CHOICES,
@@ -55,27 +54,12 @@ from umrs.client.control_commands import (
     parse_json_object_arg,
     parse_vision_config,
 )
-from umrs.client.download_results import (
-    classify_wait_reply,
-    format_wait_progress,
-    incomplete_error_payload,
-    parse_process_objects_readiness,
-)
 from umrs.client.login import apply_jwt_connection_hints, login_store_url
-from umrs.client.metadata import check_and_build_metadata
-from umrs.client.upload_batching import (
-    BatchedNotifier,
-    collect_upload_files,
-    record_uploaded,
-    report_nothing_uploaded,
-)
-from umrs.client.warnings_cli import emit_cli_warning
 from umrs.core.TaskCmdStatus import TaskCmd
 from umrs.shared.auth import create_auth_context_from_request
 from umrs.shared.buckets import BucketsCfg, ClientBucketEntry
 from umrs.shared.config import (
     default_s3cfg_path,
-    get_default_docker_s3cfg,
 )
 from umrs.shared.config_identity import default_experience
 from umrs.shared.connection_profiles import (
@@ -98,11 +82,10 @@ from umrs.shared.loaded_config_profiles import (
     set_current_server_config,
     set_current_user_config,
 )
-from umrs.shared.modality import modality_category, resolve_modality_task
+from umrs.shared.modality import resolve_modality_task
 from umrs.shared.pretty_print import format_table
 from umrs.shared.sql_helpers import create_db_name, metadata_dict
 from umrs.shared.utils import utc_to_local
-from umrs.shared.warnings import operation_ignored_warning, print_warning_structured
 
 # ---------------------------------------------------------------------------
 # Optional heavy transport dependencies (lazy)
@@ -116,7 +99,7 @@ from umrs.shared.warnings import operation_ignored_warning, print_warning_struct
 # the ``umrs[client-full]`` extra instead of an opaque ImportError.
 #
 # The wrappers below preserve the original call signatures so the rest of this
-# module can keep calling ``MessageQueue(...)``, ``connect_to_s3(...)`` etc.
+# module can keep calling ``MessageQueue(...)`` etc.
 # unchanged.
 # ---------------------------------------------------------------------------
 
@@ -160,40 +143,22 @@ def _s3():
         _require_client_full("S3 storage", exc)
 
 
-def check_bucket_name(*args, **kwargs):
-    return _s3().check_bucket_name(*args, **kwargs)
+def _data_commands():
+    """Lazily import the data transfers (requires ``umrs[client-full]``)."""
+    try:
+        from umrs.client import data_commands
 
-
-def connect_to_s3(*args, **kwargs):
-    return _s3().connect_to_s3(*args, **kwargs)
+        return data_commands
+    except ImportError as exc:  # pragma: no cover - depends on install extra
+        _require_client_full("data transfer", exc)
 
 
 def decompose_bucket_alias_arg(*args, **kwargs):
     return _s3().decompose_bucket_alias_arg(*args, **kwargs)
 
 
-def download_objects(*args, **kwargs):
-    return _s3().download_objects(*args, **kwargs)
-
-
-def list_s3_bucket(*args, **kwargs):
-    return _s3().list_s3_bucket(*args, **kwargs)
-
-
 def make_path_to_bucket_string(*args, **kwargs):
     return _s3().make_path_to_bucket_string(*args, **kwargs)
-
-
-def s3_store_image(*args, **kwargs):
-    return _s3().s3_store_image(*args, **kwargs)
-
-
-def s3_store_text_file(*args, **kwargs):
-    return _s3().s3_store_text_file(*args, **kwargs)
-
-
-def s3_store_txt(*args, **kwargs):
-    return _s3().s3_store_txt(*args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -3335,21 +3300,6 @@ def action_list_buckets(bucket_cfg, username, output_format, *, remote_info=None
     return "\n".join(lines)
 
 
-def perform_upload_text(s3, full_bucket_name, text, data_mq, metadata_args):
-    s3_key = s3_store_txt(s3, full_bucket_name, "", text, data_mq, metadata_args)
-    return s3_key
-
-
-def perform_upload_image(s3, full_bucket_name, file_path, data_mq, metadata_args):
-    return s3_store_image(s3, full_bucket_name, "", file_path, data_mq, metadata_args)
-
-
-def perform_upload_textfile(s3, full_bucket_name, file_path, data_mq, metadata_args):
-    return s3_store_text_file(
-        s3, full_bucket_name, "", file_path, data_mq, metadata_args
-    )
-
-
 def resolve_bucket(bucket_store, bucket_alias):
     entry = bucket_store.get(
         bucket_alias,
@@ -4022,7 +3972,7 @@ def _is_https_only(args) -> bool:
         )
         or _is_bucket_status(args)
         or _is_model_https_only(args)
-        or args.action in {"grant", "quota", "hpc", "vision", "source", "catalog"}
+        or args.action in {"grant", "quota", "hpc", "vision", "source", "catalog", "knn"}
         or _is_caller_project_action(args)
         or getattr(args, "bucket_action", None) == "access"
     )
@@ -7903,184 +7853,26 @@ def _action_export_embeddings(ctx):
     return 0
 
 
-class _KnnCliError(Exception):
-    """A ``knn`` invocation that cannot be sent (message printed as an error)."""
-
-
-def _client_s3cfg_path(s3_configuration_file):
-    """The bucket's s3cfg, or the container default when it is absent."""
-    expanded = os.path.expanduser(s3_configuration_file)
-    default_docker_s3cfg = get_default_docker_s3cfg()
-    if not os.path.exists(expanded) and os.path.exists(default_docker_s3cfg):
-        return default_docker_s3cfg
-    return expanded
-
-
-# What to use instead, per command, when the server offers no direct storage
-# access. BUCKET is the full bucket name (`umrs list_buckets`).
-_THROUGH_THE_SERVER = {
-    "upload_file": (
-        "Send the file through the server: `r4 files upload PATH --bucket BUCKET`, "
-        "or umrs.client.connect().upload(BUCKET, PATH) in Python."
-    ),
-    "upload_dir": (
-        "Send the folder through the server: `r4 files upload DIR --bucket BUCKET "
-        "--recursive`, or umrs.client.connect().upload(BUCKET, DIR) in Python."
-    ),
-    "download_results": (
-        "Get the files through the server: `r4 files download KEY --bucket BUCKET`."
-    ),
-    "knn": "This search has no form that goes through the server yet.",
-}
-
-
-def _s3cfg_host(user) -> str:
-    """The store host the user's s3cfg names, or ``""`` without a usable file."""
-    import configparser
-    from urllib.parse import urlsplit
-
-    path = (user or {}).get("s3_configuration_file")
-    if not path:
-        return ""
-    try:
-        endpoint, _verify = _s3_endpoint_from_cfg(
-            _read_s3cfg(Path(_client_s3cfg_path(path)))
-        )
-        return urlsplit(endpoint).hostname or ""
-    except (OSError, ValueError, configparser.Error):
-        return ""
-
-
-def _store_refusal(ctx) -> str:
-    """Why this command cannot reach the object store, or ``""``.
-
-    An s3cfg with a host of its own is an explicit setting and is used. One
-    that names this machine is not, unless a tunnel leads to the server: the
-    server wrote its own local address into it.
-    """
-    connection = getattr(ctx, "connection", None)
-    profile = getattr(connection, "profile_name", None)
-    if profile is None or connection.minio_url:
-        return ""
-    host = _s3cfg_host(ctx.user)
-    if host and (connection.tunnel_mode or not is_this_machine(host)):
-        return ""
-    return (
-        "The server offers no direct storage access that this client knows of: "
-        f"connection profile {profile!r} names no storage address. "
-        f"{_THROUGH_THE_SERVER[ctx.args.action]} If the site publishes a storage "
-        "address, set UMRS_S3_URL or services.s3_url in the profile to it."
-    )
-
-
-def _needs_store(action):
-    """An action that talks to the object store itself: refuse it, before
-    anything is sent, when the server offers no direct storage access."""
-
-    @functools.wraps(action)
-    def checked(ctx):
-        refusal = _store_refusal(ctx)
-        if not refusal:
-            return action(ctx)
-        print(api_json(status="error", message=refusal, output_format=ctx.args.output))
-        ctx.control_mq.close()
-        return 1
-
-    return checked
-
-
-def _profile_minio_override(ctx):
-    """The profile's minio_url when a profile file was given (-c), else None.
-
-    A remote client cannot reach the localhost endpoint a server-generated
-    s3cfg may name. Only an explicit profile overrides it, so use_https=True
-    in the .s3cfg is not replaced by an http:// URL from a default profile.
-    """
-    connection = getattr(ctx, "connection", None)
-    if connection is None or getattr(connection, "profile_name", None) is None:
-        return None
-    return getattr(connection, "minio_url", None) or None
-
-
-def _knn_target(ctx):
-    """``(bucket_alias, subdir, entry, username, file_path)`` for ``knn``."""
-    args = ctx.args
-    bucket_alias, subdir = decompose_bucket_alias_arg(args.bucket_alias)
-    entry = ctx.buckets_cfg.get(bucket_alias)
-    if entry is None:
-        raise _KnnCliError(f"Bucket alias not found: {bucket_alias}")
-    username = getattr(args, "username", None) or (
-        ctx.user.get("username") if isinstance(ctx.user, dict) else None
-    )
-    if not username:
-        raise _KnnCliError("No username provided and none found in config")
-    file_path = os.path.abspath(args.image_path)
-    if not os.path.isfile(file_path):
-        raise _KnnCliError(f"File not found: {file_path}")
-    return bucket_alias, subdir, entry, username, file_path
-
-
-def _knn_s3(ctx, entry):
-    """The S3 client the query image goes up with (the bucket's s3cfg)."""
-    s3, _ = connect_to_s3(
-        _client_s3cfg_path(entry.s3_configuration_file),
-        endpoint_url_override=_profile_minio_override(ctx),
-    )
-    return s3
-
-
-def _knn_error(args, message):
-    print(api_json(status="error", action="knn", message=message, output_format=args.output))
-    return 1
-
-
-def _knn_print(args, bucket_alias, response):
-    """The server's summary (text) or the whole reply (``--output json``)."""
-    if response.get("status") != "ok":
-        return _knn_error(args, response.get("message", "Server error"))
-    if args.output != "json":
-        print(response.get("summary", ""))
-        return 0
-    payload = {k: v for k, v in response.items() if k != "status"}
-    payload["path_to_bucket"] = payload.pop("bucket", None)
-    print(api_json(action="knn", bucket=bucket_alias, output_format="json", **payload))
-    return 0
-
-
-@_needs_store
 def _action_knn(ctx):
-    """Upload a local image, then ask the server for its k nearest neighbours
-    in the bucket (port of upstream 487e3efb / e04b3d4e / bd0e6bc1).
-
-    The query goes up under a reserved unique key and is removed after the
-    reply (``umrs.client.knn``); the reply names it as the user did.
-    """
-    args = ctx.args
-    try:
-        bucket_alias, subdir, entry, username, file_path = _knn_target(ctx)
-        bucket = entry.path_to_bucket
-        with knn_client.uploaded_query(_knn_s3(ctx, entry), bucket, file_path,
-                                       subdir) as s3_key:
-            response = UMRSControlAPI(ctx.control_mq, username).knn(
-                args.n, s3_key, bucket, subdir=subdir or None,
-                query_name=knn_client.query_name(file_path, subdir),
-            )
-        return _knn_print(args, bucket_alias, response)
-    except _KnnCliError as exc:
-        return _knn_error(args, str(exc))
-    except Exception as exc:  # noqa: BLE001 — every failure is one error line
-        if args.verbose:
-            traceback.print_exc()
-        return _knn_error(args, str(exc))
-    finally:
+    """Refuse: the query image has to be in the bucket while the server
+    searches, and the server has no operation that takes one. Only a client
+    with its own way into the object store could put it there."""
+    message = (
+        "knn is not available: this search has no form that goes through the "
+        "server yet, and this command does not open the object store itself."
+    )
+    print(api_json(status="error", action="knn", message=message,
+                   output_format=ctx.args.output))
+    if ctx.control_mq is not None:
         ctx.control_mq.close()
+    return 1
 
 
 def _add_knn_parser(subparsers):
     """``umrs knn <n> <image_path> <bucket_alias[/subdir]> [username]``."""
     knn_p = subparsers.add_parser(
         "knn",
-        help="Find the n nearest neighbours of a local image in a bucket's embeddings",
+        help="Not available: the search has no form that goes through the server yet",
     )
     knn_p.add_argument("n", type=int, help="Number of nearest neighbours to return")
     knn_p.add_argument("image_path", help="Local image to use as the query")
@@ -8098,547 +7890,40 @@ def _add_knn_parser(subparsers):
     )
 
 
-@_needs_store
+# The command a user types for each transfer (the key: its old flat name).
+_TYPED_TRANSFER = {
+    "upload_file": "data upload",
+    "upload_dir": "data dir-upload",
+    "download_results": "data download",
+}
+
+
 def _action_s3_transfer(ctx):
-    """Handle upload_file, upload_dir, and download_results actions."""
-    args = ctx.args
-    bucket_alias_arg = args.bucket_alias
-    bucket_alias, subdir = decompose_bucket_alias_arg(bucket_alias_arg)
-
-    selected_fields = [
-        "username",
-        "xp_name",
-        "modality_name",
-        "s3_configuration_file",
-        "metadata",
-    ]
-    if args.action == "download_results":
-        selected_fields.append("output_path_to_bucket")
-    else:
-        selected_fields.append("path_to_bucket")
-    _bucket_result = ctx.buckets_cfg.get(bucket_alias, filter=selected_fields)
-    if _bucket_result is None:
-        available = list(ctx.buckets_cfg.keys())
-        if available:
-            message = (
-                f"Bucket alias '{bucket_alias}' not found in configuration. "
-                f"Available aliases: {', '.join(sorted(available))}. "
-                f"To register a new bucket, add its experience and reload:\n"
-                f"  umrs experience add <experience.json>\n"
-                f"  umrs reload"
-            )
-        else:
-            message = (
-                f"Bucket alias '{bucket_alias}' not found in configuration. "
-                f"No bucket aliases are configured. "
-                f"Add an experience and reload to register its bucket:\n"
-                f"  umrs experience add <experience.json>\n"
-                f"  umrs reload"
-            )
-        print(api_json(status="error", message=message, output_format=args.output))
-        ctx.control_mq.close()
-        return 1
-    username, xp_name, modality, s3_configuration_file, metadata, path_to_bucket = (
-        _bucket_result
-    )
-
-    username_arg = getattr(args, "username", None)
-    username = username_arg or username
-
+    """upload_file, upload_dir and download_results: the gateway of the
+    profile moves the bytes, whatever s3cfg this machine has."""
     try:
-        data_mq = ctx.control_mq.get_data_queue(username, admin_token=ctx.admin_token)
-    except Exception as e:
-        print(api_json(status="error", message=str(e), output_format=args.output))
-        if args.verbose:
-            traceback.print_exc()
+        return _transfer_over_https(ctx)
+    finally:
         ctx.control_mq.close()
-        return 1
 
-    s3, bucket_location = connect_to_s3(
-        _client_s3cfg_path(s3_configuration_file),
-        endpoint_url_override=_profile_minio_override(ctx),
-    )
 
-    if args.action == "download_results":
-        full_bucket_name, success = check_bucket_name(
-            s3, xp_name, bucket_alias, username, output=True, indent=False
-        )
-        if full_bucket_name != path_to_bucket:
-            ctx.control_mq.close()
-            data_mq.close()
-            print(
-                f"Error:\tNo output bucket for {bucket_alias} for  modality {modality} and for user {username}\n"
-                f"\tCheck that this modality has 'need_output_bucket' set to 'true'"
-            )
-            return 1
-        if not success:
-            if args.verbose:
-                print(
-                    f"Note: Output bucket '{full_bucket_name}' does not exist yet on S3 — will wait for server."
-                )
-    else:
-        full_bucket_name, success = check_bucket_name(
-            s3, xp_name, bucket_alias, username, indent=False
-        )
-        if not success or full_bucket_name != path_to_bucket:
-            ctx.control_mq.close()
-            data_mq.close()
-            print(
-                f"Error:\tNo bucket {bucket_alias} for modality {modality} and for user {username}"
-            )
-            return 1
+def _transfer_over_https(ctx) -> int:
+    def say(**fields):
+        print(api_json(**{"output_format": ctx.args.output, **fields}))
 
-    if args.verbose:
-        print(
-            f"Bucket '{bucket_alias}' for modality '{modality}' and for user '{username}': OK!"
-        )
-
-    try:
-        metadata_args = check_and_build_metadata(metadata, args.k)
-    except Exception as e:
-        print(
-            api_json(
-                status="error",
-                message=f"Metadata error: {e}",
-                output_format=args.output,
-            )
-        )
-        ctx.control_mq.close()
-        data_mq.close()
-        return 1
-
-    if args.verbose:
-        action_label = "Retrieving" if args.action == "download_results" else "Storing"
-        print(
-            f"{action_label} data for:\n\tUser: '{username}'\n\tXP: '{xp_name}'\n\tModality: '{modality}'"
-        )
-
-    def _notify_after_upload(username, count, blocking=False):
-        ok = ctx.control_mq.notify_server(
-            username, TaskCmd.PROCESS_OBJECTS, count, blocking=blocking
-        )
-        if ok:
-            return True
-        warning = operation_ignored_warning(
-            "notify_server",
-            f"server rejected PROCESS_OBJECTS notification for {count} object(s)",
-        )
-        body = emit_cli_warning(warning, output_format=args.output)
-        if args.output == "json":
-            print(api_json(**body))
-        return False
-
-    def process_file(
-        s3,
-        full_bucket_name,
-        subdir,
-        file_path,
-        modality,
-        data_mq,
-        metadata_args,
-        username,
-        notify_server=True,
-        blocking=False
+    if _names_zmq_server(ctx.args) or not _is_https_gateway(
+        _get_gateway_url_from_ctx(ctx)
     ):
-        if not os.path.isfile(file_path):
-            print(f"Error: file {file_path} is not a valid.")
-            return None, 0, True
-
-        category = modality_category(modality)
-        print(
-            f"Processing file '{file_path}' for modality '{modality}' (category: {category})"
-        )
-
-        if category == "image":
-            s3_key = s3_store_image(
-                s3,
-                full_bucket_name,
-                subdir,
-                file_path,
-                data_mq,
-                metadata_args,
-                check=(modality not in ("volume", "movie", "volume_movie")),
-            )
-            notify_ok = True
-            if s3_key and notify_server:
-                notify_ok = _notify_after_upload(username, 1, blocking=blocking)
-            return s3_key, 1, notify_ok
-        elif category == "text_file":
-            s3_key = s3_store_text_file(
-                s3, full_bucket_name, subdir, file_path, data_mq, metadata_args
-            )
-            notify_ok = True
-            if s3_key and notify_server:
-                notify_ok = _notify_after_upload(username, 1, blocking=blocking)
-            return s3_key, 1, notify_ok
-        elif category == "text":
-            try:
-                with open(file_path) as file:
-                    nb_objects = 0
-                    s3_key_list = []
-                    for line in file:
-                        line = line.strip()
-                        if line != "":
-                            s3_key = s3_store_txt(
-                                s3,
-                                full_bucket_name,
-                                subdir,
-                                line,
-                                data_mq,
-                                metadata_args,
-                            )
-                            s3_key_list.append(s3_key)
-                            nb_objects += 1
-                    notify_ok = True
-                    if notify_server and nb_objects > 0:
-                        notify_ok = _notify_after_upload(
-                            username, nb_objects, blocking=blocking
-                        )
-                    return s3_key_list, nb_objects, notify_ok
-            except UnicodeDecodeError as e:
-                print(f"Unicode decoding error: {e}")
-                print(
-                    f"{args.data} is not a text file. Cannot use modality: '{modality}' for this file."
-                )
-        else:
-            print(
-                f"Error: Unknown modality category '{category}' (modality: '{modality}'). Nothing has been sent to the server"
-            )
-
-        return None, 0, True
-
-    def process_dir(
-        path, s3, full_bucket_name, subdir, modality, data_mq, metadata_args, username, blocking = False
-    ):
-        if not os.path.isdir(path):
-            print(f"Error: {path} is not a valid directory.")
-            return [], [], True
-
-        # Recursively walk *path* so deeply nested data (e.g. the opossum
-        # ``opossum_NNN_X/opossumX/Schedule/YYYYMMDD/HH/*.mp4`` hierarchy) is
-        # uploaded; each file's relative directory joins its S3 key prefix.
-        entries, nb_files_seen, broken_symlinks = collect_upload_files(path, subdir)
-        # The notifier counts each URI the data queue accepted and sends
-        # PROCESS_OBJECTS in batches, and still on abort (plan U1 A3).
-        notifier = BatchedNotifier(
-            data_mq,
-            lambda count, block: _notify_after_upload(username, count, blocking=block),
-        )
-        s3_key_list = []
-        file_list = []
-        with notifier.flushing(blocking=blocking):
-            for file_path, file_subdir in entries:
-                s3_key, nb_sent, _notify_ok = process_file(
-                    s3,
-                    full_bucket_name,
-                    file_subdir,
-                    file_path,
-                    modality,
-                    notifier,
-                    metadata_args,
-                    username,
-                    notify_server=False,
-                )
-                record_uploaded(s3_key, nb_sent, file_path, s3_key_list, file_list)
-
-        if notifier.total == 0:
-            report_nothing_uploaded(path, modality, nb_files_seen, broken_symlinks)
-        return s3_key_list, file_list, notifier.ok
-
-    def download_results_fn(full_bucket_name, modality, subdir):
-        effective_username = args.username
-        verbose = args.verbose
-        wait_for_ready = getattr(args, "wait", True)
-        timeout_val = getattr(args, "timeout", None)
-        max_wait_sec = int(timeout_val) if timeout_val is not None else 3600
-        if not effective_username and isinstance(ctx.user, dict):
-            effective_username = ctx.user.get("username")
-        if not effective_username:
-            response = {
-                "status": "error",
-                "message": f"Cannot find effective username for {args.username}",
-                "bucket": full_bucket_name,
-                "subdir": subdir,
-                "modality": modality,
-                "output_format": args.output,
-            }
-            return False, response
-
-        if not os.path.exists(args.local_path):
-            response = {
-                "status": "error",
-                "message": f"Local path {args.local_path} does not exists",
-                "bucket": full_bucket_name,
-                "subdir": subdir,
-                "modality": modality,
-                "output_format": args.output,
-            }
-            return False, response
-
-        def _fetch_readiness():
-            raw_response = ctx.control_mq.request_status(
-                effective_username, TaskCmd.PROCESS_OBJECTS
-            )
-            if raw_response is None:
-                return parse_process_objects_readiness(None, full_bucket_name)
-            try:
-                parsed = _json.loads(raw_response)
-            except (_json.JSONDecodeError, TypeError):
-                return parse_process_objects_readiness(None, full_bucket_name)
-            if not isinstance(parsed, dict):
-                return parse_process_objects_readiness(None, full_bucket_name)
-            return parse_process_objects_readiness(parsed, full_bucket_name)
-
-        readiness = _fetch_readiness()
-        if not readiness.ready:
-            if not wait_for_ready:
-                payload, _warning = incomplete_error_payload(
-                    readiness,
-                    full_bucket_name=full_bucket_name,
-                    subdir=subdir,
-                    modality=modality,
-                    output_format=args.output,
-                )
-                return False, payload
-
-            poll_timeout = 1
-            wait_start = time.time()
-            print(
-                format_wait_progress(readiness, elapsed_sec=0),
-                flush=True,
-                file=sys.stderr,
-            )
-            while not readiness.ready:
-                elapsed = int(time.time() - wait_start)
-                if elapsed >= max_wait_sec:
-                    payload, _warning = incomplete_error_payload(
-                        readiness,
-                        full_bucket_name=full_bucket_name,
-                        subdir=subdir,
-                        modality=modality,
-                        output_format=args.output,
-                        elapsed_sec=elapsed,
-                        timed_out=True,
-                        max_wait_sec=max_wait_sec,
-                    )
-                    return False, payload
-
-                res = ctx.control_mq.wait_for_new_data(
-                    effective_username, full_bucket_name, timeout=poll_timeout
-                )
-                kind = classify_wait_reply(res)
-                if kind == "timeout":
-                    poll_timeout = min(poll_timeout * 2, 64)
-                elif kind == "update":
-                    poll_timeout = 1
-                elif kind == "hard_error":
-                    response = {
-                        "status": "error",
-                        "message": (
-                            f"Cannot wait for results for bucket "
-                            f"'{full_bucket_name}': server returned '{res}'."
-                        ),
-                        "bucket": full_bucket_name,
-                        "subdir": subdir,
-                        "modality": modality,
-                        "server_reply": res,
-                        "output_format": args.output,
-                    }
-                    return False, response
-                else:
-                    response = {
-                        "status": "error",
-                        "message": (
-                            f"Unexpected reply while waiting for results: '{res}'."
-                        ),
-                        "bucket": full_bucket_name,
-                        "subdir": subdir,
-                        "modality": modality,
-                        "server_reply": res,
-                        "output_format": args.output,
-                    }
-                    return False, response
-
-                readiness = _fetch_readiness()
-                if not readiness.ready:
-                    print(
-                        format_wait_progress(
-                            readiness,
-                            elapsed_sec=int(time.time() - wait_start),
-                        ),
-                        flush=True,
-                        file=sys.stderr,
-                    )
-                elif verbose:
-                    print(readiness.message, flush=True)
-
-        print_only_new = False
-        objects_received = set()
-        objects_list, _, checksums = list_s3_bucket(s3, full_bucket_name, prefix=subdir)
-        download_result = download_objects(
-            s3,
-            objects_list,
-            checksums,
-            args.local_path,
-            files_allready_received=objects_received,
-            force_overwrite=args.force_overwrite,
-            print_only_new=print_only_new,
-        )
-        if download_result is None:
-            response = {
-                "status": "error",
-                "message": (
-                    f"Local path {args.local_path} is not a directory. Nothing downloaded."
-                ),
-                "bucket": full_bucket_name,
-                "subdir": subdir,
-                "modality": modality,
-                "output_format": args.output,
-            }
-            return False, response
-
-        downloaded_files, _ = download_result
-        objects_received.update(downloaded_files or [])
-
-        if not objects_list:
-            response = {
-                "status": "warning",
-                "message": (
-                    f"Task is complete but no objects found in output bucket "
-                    f"'{full_bucket_name}'"
-                    + (f" (prefix '{subdir}')" if subdir else "")
-                    + "."
-                ),
-                "bucket": full_bucket_name,
-                "local_path": args.local_path,
-                "subdir": subdir,
-                "modality": modality,
-                "output_format": args.output,
-                "objects_received": "[]",
-            }
-            return True, response
-
-        response = {
-            "status": "ok",
-            "message": f"Files downloaded with overwrite={args.force_overwrite}",
-            "bucket": full_bucket_name,
-            "local_path": args.local_path,
-            "subdir": subdir,
-            "modality": modality,
-            "output_format": args.output,
-            "objects_received": f"{sorted(objects_received)}",
-        }
-        return True, response
-
-    upload_exit_code = 0
+        return _refuse_without_https(ctx, _TYPED_TRANSFER[ctx.args.action])
     try:
-        if args.action == "upload_file":
-            s3_key, nb_sent, notify_ok = process_file(
-                s3,
-                full_bucket_name,
-                subdir,
-                args.file_path,
-                modality,
-                data_mq,
-                metadata_args,
-                username,
-                notify_server=True,
-                blocking=args.blocking
-            )
-            if s3_key and not notify_ok:
-                upload_exit_code = 1
-            elif s3_key:
-                print(
-                    api_json(
-                        s3_key=s3_key,
-                        bucket=full_bucket_name,
-                        subdir=subdir,
-                        modality=modality,
-                        output_format=args.output,
-                    )
-                )
-            else:
-                print(
-                    api_json(
-                        status="error",
-                        message=f"Cannot process file: {args.file_path}",
-                        bucket=full_bucket_name,
-                        subdir=subdir,
-                        modality=modality,
-                        output_format=args.output,
-                    )
-                )
-                upload_exit_code = 1
-
-        elif args.action == "upload_dir":
-            s3_key_list, file_list, notify_ok = process_dir(
-                args.path,
-                s3,
-                full_bucket_name,
-                subdir,
-                modality,
-                data_mq,
-                metadata_args,
-                username,
-                blocking=args.blocking
-            )
-            if len(s3_key_list) > 0 and not notify_ok:
-                upload_exit_code = 1
-            elif len(s3_key_list) > 0:
-                print(
-                    api_json(
-                        s3_key_list=s3_key_list,
-                        file_list=file_list,
-                        bucket=full_bucket_name,
-                        subdir=subdir,
-                        modality=modality,
-                        output_format=args.output,
-                    )
-                )
-            else:
-                print(
-                    api_json(
-                        status="error",
-                        message=f"Cannot process directory: {args.path}",
-                        bucket=full_bucket_name,
-                        subdir=subdir,
-                        modality=modality,
-                        output_format=args.output,
-                    )
-                )
-                upload_exit_code = 1
-        elif args.action == "download_results":
-            ok, response = download_results_fn(full_bucket_name, modality, subdir)
-            if not ok and args.output != "json" and response.get("warnings"):
-                from umrs.shared.warnings import UMRSWarning, WarningCategory
-
-                for warning_dict in response["warnings"]:
-                    category_value = warning_dict.get("category", "recoverable_error")
-                    warning = UMRSWarning(
-                        category=WarningCategory(category_value),
-                        message=warning_dict.get("message", ""),
-                        details=warning_dict.get("details", {}),
-                        suggestion=warning_dict.get("suggestion"),
-                        retry_after=warning_dict.get("retry_after_seconds"),
-                    )
-                    print_warning_structured(warning)
-            print(api_json(**response))
-            ctx.control_mq.close()
-            data_mq.close()
-            return 0 if ok and response.get("status") != "error" else 1
-    except Exception as e:
-        print(api_json(status="error", message=str(e), output_format=args.output))
-        if args.verbose:
-            traceback.print_exc()
-        ctx.control_mq.close()
-        data_mq.close()
+        transport = _https_transport(ctx)
+    except ValueError as exc:
+        say(status="error", message=str(exc))
         return 1
-
-    ctx.control_mq.close()
-    data_mq.close()
-    if args.action in ("upload_file", "upload_dir"):
-        return upload_exit_code
-    return 0
+    if transport is None:
+        say(**_missing_token_reply(ctx))
+        return 1
+    return _data_commands().run(ctx, transport, say)
 
 
 # === Umbrella command handlers ===
@@ -9325,12 +8610,13 @@ def main():
         help="Named connection profile to use from the UMRS config directory",
     )
     parser.add_argument(
-        "-k", action="append", help="Metadatata key:value", required=False
+        "-k", action="append", help="Metadata key:value (uploads through the server refuse it)",
+        required=False
     )
     parser.add_argument(
         "--no-check-server",
         action="store_true",
-        help="Do not check if the server is ready. Just copy data in the S3 server if no ready",
+        help="Do not check if the server is ready",
     )
     parser.add_argument(
         "--server-ip", default=None, help="Server IP for ZeroMQ control channel"

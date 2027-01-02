@@ -1,9 +1,10 @@
 """Client side of KNN: the query image's reserved key, its upload and removal.
 
-``umrs knn`` and ``bench_knn`` share these (review U1): the query goes up
-under ``[<subdir>/].umrs-knn/<uuid>-<basename>``, never under its bare
-basename, which replaced any object of that name (a collaborator's in a
-shared bucket included). The server never returns or counts keys under the
+``bench_knn`` uses these (review U1); ``umrs knn`` is refused, because it would
+need its own way into the object store. The query goes up under
+``[<subdir>/].umrs-knn/<uuid>-<basename>``, never under its bare basename,
+which replaced any object of that name (a collaborator's in a shared bucket
+included). The server never returns or counts keys under the
 reserved directory; the object is removed after the reply.
 """
 
@@ -26,12 +27,6 @@ def query_key(file_path: str, subdir: str | None) -> str:
     """A fresh key under ``[<subdir>/].umrs-knn/`` for the query image."""
     name = f"{QUERY_UPLOAD_DIR}/{uuid.uuid4().hex}-{os.path.basename(file_path)}"
     return f"{subdir}/{name}" if subdir else name
-
-
-def query_name(file_path: str, subdir: str | None) -> str:
-    """The name the reply shows for the query: ``[<subdir>/]<basename>``."""
-    base = os.path.basename(file_path)
-    return f"{subdir}/{base}" if subdir else base
 
 
 def upload_query(s3, bucket: str, file_path: str, subdir: str | None) -> str:

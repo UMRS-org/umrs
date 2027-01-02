@@ -64,24 +64,6 @@
     },
     {
       "file": "src/client_umrs.py",
-      "function": "_action_s3_transfer",
-      "complexity": 35,
-      "fingerprint": "65edbbd6858290b0f99f7fed14301e10424127cf06bfe6f27a386920bd87d18b"
-    },
-    {
-      "file": "src/client_umrs.py",
-      "function": "_action_s3_transfer.download_results_fn",
-      "complexity": 19,
-      "fingerprint": "22ae334cab4de91d3b0f5300b1d61929ac44b42f7f48e8f6eb0a39cf3a2d5759"
-    },
-    {
-      "file": "src/client_umrs.py",
-      "function": "_action_s3_transfer.process_file",
-      "complexity": 14,
-      "fingerprint": "004d1830104c23b98e53da6e39b471f547d4b935b07cb0c6f8da4732ac489acf"
-    },
-    {
-      "file": "src/client_umrs.py",
       "function": "_action_validate_sandbox",
       "complexity": 15,
       "fingerprint": "87bd76e82974f09a75a52508ea937a7619143e2c34153c748c107d4dbaecb89d"

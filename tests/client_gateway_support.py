@@ -36,6 +36,8 @@ class MemoryStore:
     def __init__(self) -> None:
         self.buckets: set[str] = set()
         self.objects: dict[tuple[str, str], bytes] = {}
+        #: The user metadata of each upload.
+        self.metadata: dict[tuple[str, str], dict[str, str]] = {}
         self.page_size = 1000
 
     def keys(self, bucket: str) -> list[str]:
@@ -48,20 +50,26 @@ class MemoryStore:
     def create_bucket(self, Bucket):  # noqa: N803
         self.buckets.add(Bucket)
 
-    def upload_fileobj(self, fileobj, bucket, key, ExtraArgs=None):  # noqa: ARG002, N803
+    def upload_fileobj(self, fileobj, bucket, key, ExtraArgs=None):  # noqa: N803
         blocks = iter(lambda: fileobj.read(1024 * 1024), b"")
         self.objects[(bucket, key)] = b"".join(blocks)
+        self.metadata[(bucket, key)] = (ExtraArgs or {}).get("Metadata", {})
 
     def list_objects_v2(self, *, Bucket, Prefix, ContinuationToken="0", **_kw):  # noqa: N803
         keys = [key for key in self.keys(Bucket) if key.startswith(Prefix)]
         start = int(ContinuationToken)
         end = start + self.page_size
-        rows = [{"Key": key, "Size": len(self.objects[(Bucket, key)])} for key in keys[start:end]]
+        rows = [self._row(key, self.objects[(Bucket, key)]) for key in keys[start:end]]
         return {
             "Contents": rows,
             "IsTruncated": end < len(keys),
             "NextContinuationToken": str(end),
         }
+
+    @staticmethod
+    def _row(key: str, body: bytes) -> dict[str, Any]:
+        etag = hashlib.md5(body, usedforsecurity=False).hexdigest()
+        return {"Key": key, "Size": len(body), "ETag": f'"{etag}"'}
 
     def head_object(self, Bucket, Key):  # noqa: N803
         if (Bucket, Key) not in self.objects:

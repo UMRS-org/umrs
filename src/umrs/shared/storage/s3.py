@@ -21,8 +21,7 @@ from botocore.exceptions import (
 from charset_normalizer import from_bytes, from_path
 from PIL import Image
 
-from umrs.shared.storage.s3_upload import s3_client_config, upload_local_file
-from umrs.shared.utils import compute_md5, md5_of_file
+from umrs.shared.storage.s3_upload import s3_client_config
 
 # Suppress only SSL warnings from urllib3
 warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
@@ -494,100 +493,6 @@ def load_data_from_s3(s3, path_to_bucket, s3_keys, modality_name):
     return objects, metadata, checksums, sizes, has_at_least_a_zero
 
 
-def download_objects(
-    s3,
-    objects_list,
-    checksums,
-    local_path,
-    files_allready_received=None,
-    force_overwrite=False,
-    verbose=False,
-    print_only_new=False,
-):
-    """
-    Download S3 objects into a local directory ONLY if the directory already exists.
-
-    objects_list : ["s3://bucket/key1", ...]
-    checksums    : ["etag1", "etag2", ...]
-    local_path   : local folder (must already exist)
-    """
-    downloaded_files = set()
-    skipped_files = set()
-    # --- 1. Local directory must exist ---
-    if not os.path.isdir(local_path):
-        print(f"Local directory does not exist: {local_path}. Nothing done.")
-        return
-
-    # print(f"Downloading {len(objects_list)} objects into {local_path}")
-
-    for s3_uri, s3_etag in zip(objects_list, checksums, strict=False):
-        # Extract bucket + key
-        # e.g. "s3://my-bucket/path/to/file" → bucket="my-bucket", key="path/to/file"
-        assert s3_uri.startswith("s3://")
-        _, _, bucket_key = s3_uri.partition("s3://")
-        bucket, _, key = bucket_key.partition("/")
-
-        # Local destination path
-        filename = os.path.basename(key)
-        local_file = os.path.join(local_path, filename)
-
-        # --- 2. If the file has already been received previously continue
-        if files_allready_received and local_file in files_allready_received:
-            continue
-
-        # --- 3. If the file already exists → use checksum to skip or overwrite ---
-        if os.path.exists(local_file):
-            local_md5 = md5_of_file(local_file)
-            # print(f"{local_md5=} <=> {s3_etag=}")
-            if local_md5 == s3_etag:
-                if not print_only_new and verbose:
-                    print(f"[SKIP] {filename} (checksum match)")
-                skipped_files.add(f"{local_file}: checksum match")
-                downloaded_files.add(local_file)
-                continue
-            else:
-                if force_overwrite:
-                    if verbose:
-                        print(f"[OVERWRITE] {filename} (checksum mismatch)")
-                else:
-                    if verbose:
-                        print(f"[NO OVERWRITE - SKIP] {filename} (checksum mismatch) -")
-                    skipped_files.add(f"{local_file}: No overwrite")
-                    continue
-        # --- 4. Download the file ---
-        try:
-            if verbose:
-                print(f"[DOWNLOAD] {s3_uri} → {local_file}")
-            s3.download_file(bucket, key, local_file)
-        except Exception as e:
-            print(f"Error downloading {s3_uri}: {e}")
-
-        downloaded_files.add(local_file)
-
-    return downloaded_files, skipped_files
-
-
-def s3_store_txt(s3, path_to_bucket, subdir, text_data, mq, metadata_args):
-    # Store inline text as an S3 object and notify server
-
-    s3_key = compute_md5(text_data) + ".txt"
-    if subdir is not None:
-        s3_key = f"{subdir}/{s3_key}"
-
-    s3.put_object(
-        Bucket=path_to_bucket,
-        Key=s3_key,
-        Body=text_data,
-        Metadata=metadata_args["Metadata"],
-        ContentType="text/plain",
-    )
-
-    s3_object = f"s3://{path_to_bucket}/{s3_key}"
-    mq.notify_s3(s3_object)
-
-    return s3_key
-
-
 def is_image_by_extension(filename):
     mime_type, _ = mimetypes.guess_type(filename)
     return mime_type is not None and mime_type.startswith("image")
@@ -609,23 +514,6 @@ def is_an_image(filename):
 
     # If extension is valid, confirm by opening
     return is_image_by_opening(filename)
-
-
-def s3_store_image(s3, path_to_bucket, subdir, in_path, mq, metadata_args, check=True):
-    if check and not is_an_image(in_path):
-        print(f"Error: '{in_path}' is not an image. Skipping...")
-        return None
-
-    s3_key = os.path.basename(in_path)
-    if subdir is not None:
-        s3_key = f"{subdir}/{s3_key}"
-
-    upload_local_file(s3, path_to_bucket, s3_key, in_path, extra_args=metadata_args)
-
-    s3_object = f"s3://{path_to_bucket}/{s3_key}"
-    mq.notify_s3(s3_object)
-
-    return s3_key
 
 
 def is_a_text_file(in_path):
@@ -662,20 +550,3 @@ def save_tiff_image_to_s3(s3, img_array, path_to_bucket, s3_key):
 
     # Upload to S3
     return s3.put_object(Bucket=path_to_bucket, Key=s3_key, Body=buffer.getvalue())
-
-
-def s3_store_text_file(s3, path_to_bucket, subdir, in_path, mq, metadata_args):
-    if not is_a_text_file(in_path):
-        print(f"Error: '{in_path}' is not a txt file. Skipping...")
-        return None
-
-    s3_key = os.path.basename(in_path)
-    if subdir is not None:
-        s3_key = f"{subdir}/{s3_key}"
-
-    upload_local_file(s3, path_to_bucket, s3_key, in_path, extra_args=metadata_args)
-
-    s3_object = f"s3://{path_to_bucket}/{s3_key}"
-    mq.notify_s3(s3_object)
-
-    return s3_key

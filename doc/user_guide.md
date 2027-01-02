@@ -98,56 +98,46 @@ This shows the bucket aliases defined in your config, mapped to S3 paths.
 
 ```bash
 # Upload a single text file
-umrs -c conf_umrs.json upload_file myfile.txt alice-text
+umrs -c conf_umrs.json data upload myfile.txt alice-text
 
 # Upload all files in a directory
-umrs -c conf_umrs.json upload_dir ./texts/ alice-text
+umrs -c conf_umrs.json data dir-upload ./texts/ alice-text
 ```
 
 ### Images
 
 For image modalities (segmentation, tomography):
 ```bash
-umrs -c conf_umrs.json upload_file photo.jpg alice-images
-umrs -c conf_umrs.json upload_dir ./images/ alice-images
+umrs -c conf_umrs.json data upload photo.jpg alice-images
+umrs -c conf_umrs.json data dir-upload ./images/ alice-images
 ```
 
 Upload automatically triggers embedding computation on the server.
 
-### When the server offers no direct storage access
+### How the files travel
 
-`upload_file`, `upload_dir`, `download_results` (also as `umrs data ...`) and
-`knn` talk to the object store themselves. They need its address: from
-`UMRS_S3_URL`, from `services.s3_url` in the connection profile, or from the
-s3cfg file of your user configuration. The client does not guess one. Only for
-a server on this machine (`localhost` or a loopback address, no tunnel) it uses
-port 9000 there.
+`umrs data upload`, `umrs data dir-upload` and `umrs data download` send and
+fetch the files through the gateway of your connection profile. They need an
+`https` gateway address in the profile and a token (`umrs login <token>`); the
+token decides which buckets you may use. They do not use an s3cfg file, also
+when a valid one is there. They also use the ZeroMQ port of the server: an
+upload then starts the indexing, and a download waits for it.
 
-Without an address these commands end with an error and send nothing. Use the
-server instead:
+- With `--server-ip`, `--control-port`, `UMRS_SERVER_HOST` or
+  `UMRS_CONTROL_PORT` they end with an error: the files would go to the gateway
+  of the profile and the messages to another server.
+- `-k` metadata is refused for uploads, because the server's upload route takes
+  none yet.
+- A file the server already holds with the same SHA-256 is not sent again
+  (`UMRS_S3_UPLOAD_SKIP_UNCHANGED=0` turns this off). After an upload that was
+  cut, run the same command again.
+- A download puts every object directly in the local folder, under the last part
+  of its key. A local file with other contents is kept and named, unless you
+  give `--force-overwrite`.
 
-- `r4 files upload <file> --bucket <bucket>`, with `--recursive` for a folder;
-- `r4 files download <key> --bucket <bucket>`;
-- from Python, `umrs.client.connect().upload(bucket, path)`.
+`umrs knn` is not available: the search has no form that goes through the
+server yet.
 
-After an upload through the server, start indexing with
-`POST /umrs/buckets/<bucket>/ready` (section 6). `knn` has no such form yet.
-
-If your site publishes a storage address, `umrs login` through the gateway
-writes it to the profile. Where login could not get it, set `UMRS_S3_URL` or
-`services.s3_url` in the profile to the published address.
-
-A profile written by an earlier `umrs login` or `umrs profile init` may still
-hold a guessed `minio_url`. First set the published address, if there is one;
-then log in again or remove that line.
-
-A file whose bytes and metadata already match the stored object is not sent
-again (`UMRS_S3_UPLOAD_SKIP_UNCHANGED=0` turns this off). botocore retries
-transient errors of each S3 request (upload, part, HEAD, ...) up to
-`UMRS_S3_MAX_ATTEMPTS` times in total (default 5, 1..10; an invalid value
-keeps 5 with a warning), with its standard backoff. One error is handled
-apart: an upload the store answers with `IncompleteBody` (short request body,
-which botocore does not retry) is sent again, up to 3 times in total.
 When an upload ends, the client keeps flushing queued object notices to the
 server for up to `UMRS_DATA_LINGER_MS` milliseconds (default 30000, 0..600000).
 
@@ -155,7 +145,7 @@ server for up to `UMRS_DATA_LINGER_MS` milliseconds (default 30000, 0..600000).
 
 Use `/` in the bucket alias to organise data:
 ```bash
-umrs -c conf_umrs.json upload_dir ./batch1/ alice-text/experiment-a
+umrs -c conf_umrs.json data dir-upload ./batch1/ alice-text/experiment-a
 ```
 
 ## 6. Check Processing Status
@@ -261,20 +251,15 @@ umrs -c conf_umrs.json export_embeddings alice-text ./out.csv \
     --db-host localhost --db-port 15432 --db-user umrs --db-password umrs_dev
 ```
 
-To find the `n` most similar indexed images to a local one (cosine, server-side;
-`alias/subdir` searches only under `subdir/`). The query is uploaded to a fresh
-key under `[subdir/].umrs-knn/`, so it never replaces an object of the bucket,
-and deleted after the reply:
-```bash
-umrs -c conf_umrs.json knn 5 ./query.png alice-images/pets
-```
+`umrs knn` (the `n` most similar indexed images to a local one) is not available
+now; see [How the files travel](#how-the-files-travel).
 
 ## 8. Download Results
 
 If your modality produces output files (e.g., segmentation masks):
 
 ```bash
-umrs -c conf_umrs.json download_results alice-images ./results/ \
+umrs -c conf_umrs.json data download alice-images ./results/ \
     --force-overwrite
 ```
 
@@ -304,7 +289,7 @@ from the user side the workflow is the same as any modality.
 2. Upload images — the server routes them through a Mini-Rivault instance with
    the `vision-bentoml` profile:
    ```bash
-   umrs -c conf_umrs.json upload_dir ./images/ alice-images
+   umrs -c conf_umrs.json data dir-upload ./images/ alice-images
    ```
 
 3. Check status and download results as usual.
@@ -630,7 +615,7 @@ Good to know:
 | `umrs status [target]` | Check processing status |
 | `umrs data download <bucket> <path>` | Download output files |
 | `umrs export_embeddings <bucket> <path>` | Export embeddings to CSV/JSONL |
-| `umrs knn <n> <image> <bucket[/subdir]>` | Nearest indexed images to a local image |
+| `umrs knn <n> <image> <bucket[/subdir]>` | Not available: it has no form that goes through the server yet |
 | `umrs recompute` | Recompute all embeddings |
 | `umrs update` | Update missing embeddings |
 | `umrs check` | S3 ↔ DB consistency check |
