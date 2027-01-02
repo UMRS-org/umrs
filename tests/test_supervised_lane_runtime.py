@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from umrs.jobs.models import JobStatus, JobType
-from umrs.jobs.service import JobService
+from umrs.jobs.service import JobService, get_job_service
 from umrs.jobs.store import JobNotFoundError
 from umrs.server import durable_job_runtime, http_sidecar
 from umrs.server.job_tracking_handler import DurableJobCommandBackend
@@ -57,6 +58,35 @@ class _Supervisor:
         return self.lanes
 
 
+class _LifecycleSupervisor(_Supervisor):
+    def __init__(
+        self,
+        lanes: dict[str, LaneHealth],
+        events: list[str],
+        *,
+        start_error: Exception | None = None,
+        shutdown_error: Exception | None = None,
+    ) -> None:
+        super().__init__(lanes)
+        self.events = events
+        self.shutdown_calls = 0
+        self.start_error = start_error
+        self.shutdown_error = shutdown_error
+
+    def start(self):
+        self.start_calls += 1
+        self.events.append("lanes-start")
+        if self.start_error is not None:
+            raise self.start_error
+        return self.lanes
+
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
+        self.events.append("lanes-shutdown")
+        if self.shutdown_error is not None:
+            raise self.shutdown_error
+
+
 def _lane(venue: str, *, healthy: bool = True) -> LaneHealth:
     return LaneHealth(
         venue=venue,
@@ -70,6 +100,130 @@ def _lane(venue: str, *, healthy: bool = True) -> LaneHealth:
 
 def _forbidden_start(*_args, **_kwargs):
     raise AssertionError("the supervised parent must not start a scheduler")
+
+
+def _lifecycle_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    start_error: Exception | None = None,
+    shutdown_error: Exception | None = None,
+):
+    events: list[str] = []
+    pool = SimpleNamespace(closeall=lambda: events.append("backend-close"))
+    backend = DurableJobCommandBackend(_Store(pool), db_pool=pool)
+    supervisor = _LifecycleSupervisor(
+        {"venue-a": _lane("venue-a"), "venue-b": _lane("venue-b")},
+        events,
+        start_error=start_error,
+        shutdown_error=shutdown_error,
+    )
+    runtime = SupervisedLaneRuntime(command_backend=backend, supervisor=supervisor)
+    monkeypatch.setattr(durable_job_runtime, "_global_runtime", None)
+    monkeypatch.setattr("umrs.jobs.service._job_service_instance", None)
+    return runtime, supervisor, events
+
+
+def test_supervised_runtime_shutdown_cleans_up_lanes_and_registrations(
+    monkeypatch,
+) -> None:
+    runtime, supervisor, events = _lifecycle_runtime(monkeypatch)
+
+    assert runtime.start() == supervisor.lanes
+    assert (
+        durable_job_runtime.get_runtime() is runtime,
+        get_job_service() is runtime.job_service,
+        runtime.job_service._started,
+        runtime._shutdown_called,
+        supervisor.start_calls,
+        events,
+    ) == (True, True, True, False, 1, ["lanes-start"])
+
+    runtime.shutdown()
+
+    assert events == ["lanes-start", "lanes-shutdown", "backend-close"]
+    assert (
+        runtime._shutdown_called,
+        runtime.job_service._started,
+        durable_job_runtime.get_runtime(),
+        get_job_service(),
+        supervisor.shutdown_calls,
+        backend_close_count(events),
+    ) == (True, False, None, None, 1, 1)
+
+    runtime.shutdown()
+    assert (supervisor.shutdown_calls, backend_close_count(events)) == (1, 1)
+
+
+def backend_close_count(events: list[str]) -> int:
+    return events.count("backend-close")
+
+
+def test_supervised_runtime_start_failure_cleans_up_without_registering(
+    monkeypatch,
+) -> None:
+    unrelated_runtime = object()
+    unrelated_service = JobService(db_pool=None)
+    runtime, supervisor, events = _lifecycle_runtime(
+        monkeypatch, start_error=RuntimeError("lane startup failed")
+    )
+    monkeypatch.setattr(durable_job_runtime, "_global_runtime", unrelated_runtime)
+    monkeypatch.setattr("umrs.jobs.service._job_service_instance", unrelated_service)
+
+    with pytest.raises(RuntimeError, match="lane startup failed"):
+        runtime.start()
+
+    assert events == ["lanes-start", "lanes-shutdown", "backend-close"]
+    assert supervisor.shutdown_calls == 1
+    assert runtime._shutdown_called is True
+    assert durable_job_runtime.get_runtime() is unrelated_runtime
+    assert get_job_service() is unrelated_service
+
+    runtime.shutdown()
+    assert (supervisor.shutdown_calls, backend_close_count(events)) == (1, 1)
+
+
+def test_supervised_runtime_lane_shutdown_failure_still_cleans_up(
+    monkeypatch,
+) -> None:
+    runtime, supervisor, events = _lifecycle_runtime(
+        monkeypatch, shutdown_error=RuntimeError("lane shutdown failed")
+    )
+    runtime.start()
+
+    with pytest.raises(RuntimeError, match="lane shutdown failed"):
+        runtime.shutdown()
+
+    assert events == ["lanes-start", "lanes-shutdown", "backend-close"]
+    assert durable_job_runtime.get_runtime() is None
+    assert get_job_service() is None
+
+    runtime.shutdown()
+    assert (supervisor.shutdown_calls, backend_close_count(events)) == (1, 1)
+
+
+def test_supervised_runtime_clears_only_its_own_registrations(monkeypatch) -> None:
+    runtime, _supervisor, _events = _lifecycle_runtime(monkeypatch)
+    runtime.start()
+    unrelated_runtime = object()
+    unrelated_service = JobService(db_pool=None)
+    monkeypatch.setattr(durable_job_runtime, "_global_runtime", unrelated_runtime)
+    monkeypatch.setattr("umrs.jobs.service._job_service_instance", unrelated_service)
+
+    runtime.shutdown()
+
+    assert durable_job_runtime.get_runtime() is unrelated_runtime
+    assert get_job_service() is unrelated_service
+
+
+def test_durable_runtime_starter_reuses_supervised_runtime(monkeypatch) -> None:
+    monkeypatch.delenv("UMRS_DISABLE_DURABLE_RUNTIME", raising=False)
+    runtime, _supervisor, _events = _lifecycle_runtime(monkeypatch)
+    runtime.start()
+    monkeypatch.setattr(durable_job_runtime, "_start_new_runtime", _forbidden_start)
+
+    assert durable_job_runtime.start_durable_job_runtime_from_env() is runtime
+
+    runtime.shutdown()
 
 
 def test_supervised_runtime_reuses_store_and_reports_lane_health(monkeypatch) -> None:
