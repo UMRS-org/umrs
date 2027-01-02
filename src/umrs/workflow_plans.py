@@ -468,12 +468,16 @@ def _default_lane(worker: str | None) -> str:
 
 
 def _run_lanes(
-    workflow_json: dict[str, Any], steps: list[dict[str, Any]], source_path: str
+    workflow_json: dict[str, Any],
+    steps: list[dict[str, Any]],
+    source_path: str,
+    run_identity: tuple[Any, ...] | None = None,
 ) -> tuple[str | None, str, str]:
     """(uploaded-step lane, platform-template lane, refusal), as the runner
     decides them (``_workflow_executor_name``, ``_split_step_lanes``) but
     without the legacy lane's side effects."""
     from umrs.server.step_trust import (
+        HPC_LANES,
         LEGACY_IN_PROCESS,
         uploaded_code_lane,
         workflow_has_uploaded_code,
@@ -481,6 +485,7 @@ def _run_lanes(
     from umrs.server.workflow_runner import (
         _NO_HPC_LANE,
         _executor_name_from_execution_mode,
+        _uploaded_lane_refusal,
     )
 
     worker = _executor_name_from_execution_mode(workflow_json.get("execution_mode"))
@@ -492,6 +497,13 @@ def _run_lanes(
         return None, template, _NO_HPC_LANE
     if lane == LEGACY_IN_PROCESS:
         return template, template, ""
+    if run_identity is not None and lane in HPC_LANES:
+        refusal = _uploaded_lane_refusal(lane, run_identity)
+        # The API checks the other identity refusals after quoting. Only the
+        # lane refusal belongs here; an own-account run has no intent yet at
+        # plan time and must still get its usual signature request.
+        if refusal == _NO_HPC_LANE:
+            return None, template, refusal
     return lane, template, ""
 
 
@@ -780,7 +792,12 @@ def _scheduler_target(steps: tuple[StepQuote, ...]) -> tuple[str | None, str | N
     return partition, os.environ.get("UMRS_SLURM_ACCOUNT", "")
 
 
-def quote_workflow(workflow_json: dict[str, Any], source_path: str) -> WorkflowQuote:
+def quote_workflow(
+    workflow_json: dict[str, Any],
+    source_path: str,
+    *,
+    run_identity: tuple[Any, ...] | None = None,
+) -> WorkflowQuote:
     """Resolve the run's lanes, GPU steps and wall bound from the site config.
 
     Reads the site's step settings (``load_site_env``) and the workflow's
@@ -794,7 +811,9 @@ def quote_workflow(workflow_json: dict[str, Any], source_path: str) -> WorkflowQ
         topologies = resolve_workflow_topologies(workflow_json)
     except TopologyError as exc:
         return WorkflowQuote(None, None, None, (), f"invalid resources: {exc}")
-    uploaded, template, refusal = _run_lanes(workflow_json, specs, source_path)
+    uploaded, template, refusal = _run_lanes(
+        workflow_json, specs, source_path, run_identity
+    )
     if refusal or uploaded is None:
         return WorkflowQuote(None, None, None, (), refusal or "no lane")
     steps = _step_quotes(specs, topologies, (source_path, uploaded, template))

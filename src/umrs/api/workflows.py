@@ -2968,7 +2968,11 @@ def _quote_resolved(
         )
     except ValueError as exc:
         raise_typed(PlatformError.workflows("not_found", str(exc)), cause=exc)
-    quote = quote_workflow(workflow_json, source_path)
+    quote = quote_workflow(
+        workflow_json,
+        source_path,
+        run_identity=(resolved.user_id, resolved.verified_project, False),
+    )
     if quote.refusal:
         from ..audit.step_events import LANE_UNAVAILABLE, emit_step_refusal
 
