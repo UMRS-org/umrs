@@ -342,6 +342,17 @@ mkdir -p "$LOG_DIR"
 
 UMRS_ZMQ_AUTH_TYPE="${UMRS_ZMQ_AUTH_TYPE:-none}"
 
+# ─── Build UMRS server image (needed for utility tasks and servers) ──────────
+# Before anything stops: the infrastructure step below removes the running
+# servers, and a build after it kept every front down for the whole build
+# (about 15 minutes on 2027-01-02). A failed build now also leaves them up.
+echo "Ensuring UMRS server image is available..."
+if [[ "${UMRS_IMAGE_REBUILD:-false}" == "true" ]] || \
+   ! podman image exists "$UMRS_IMAGE" 2>/dev/null; then
+    echo "  Building UMRS server image..."
+    podman compose "${COMPOSE_ARGS[@]}" build "${SERVER_SERVICES[0]}"
+fi
+
 # ─── Start infrastructure containers ─────────────────────────────────────────
 if [[ "$START_MODE" != "--server" ]]; then
     echo "Starting infrastructure containers via podman compose..."
@@ -526,14 +537,6 @@ if [[ "$START_MODE" != "--server" ]]; then
         (ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null) | grep ":${S3_PORT} " | sed 's/^/  | /' || echo "  | (none)"
         exit 1
     fi
-fi
-
-# ─── Build UMRS server image (needed for utility tasks and servers) ──────────
-echo "Ensuring UMRS server image is available..."
-if [[ "${UMRS_IMAGE_REBUILD:-false}" == "true" ]] || \
-   ! podman image exists "$UMRS_IMAGE" 2>/dev/null; then
-    echo "  Building UMRS server image..."
-    podman compose "${COMPOSE_ARGS[@]}" build "${SERVER_SERVICES[0]}"
 fi
 
 # Helper: run a one-shot Python snippet inside the UMRS server image.
