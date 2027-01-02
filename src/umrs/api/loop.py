@@ -1510,8 +1510,7 @@ async def list_loops(
     loops = [
         {
             "loop_id": loop_obj.loop_id,
-            "status": loop_obj.status.value,
-            "phase": loop_obj.phase.value,
+            **loop_obj.reader_state(),
             "companion_session_id": str(
                 loop_obj.metadata.get("companion_session_id") or ""
             ),
@@ -1543,8 +1542,7 @@ async def get_loop_status(
         loop_id=loop.loop_id,
         project_id=loop.project_id,
         research_goal=loop.research_goal,
-        status=loop.status.value,
-        phase=loop.phase.value,
+        **loop.reader_state(),
         current_iteration=loop.current_iteration,
         max_iterations=loop.max_iterations,
         total_hypotheses_tested=loop.total_hypotheses_tested,
