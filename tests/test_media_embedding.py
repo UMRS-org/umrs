@@ -20,7 +20,7 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 @pytest.fixture
 def endpoint():
     """A fake ``/v1/embeddings`` that records bodies; ``status`` is settable."""
-    state = SimpleNamespace(bodies=[], status=200, vectors=None)
+    state = SimpleNamespace(bodies=[], status=200, vectors=None, error=None)
 
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -33,7 +33,7 @@ def endpoint():
             count = 1 if chat else len(body["input"])
             vectors = state.vectors or [[0.6, 0.8]] * count
             data = [{"index": i, "embedding": v} for i, v in enumerate(vectors)]
-            raw = json.dumps({"data": data}).encode()
+            raw = json.dumps({"data": data}).encode() if state.error is None else state.error
             self.send_response(state.status)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -67,6 +67,31 @@ def test_only_a_refusal_of_the_content_is_permanent(endpoint, status, permanent)
     with pytest.raises(me.MediaEncoderError) as failure:
         endpoint.encoder.encode_image(PNG)
     assert failure.value.permanent is permanent
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (json.dumps({"error": {"message": "engine is dead"}}).encode(), "HTTP 500: engine is dead"),
+        (json.dumps({"error": "engine is dead"}).encode(), "HTTP 500: engine is dead"),
+        (b"<html> bad gateway", "HTTP 500: <html> bad gateway"),
+        (b"", "HTTP 500"),
+    ],
+)
+def test_a_failure_says_what_the_endpoint_said(endpoint, answer, said):
+    endpoint.status, endpoint.error = 500, answer
+    with pytest.raises(me.MediaEncoderError) as failure:
+        endpoint.encoder.encode_image(PNG)
+    assert str(failure.value).endswith(said)
+
+
+def test_a_failure_leaves_out_the_content_and_addresses(endpoint):
+    message = f"no answer from http://10.0.0.22:8000/v1 for data:image/png;base64,{'A' * 5000} " + "x " * 900
+    endpoint.status, endpoint.error = 500, json.dumps({"error": {"message": message}}).encode()
+    with pytest.raises(me.MediaEncoderError) as failure:
+        endpoint.encoder.encode_image(PNG)
+    said = str(failure.value)
+    assert "AAAA" not in said and "10.0.0.22" not in said and len(said) < 400
 
 
 @pytest.mark.parametrize("vectors", [[[0.0, 0.0]], [[float("nan"), 1.0]], [[1.0], [1.0]], [[]]])
