@@ -25,6 +25,7 @@ from tests.test_hosts_work import WORKER, WorkSite, sandbox
 from umrs.hosts.agent import cli
 from umrs.hosts.agent.client import Answer, HostApi, Unreachable
 from umrs.hosts.agent.config import AgentConfig, load_private_key
+from umrs.hosts.agent.guard import OfferRefused
 from umrs.hosts.agent.loop import EXIT_REMOVED, SKEW_RETRY_SECONDS, Agent
 from umrs.hosts.agent.sandbox import (
     LABEL_ASSIGNMENT,
@@ -35,6 +36,7 @@ from umrs.hosts.agent.sandbox import (
 from umrs.hosts.enroll import issue_enrollment
 from umrs.hosts.identity import HOST_TOKEN_HEADER, unb64url
 from umrs.hosts.inline import worker_run_args
+from umrs.hosts.mcp_launch import McpInstanceConfig
 from umrs.hosts.runtime import SandboxConfig
 
 pytest.importorskip("cryptography")
@@ -113,6 +115,22 @@ class FakePodman:
         return [call for call in self.calls if call[0] == verb]
 
 
+class FakeMcpRole:
+    def __init__(self, failure: Exception | None = None) -> None:
+        self.failure = failure
+        self.launched: list[dict[str, Any]] = []
+        self.torn_down: list[str] = []
+
+    def launch(self, document: dict[str, Any]) -> str:
+        self.launched.append(document)
+        if self.failure is not None:
+            raise self.failure
+        return "127.0.0.1:18000"
+
+    def teardown(self, document: dict[str, Any]) -> None:
+        self.torn_down.append(document["mcp"]["instance_id"])
+
+
 class Wire:
     """The agent's transport: the real routes, in process. ``down`` is a
     server that cannot be reached; ``forged`` replaces or rewrites the next
@@ -183,7 +201,7 @@ class Rig:
         token_file.unlink()
         self.agent = self.new_agent()
 
-    def new_agent(self, wall: Any = None) -> Agent:
+    def new_agent(self, wall: Any = None, mcp_role: Any = None) -> Agent:
         """A started agent process: nothing in memory from an earlier one.
 
         Its wall clock is some seconds on: a restart takes time, and the
@@ -199,7 +217,14 @@ class Rig:
             wall=wall,
         )
         boxes = Sandboxes(HOST, podman=self.podman, session_root=self.config.session_dir)
-        self.agent = Agent(self.config, api, boxes, clock=self.clock, rng=lambda: 1.0)
+        self.agent = Agent(
+            self.config,
+            api,
+            boxes,
+            mcp_role=mcp_role,
+            clock=self.clock,
+            rng=lambda: 1.0,
+        )
         return self.agent
 
     def step(self, seconds: float = 0.0) -> None:
@@ -285,6 +310,73 @@ def test_running_sandboxes_are_reported_at_least_once_per_heartbeat_period(rig):
     for _ in range(6):
         rig.step(5)
     assert rig.wire.routes().count("report") - before == 2  # 30 s, one every 15 s
+
+
+def _mcp_claim(rig: Rig) -> Any:
+    rig.step()
+    rig.site.registry.register(HOST, launch_mode="agent", roles=("session", "mcp"))
+    cfg = McpInstanceConfig(
+        instance_id="job-mcp-1",
+        attempt_id="attempt-1",
+        server_name="docs",
+        image=WORKER.image,
+    )
+    return rig.site.work.offer_mcp(HOST, cfg, job_id=cfg.instance_id)
+
+
+def test_an_mcp_claim_is_dispatched_to_the_mcp_role(rig):
+    role = FakeMcpRole()
+    rig.new_agent(mcp_role=role)
+    offered = _mcp_claim(rig)
+
+    rig.step(5)
+
+    assert len(role.launched) == 1
+    assert role.launched[0]["assignment_id"] == offered.assignment_id
+    assert role.launched[0]["role"] == "mcp"
+    assert role.launched[0]["mcp"]["instance_id"] == "job-mcp-1"
+    assert rig.state(offered.assignment_id) == "running"
+    assert not any(call[0] == "run" for call in rig.podman.calls)
+
+
+def test_an_mcp_launch_failure_is_reported_and_not_retried_as_a_session(rig):
+    role = FakeMcpRole(OfferRefused("image_not_allowed"))
+    rig.new_agent(mcp_role=role)
+    offered = _mcp_claim(rig)
+
+    rig.step(5)
+
+    assert rig.state(offered.assignment_id) == "ended"
+    assert rig.end(offered.assignment_id) == "host: refused: image_not_allowed"
+    assert len(role.launched) == 1
+    assert not any(call[0] == "run" for call in rig.podman.calls)
+
+
+def test_an_mcp_runtime_failure_is_reported_and_not_retried_as_a_session(rig):
+    role = FakeMcpRole(RuntimeError("runtime unavailable"))
+    rig.new_agent(mcp_role=role)
+    offered = _mcp_claim(rig)
+
+    rig.step(5)
+
+    assert rig.state(offered.assignment_id) == "ended"
+    assert rig.end(offered.assignment_id) == "host: mcp_launch_failed: RuntimeError"
+    assert len(role.launched) == 1
+    assert not any(call[0] == "run" for call in rig.podman.calls)
+
+
+def test_an_mcp_stop_is_torn_down_through_the_mcp_role(rig):
+    role = FakeMcpRole()
+    rig.new_agent(mcp_role=role)
+    offered = _mcp_claim(rig)
+    rig.step(5)
+    assert rig.site.work.request_stop("job-mcp-1", "test stop") is not None
+
+    rig.step(5)
+
+    assert role.torn_down == ["job-mcp-1"]
+    assert offered.assignment_id not in rig.agent.tracked
+    assert not any(call[0] == "run" for call in rig.podman.calls)
 
 
 # ── no secret leaves the hand-over ──────────────────────────────────────────
@@ -564,6 +656,21 @@ def test_a_host_the_server_no_longer_knows_stops_everything_and_exits_non_zero(r
     sent = len(rig.wire.sent)
     rig.step(600)
     assert len(rig.wire.sent) == sent
+
+
+def test_a_removed_host_tears_down_its_mcp_instances(rig):
+    role = FakeMcpRole()
+    rig.new_agent(mcp_role=role)
+    offered = _mcp_claim(rig)
+    rig.step(5)
+    rig.wire.forged["claim"] = lambda _a: Answer(404, "hosts.not_registered")
+
+    assert _run_for(rig, 60) < 60
+
+    assert role.torn_down == ["job-mcp-1"]
+    assert offered.assignment_id not in rig.agent.tracked
+    assert rig.agent.removed
+    assert not any(call[0] == "run" for call in rig.podman.calls)
 
 
 @pytest.mark.parametrize("stop_them", [False, True])

@@ -42,7 +42,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from umrs.hosts.agent.client import (
@@ -61,8 +61,10 @@ from umrs.hosts.agent.guard import (
     assignment_id_of,
     read_offer,
 )
+from umrs.hosts.agent.mcp_role import McpRole
 from umrs.hosts.agent.relay import REFRESH_SECONDS
 from umrs.hosts.agent.sandbox import Found, Started
+from umrs.hosts.mcp_launch import InlineMcpRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +135,9 @@ class Tracked:
     retry_at: float = 0.0
     #: When the sidecar's host token is next renewed (0 = at once).
     token_at: float = 0.0
+    #: The original claim is needed by the MCP role for teardown; its lease
+    #: token must not appear in a tracked-state repr.
+    mcp_document: dict[str, Any] | None = field(default=None, repr=False)
 
 
 def _live_ids(value: Any) -> set[str] | None:
@@ -183,12 +188,14 @@ class Agent:
         api: Any,
         sandboxes: Any,
         *,
+        mcp_role: Any = None,
         clock: Callable[[], float] = time.monotonic,
         rng: Callable[[], float] = random.random,
     ) -> None:
         self._config = config
         self._api = api
         self._sandboxes = sandboxes
+        self._mcp_role = mcp_role
         self._clock = clock
         self._backoff = Backoff(rng)
         self.tracked: dict[str, Tracked] = {}
@@ -301,7 +308,7 @@ class Agent:
             return
         alive = {seen.assignment_id: seen for seen in found}
         for item in self.tracked.values():
-            if item.phase == RUNNING:
+            if item.phase == RUNNING and item.mcp_document is None:
                 self._check_alive(item, alive.get(item.assignment_id))
 
     @staticmethod
@@ -352,6 +359,19 @@ class Agent:
 
     def _teardown(self, item: Tracked, now: float) -> None:
         if now < item.retry_at:
+            return
+        if item.mcp_document is not None:
+            try:
+                self._role().teardown(item.mcp_document)
+            except Exception as exc:  # noqa: BLE001 - runtime failures are retried
+                logger.warning(
+                    "assignment %s: MCP teardown failed (%s)",
+                    item.assignment_id,
+                    type(exc).__name__,
+                )
+                item.retry_at = now + self._poll
+            else:
+                item.phase = ENDED
             return
         if not item.session_id or self._sandboxes.stop(item.session_id):
             item.phase = ENDED
@@ -437,6 +457,8 @@ class Agent:
 
     def _stop_order(self, order: Any) -> None:
         assignment_id = assignment_id_of(order)
+        if self._stop_mcp_order(assignment_id):
+            return
         session_id = order.get("session_id") if assignment_id else None
         if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
             logger.warning("a stop order without a usable id was ignored")
@@ -446,7 +468,18 @@ class Agent:
         )
         if item.phase == RUNNING:
             item.phase, item.close = STOPPING, ACK
+        logger.info("assignment %s: stop ordered", assignment_id)
+
+    def _stop_mcp_order(self, assignment_id: str) -> bool:
+        if not assignment_id:
+            return False
+        item = self.tracked.get(assignment_id)
+        if item is None or item.session_id:
+            return False
+        if item.phase == RUNNING:
+            item.phase, item.close = STOPPING, ACK
             logger.info("assignment %s: stop ordered", assignment_id)
+        return True
 
     def _check_free(self, offer: Offer) -> None:
         sessions = {item.session_id for item in self.tracked.values()}
@@ -455,6 +488,9 @@ class Agent:
 
     def _accept(self, document: Any) -> None:
         assignment_id = assignment_id_of(document)
+        if isinstance(document, dict) and document.get("role") == "mcp":
+            self._accept_mcp(assignment_id, document)
+            return
         try:
             offer = read_offer(document, self._config.allowed_images)
             self._check_free(offer)
@@ -475,6 +511,48 @@ class Agent:
         started = self._sandboxes.start(offer)
         self.tracked[assignment_id] = _after_start(offer, started, self._clock())
 
+    def _role(self) -> Any:
+        """The injected MCP role, or the host runtime on first MCP claim."""
+        if self._mcp_role is None:
+            self._mcp_role = McpRole(
+                InlineMcpRuntime(session_root=self._config.session_dir),
+                allowed_images=self._config.allowed_images,
+            )
+        return self._mcp_role
+
+    def _accept_mcp(self, assignment_id: str, document: dict[str, Any]) -> None:
+        if assignment_id in self.tracked:
+            self._mcp_refused(assignment_id, "already_running")
+            return
+        try:
+            self._role().launch(document)
+        except OfferRefused as exc:
+            self._mcp_refused(assignment_id, exc.name)
+        except Exception as exc:  # noqa: BLE001 - the role is a runtime boundary
+            name = getattr(exc, "code", type(exc).__name__)
+            logger.error("assignment %s: MCP launch failed (%s)", assignment_id, name)
+            if assignment_id:
+                self.tracked[assignment_id] = Tracked(
+                    assignment_id,
+                    "",
+                    phase=ENDED,
+                    reason=f"mcp_launch_failed: {name}",
+                )
+        else:
+            logger.info("assignment %s: MCP instance started", assignment_id)
+            self.tracked[assignment_id] = Tracked(
+                assignment_id, "", mcp_document=document
+            )
+
+    def _mcp_refused(self, assignment_id: str, name: str) -> None:
+        logger.error(
+            "assignment %s refused by this host: %s", assignment_id or "?", name
+        )
+        if assignment_id and assignment_id not in self.tracked:
+            self.tracked[assignment_id] = Tracked(
+                assignment_id, "", phase=ENDED, reason=f"refused: {name}"
+            )
+
     # ── leaving ───────────────────────────────────────────────────────
 
     def _leave(self, name: str) -> None:
@@ -487,13 +565,27 @@ class Agent:
         self.removed = True
         self.claiming = False
         for _attempt in range(3):
-            left = [i for i in self.tracked.values() if i.session_id]
+            left = list(self.tracked.values())
             for item in left:
-                if self._sandboxes.stop(item.session_id):
+                if self._stop_for_leave(item):
                     del self.tracked[item.assignment_id]
         for item in self.tracked.values():
-            if item.session_id:
+            if item.mcp_document is not None:
+                logger.error(
+                    "MCP assignment %s could not be stopped", item.assignment_id
+                )
+            elif item.session_id:
                 logger.error("sandbox %s could not be stopped", item.session_id)
+
+    def _stop_for_leave(self, item: Tracked) -> bool:
+        """Stop one tracked assignment while the host is being removed."""
+        if item.mcp_document is not None:
+            try:
+                self._role().teardown(item.mcp_document)
+            except Exception:  # noqa: BLE001 - removal retries below
+                return False
+            return True
+        return bool(item.session_id and self._sandboxes.stop(item.session_id))
 
     def shutdown(self) -> None:
         """Told to end: claim nothing more, say a last word for each sandbox.
