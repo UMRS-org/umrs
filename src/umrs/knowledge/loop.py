@@ -217,13 +217,28 @@ class ResearchLoop:
     # Metadata
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def reader_state(self) -> dict[str, str]:
+        """Status and phase for API readers and serialized loop records.
+
+        The plan adapter records a policy refusal as a terminal reason beside
+        its legacy STOPPED/COMPLETED fields. Readers must not mistake that
+        refusal for a successful result; ordinary completed loops are unchanged.
+        """
+        reason = str(self.metadata.get("state_reason") or "")
+        if (
+            self.status == LoopStatus.STOPPED
+            and self.phase == LoopPhase.COMPLETED
+            and reason.startswith("plan_refused:")
+        ):
+            return {"status": LoopStatus.ERROR.value, "phase": LoopPhase.FAILED.value}
+        return {"status": self.status.value, "phase": self.phase.value}
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "loop_id": self.loop_id,
             "project_id": self.project_id,
             "research_goal": self.research_goal,
-            "status": self.status.value,
-            "phase": self.phase.value,
+            **self.reader_state(),
             "max_iterations": self.max_iterations,
             "current_iteration": self.current_iteration,
             "plan": self.plan.to_dict() if self.plan else None,

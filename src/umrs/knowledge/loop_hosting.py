@@ -372,13 +372,19 @@ def snapshot(loop_id: str) -> dict[str, Any] | None:
     loop = _wiring().store().get(loop_id)
     if loop is None:
         return None
+    state = loop.reader_state()
+    reason = str(loop.metadata.get("state_reason") or "")
+    error = str(loop.metadata.get("error") or "")
+    if state["status"] == LoopStatus.ERROR.value and reason.startswith("plan_refused:"):
+        # The plan adapter keeps its refusal in state_reason, not error.
+        error = error or reason
     return {
-        "status": loop.status.value,
-        "phase": loop.phase.value,
+        **state,
         "current_iteration": loop.current_iteration,
         "max_iterations": loop.max_iterations,
         "total_findings": loop.total_findings,
-        "error": str(loop.metadata.get("error") or ""),
+        "error": error,
+        "state_reason": reason,
         "driver_alive": driver_alive(loop_id),
         "awaiting_approval": bool(loop.metadata.get("awaiting_approval")),
         "updated_at": loop.updated_at or "",
