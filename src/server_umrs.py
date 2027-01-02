@@ -24,18 +24,22 @@ from umrs.admin.daemon_signal import (
     remove_pid_file,
     write_pid_file,
 )
+from umrs.config.venues import venue_map
 from umrs.core.MessageQueue import DATA_PORT_RANGE, MessageQueue
 from umrs.core.TaskCmdStatus import TaskCmd, TaskStatus
 from umrs.core.TaskManager import TaskManager
 from umrs.core.thread_pool import PoolConfig, ThreadPoolManager
 from umrs.core.zmq_security import ZMQSecurityConfig
 from umrs.inference.embedding_backend import LocalEmbeddingBackend
-from umrs.orchestrator.site_config import resolve_site_config_path
+from umrs.orchestrator.site_config import resolve_site_config_path, this_site_name
 from umrs.server.bucket_pipeline import add_stored_buckets
 from umrs.server.commands import HandlerContext, build_registry
 from umrs.server.commands.base import make_status_callback
 from umrs.server.config import ENABLE_PRETTY_PRINT
-from umrs.server.durable_job_runtime import start_durable_job_runtime_from_env
+from umrs.server.durable_job_runtime import (
+    run_venue_lane_from_env,
+    start_durable_job_runtime_from_env,
+)
 from umrs.server.file_handling import persist_uploaded_user_config
 from umrs.server.job_tracking_handler import build_durable_job_backend_from_env
 from umrs.server.json_config import load_server_cfg_file
@@ -61,6 +65,8 @@ from umrs.server.provisioning import (
     reconcile_status_on_startup,
 )
 from umrs.server.sql import create_server_db_pool, create_umrs_server_db_user
+from umrs.server.supervised_lane_runtime import SupervisedLaneRuntime
+from umrs.server.venue_lane_supervisor import VenueLaneSupervisor
 from umrs.shared.config import (
     get_default_json_server_file,
     get_default_tmp_subdir,
@@ -782,6 +788,32 @@ def _resume_site_checkup() -> None:
         logger.warning("site check-up round not resumed", exc_info=True)
 
 
+def _start_durable_runtime_or_supervised_lanes():
+    """Select the existing runtime for one venue or supervised lanes for many."""
+    venues = venue_map(this_site_name())
+    if len(venues) <= 1:
+        return start_durable_job_runtime_from_env()
+
+    command_backend = build_durable_job_backend_from_env()
+    if command_backend is None:
+        # Returning None would let the sidecar lifespan create a parent
+        # scheduler.  Multi-venue boot therefore fails before that lifespan.
+        raise RuntimeError(
+            "multi-venue boot requires a durable no-scheduler command backend"
+        )
+    try:
+        supervisor = VenueLaneSupervisor(venues, run_venue_lane_from_env)
+        runtime = SupervisedLaneRuntime(
+            command_backend=command_backend,
+            supervisor=supervisor,
+        )
+    except Exception:
+        command_backend.close()
+        raise
+    runtime.start()
+    return runtime
+
+
 def _publish_pipeline_to_http(
     task_manager, server_cfg, device, embedding_backend, configure_file
 ) -> None:
@@ -960,7 +992,7 @@ def main():
 
     _install_import_rule()
     booted_at = time.time()
-    durable_job_runtime = start_durable_job_runtime_from_env()
+    durable_job_runtime = _start_durable_runtime_or_supervised_lanes()
     _start_step_lane_reaper(booted_at, durable_job_runtime)
     _resume_site_checkup()
     if durable_job_runtime is not None:
