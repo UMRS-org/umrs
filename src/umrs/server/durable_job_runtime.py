@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import signal
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
 from umrs.config.venues import venue_map
@@ -289,6 +292,7 @@ class DurableJobRuntime:
 
 def start_durable_job_runtime_from_env(
     timeout: float = 30.0,
+    venue_names: list[str] | None = None,
 ) -> DurableJobRuntime | None:
     """Bootstrap the process-owned durable jobs runtime.
 
@@ -301,8 +305,6 @@ def start_durable_job_runtime_from_env(
     Slurm/K8s/Docker yet still must dispatch workflow_run jobs).
     Set ``UMRS_DISABLE_DURABLE_RUNTIME=1`` to explicitly opt out.
     """
-    import os
-
     if os.environ.get("UMRS_DISABLE_DURABLE_RUNTIME", "").lower() in (
         "1",
         "true",
@@ -318,7 +320,44 @@ def start_durable_job_runtime_from_env(
                 "Durable job runtime already running in this process; reusing it"
             )
             return running
-        return _start_new_runtime(timeout)
+        if venue_names is None:
+            return _start_new_runtime(timeout)
+        return _start_new_runtime(timeout, venue_names=venue_names)
+
+
+def _lane_stop_event() -> threading.Event:
+    """Make the supervisor's termination signals release the lane wait."""
+    stop_event = threading.Event()
+
+    def request_stop(_signum, _frame) -> None:
+        stop_event.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, request_stop)
+    return stop_event
+
+
+def run_venue_lane_from_env(
+    *,
+    runtime_factory: Callable[..., DurableJobRuntime | None] | None = None,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Run the one venue injected by ``VenueLaneSupervisor`` until stopped."""
+    venue = os.environ["UMRS_VENUE"]
+    stop = stop_event if stop_event is not None else _lane_stop_event()
+    factory = (
+        runtime_factory
+        if runtime_factory is not None
+        else start_durable_job_runtime_from_env
+    )
+    runtime = factory(venue_names=[venue])
+    if runtime is None:
+        return
+    try:
+        runtime.start()
+        stop.wait()
+    finally:
+        runtime.shutdown()
 
 
 def _upgrade_direct_loop_store() -> None:
@@ -358,7 +397,9 @@ def _initialize_direct_stores(db_pool) -> JobStore:
     return _ensure_direct_job_store(db_pool)
 
 
-def _start_new_runtime(timeout: float) -> DurableJobRuntime | None:
+def _start_new_runtime(
+    timeout: float, *, venue_names: list[str] | None = None
+) -> DurableJobRuntime | None:
     from umrs.extensions import get_extension_context
     from umrs.orchestrator.detection import detect_backend
 
@@ -385,7 +426,10 @@ def _start_new_runtime(timeout: float) -> DurableJobRuntime | None:
         from umrs.extensions.seams import run_extension_startups
 
         run_extension_startups(extension_context, db_pool)
-        runtime = DurableJobRuntime(db_pool=db_pool, job_store=job_store)
+        runtime_kwargs = {"db_pool": db_pool, "job_store": job_store}
+        if venue_names is not None:
+            runtime_kwargs["venue_names"] = venue_names
+        runtime = DurableJobRuntime(**runtime_kwargs)
         runtime.start(timeout=timeout)
         _set_runtime(runtime)
         logger.info("Durable job runtime started")
