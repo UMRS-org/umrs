@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 from test_co_serve_lifecycle import _service
+from umrs.api.endpoints import _metadata_profiles_and_plan
 from umrs.orchestrator.base import EndpointInfo
 from umrs.orchestrator.service import ProvisionRequest
 
@@ -83,3 +84,16 @@ def test_the_info_file_names_the_port_the_front_calls():
     proxy = {"NGINX_LITELLM_DOCKER_PORT": "13640"}
     assert _published_port(**proxy) == "13640"
     assert _published_port(**proxy, RIVAULT_SERVICE_PORT="12640") == "12640"
+
+
+def _job_profiles(launch_profiles: list[str]) -> str | None:
+    env: dict[str, str] = {}
+    _metadata_profiles_and_plan({}, launch_profiles, env, None)
+    return env.get("RIVAULT_PROFILES")
+
+
+def test_a_vision_job_names_its_whole_profile_set():
+    """The wrapper adds to a default set that holds vLLM, unless told the set."""
+    assert _job_profiles(["harness", "vision-bentoml"]) == "harness vision-bentoml"
+    assert _job_profiles(["harness", "vllm", "vision-bentoml"]) is None
+    assert _job_profiles(["harness", "vllm"]) is None
